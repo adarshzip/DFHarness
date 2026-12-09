@@ -522,3 +522,17 @@ class CaseStore:
             }
         finally:
             conn.close()
+
+    def clear_messages(self, case_name: str) -> int:
+        """Delete chat messages for a case without modifying audit_log or findings."""
+        _, conn = self._open_sqlite(case_name)
+        try:
+            case_info = self._get_case_row(conn)
+            cur = conn.execute(
+                "DELETE FROM messages WHERE case_id = ?",
+                (case_info["id"],),
+            )
+            conn.commit()
+            return int(cur.rowcount)
+        finally:
+            conn.close()

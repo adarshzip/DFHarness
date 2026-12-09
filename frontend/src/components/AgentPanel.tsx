@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Send } from "lucide-react";
-import { streamChat } from "../api/client";
+import { Compass, Send, Square, Trash2 } from "lucide-react";
+import {
+  clearMessages,
+  steerAgentRun,
+  stopAgentRun,
+  streamChat,
+} from "../api/client";
 import type {
   ChatMessage,
   ModelConfig,
@@ -20,6 +25,7 @@ interface AgentPanelProps {
 type LiveTimelineItem =
   | { kind: "reasoning"; key: string; step: number; content: string }
   | { kind: "rationale"; key: string; step: number; content: string }
+  | { kind: "steering"; key: string; status: "queued" | "applied"; content: string }
   | { kind: "tool"; key: string; entry: ToolTraceEntry };
 
 const QUICK_PROMPTS = [
@@ -76,6 +82,8 @@ export function AgentPanel({
 }: AgentPanelProps) {
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
   const [liveItems, setLiveItems] = useState<LiveTimelineItem[]>([]);
   const [stepInfo, setStepInfo] = useState<{ step: number; maxSteps: number; phase: string } | null>(
@@ -93,6 +101,8 @@ export function AgentPanel({
     setLiveItems([]);
     setPendingUserText(null);
     setStepInfo(null);
+    setActiveRunId(null);
+    setStopping(false);
     setTokenUsage({ input: 0, output: 0 });
   }, [caseName]);
 
@@ -104,10 +114,33 @@ export function AgentPanel({
 
   async function sendPrompt(promptText: string) {
     const trimmed = promptText.trim();
-    if (!trimmed || streaming) return;
+    if (!trimmed) return;
+
+    if (streaming) {
+      if (!activeRunId) return;
+      setInput("");
+      try {
+        await steerAgentRun(caseName, activeRunId, trimmed);
+        setLiveItems((prev) => [
+          ...prev,
+          {
+            kind: "steering",
+            key: `steer-q-${Date.now()}-${prev.length}`,
+            status: "queued",
+            content: trimmed,
+          },
+        ]);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to queue steering");
+      }
+      return;
+    }
+
     setInput("");
     setError(null);
     setStreaming(true);
+    setActiveRunId(null);
+    setStopping(false);
     setPendingUserText(trimmed);
     setLiveItems([]);
     setStepInfo({ step: 1, maxSteps: 12, phase: "starting..." });
@@ -115,7 +148,9 @@ export function AgentPanel({
 
     try {
       await streamChat(caseName, trimmed, modelConfig, (event: StreamEvent) => {
-        if (event.type === "step_start") {
+        if (event.type === "run_started") {
+          setActiveRunId(event.run_id);
+        } else if (event.type === "step_start") {
           setStepInfo({
             step: event.step,
             maxSteps: event.max_steps,
@@ -143,6 +178,16 @@ export function AgentPanel({
               kind: "rationale",
               key: `rat-${event.step}-${prev.length}`,
               step: event.step,
+              content: event.content,
+            },
+          ]);
+        } else if (event.type === "steering_applied") {
+          setLiveItems((prev) => [
+            ...prev,
+            {
+              kind: "steering",
+              key: `steer-a-${event.step}-${prev.length}`,
+              status: "applied",
               content: event.content,
             },
           ]);
@@ -183,12 +228,18 @@ export function AgentPanel({
                 : item
             )
           );
+        } else if (event.type === "stopped") {
+          setStepInfo((prev) =>
+            prev ? { ...prev, phase: "stopped by analyst" } : { step: 1, maxSteps: 12, phase: "stopped" }
+          );
         } else if (event.type === "error") {
           setError(event.detail);
         } else if (event.type === "done") {
           setPendingUserText(null);
           setLiveItems([]);
           setStepInfo(null);
+          setActiveRunId(null);
+          setStopping(false);
           onTurnComplete();
         }
       });
@@ -196,6 +247,30 @@ export function AgentPanel({
       setError(err instanceof Error ? err.message : "Agent request failed");
     } finally {
       setStreaming(false);
+      setActiveRunId(null);
+      setStopping(false);
+    }
+  }
+
+  async function handleStop() {
+    if (!activeRunId || stopping) return;
+    setStopping(true);
+    try {
+      await stopAgentRun(caseName, activeRunId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to stop run");
+      setStopping(false);
+    }
+  }
+
+  async function handleClearMessages() {
+    if (streaming) return;
+    try {
+      await clearMessages(caseName);
+      setError(null);
+      onTurnComplete();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to clear chat");
     }
   }
 
@@ -273,9 +348,23 @@ export function AgentPanel({
             {modelConfig.provider} / {modelConfig.model}
           </div>
         </div>
-        <button type="button" className="btn btn-sm" onClick={onOpenSettings}>
-          Model Settings
-        </button>
+        <div style={{ display: "flex", gap: 6 }}>
+          {messages.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={streaming}
+              title="Clear chat history (audit log and findings are preserved)"
+              onClick={() => void handleClearMessages()}
+            >
+              <Trash2 size={12} />
+              <span>Clear</span>
+            </button>
+          )}
+          <button type="button" className="btn btn-sm" onClick={onOpenSettings}>
+            Model Settings
+          </button>
+        </div>
       </div>
 
       <div ref={scrollRef} className="agent-messages">
@@ -328,11 +417,22 @@ export function AgentPanel({
               <span>
                 {stepInfo ? `Step ${stepInfo.step}/${stepInfo.maxSteps} | ${stepInfo.phase}` : "Running..."}
               </span>
-              {(tokenUsage.input > 0 || tokenUsage.output > 0) && (
-                <span>
-                  {tokenUsage.input} in / {tokenUsage.output} out
-                </span>
-              )}
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                {(tokenUsage.input > 0 || tokenUsage.output > 0) && (
+                  <span>
+                    {tokenUsage.input} in / {tokenUsage.output} out
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!activeRunId || stopping}
+                  onClick={() => void handleStop()}
+                >
+                  <Square size={10} fill="currentColor" />
+                  <span>{stopping ? "Stopping..." : "Stop"}</span>
+                </button>
+              </span>
             </div>
             {liveItems.map((item) => {
               if (item.kind === "reasoning") {
@@ -354,6 +454,16 @@ export function AgentPanel({
                   </div>
                 );
               }
+              if (item.kind === "steering") {
+                return (
+                  <div key={item.key} className="rationale-text">
+                    <span className="mono" style={{ fontWeight: 600 }}>
+                      [Steering {item.status}]{" "}
+                    </span>
+                    {item.content}
+                  </div>
+                );
+              }
               return renderToolCard(item.entry);
             })}
           </div>
@@ -366,10 +476,13 @@ export function AgentPanel({
         <textarea
           className="textarea"
           rows={3}
-          placeholder="Ask the agent to inspect artifacts, query Registry keys, or record leads..."
+          placeholder={
+            streaming
+              ? "Steer the agent mid-run (applied before the next model step)..."
+              : "Ask the agent to inspect artifacts, query Registry keys, or record leads..."
+          }
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          disabled={streaming}
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
               e.preventDefault();
@@ -379,15 +492,15 @@ export function AgentPanel({
         />
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <span className="muted" style={{ fontSize: 11 }}>
-            Cmd/Ctrl + Enter to send
+            {streaming ? "Cmd/Ctrl + Enter to steer" : "Cmd/Ctrl + Enter to send"}
           </span>
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={streaming || !input.trim()}
+            disabled={!input.trim() || (streaming && !activeRunId)}
           >
-            <Send size={13} />
-            <span>{streaming ? "Investigating..." : "Send"}</span>
+            {streaming ? <Compass size={13} /> : <Send size={13} />}
+            <span>{streaming ? "Steer" : "Send"}</span>
           </button>
         </div>
       </form>

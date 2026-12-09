@@ -178,6 +178,37 @@ export async function listMessages(caseName: string): Promise<ChatMessage[]> {
   return data.messages;
 }
 
+export async function clearMessages(caseName: string): Promise<{ deleted: number }> {
+  return requestJson<{ deleted: number }>(
+    `/cases/${encodeURIComponent(caseName)}/messages`,
+    { method: "DELETE" }
+  );
+}
+
+export async function stopAgentRun(
+  caseName: string,
+  runId: string
+): Promise<{ status: string; run_id: string }> {
+  return requestJson<{ status: string; run_id: string }>(
+    `/cases/${encodeURIComponent(caseName)}/chat/runs/${encodeURIComponent(runId)}/stop`,
+    { method: "POST" }
+  );
+}
+
+export async function steerAgentRun(
+  caseName: string,
+  runId: string,
+  instruction: string
+): Promise<{ status: string; run_id: string }> {
+  return requestJson<{ status: string; run_id: string }>(
+    `/cases/${encodeURIComponent(caseName)}/chat/runs/${encodeURIComponent(runId)}/steer`,
+    {
+      method: "POST",
+      body: JSON.stringify({ instruction }),
+    }
+  );
+}
+
 export function getExportUrl(
   caseName: string,
   format: "markdown" | "json" | "reproduce",

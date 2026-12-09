@@ -261,6 +261,7 @@ def test_agent_sse_stream_route(seeded_env: Path) -> None:
     events = [json.loads(line[len("data: ") :]) for line in raw_lines]
     event_types = [e["type"] for e in events]
     assert event_types == [
+        "run_started",
         "step_start",
         "usage",
         "reasoning",
@@ -490,3 +491,92 @@ def test_format_api_error_parses_gemini_array_payload() -> None:
     assert "400" in msg
     assert "INVALID_ARGUMENT" in msg
     assert "gemini-4-hydrogen is not found" in msg
+
+
+def test_agent_run_stop_steering_and_clear_messages(seeded_env: Path) -> None:
+    from app.agent.loop import run_agent_turn
+    from app.agent.runs import RunManager
+
+    store = CaseStore()
+    bridge = FakeBridge()
+    manager = RunManager()
+
+    # 1. Mid-run stop after step 1's first tool call
+    stop_control = manager.create("demo_case")
+    stop_provider = MockProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(id="tc1", name="get_case_summary", arguments={}),
+                    ToolCall(id="tc2", name="list_extracted_files", arguments={}),
+                ],
+            ),
+            LLMResponse(content="Should not reach step 2."),
+        ]
+    )
+    gen = run_agent_turn(
+        "demo_case",
+        "Inspect everything.",
+        stop_provider,
+        store,
+        bridge,  # type: ignore[arg-type]
+        control=stop_control,
+    )
+    seen_events: list[dict] = []
+    for ev in gen:
+        seen_events.append(ev)
+        if ev["type"] == "tool_result" and ev["id"] == "tc1":
+            stop_control.request_stop()
+
+    assert "stopped" in [e["type"] for e in seen_events]
+    assert [e["id"] for e in seen_events if e["type"] == "tool_call"] == ["tc1"]
+    msgs = store.list_messages("demo_case")
+    assert msgs[-1]["content"] == "Investigation stopped by analyst."
+    assert len(msgs[-1]["tool_calls"]) == 1
+
+    # 2. Mid-run steering injected between step 1 and step 2
+    steer_control = manager.create("demo_case")
+    steer_provider = MockProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id="tc3", name="get_case_summary", arguments={})],
+            ),
+            LLMResponse(content="Focused on goat images per steering."),
+        ]
+    )
+    steer_gen = run_agent_turn(
+        "demo_case",
+        "Start triage.",
+        steer_provider,
+        store,
+        bridge,  # type: ignore[arg-type]
+        control=steer_control,
+    )
+    steer_events: list[dict] = []
+    for ev in steer_gen:
+        steer_events.append(ev)
+        if ev["type"] == "tool_result" and ev["id"] == "tc3":
+            steer_control.add_steering("Focus on goat images and browser history.")
+
+    assert any(
+        e["type"] == "steering_applied"
+        and e["content"] == "Focus on goat images and browser history."
+        for e in steer_events
+    )
+    step2_messages = steer_provider.recorded_calls[1]["messages"]
+    assert any(
+        m["role"] == "user"
+        and m["content"] == "[Analyst steering]: Focus on goat images and browser history."
+        for m in step2_messages
+    )
+
+    # 3. Clear messages preserves audit_log
+    audit_before = len(store.get_audit_log("demo_case"))
+    client = TestClient(app)
+    del_resp = client.delete("/api/cases/demo_case/messages")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] >= 2
+    assert store.list_messages("demo_case") == []
+    assert len(store.get_audit_log("demo_case")) == audit_before

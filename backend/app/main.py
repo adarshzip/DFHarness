@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.loop import run_agent_turn
 from app.agent.providers import LLMProvider, build_provider
+from app.agent.runs import RunManager
 from app.case_store import CaseStore
 from app.config import (
     get_provider_status,
@@ -42,6 +43,7 @@ app.add_middleware(
 
 
 _intake_manager = IntakeJobManager()
+_run_manager = RunManager()
 
 
 def get_store() -> CaseStore:
@@ -54,6 +56,10 @@ def get_bridge() -> WorkerBridge:
 
 def get_intake_manager() -> IntakeJobManager:
     return _intake_manager
+
+
+def get_run_manager() -> RunManager:
+    return _run_manager
 
 
 def resolve_provider(req: "ChatRequest") -> LLMProvider:
@@ -84,6 +90,10 @@ class QueryRequest(BaseModel):
 
 class FindingStatusRequest(BaseModel):
     status: str
+
+
+class SteerRequest(BaseModel):
+    instruction: str
 
 
 class ChatRequest(BaseModel):
@@ -327,6 +337,46 @@ def list_chat_messages(
         raise _handle_error(exc) from exc
 
 
+@app.delete("/api/cases/{case_name}/messages")
+def clear_chat_messages(
+    case_name: str,
+    store: CaseStore = Depends(get_store),
+) -> dict[str, int]:
+    try:
+        return {"deleted": store.clear_messages(case_name)}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/chat/runs/{run_id}/stop")
+def stop_chat_run(
+    case_name: str,
+    run_id: str,
+    run_manager: RunManager = Depends(get_run_manager),
+) -> dict[str, str]:
+    try:
+        control = run_manager.get(run_id, case_name)
+        control.request_stop()
+        return {"status": "stopping", "run_id": run_id}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/chat/runs/{run_id}/steer")
+def steer_chat_run(
+    case_name: str,
+    run_id: str,
+    req: SteerRequest,
+    run_manager: RunManager = Depends(get_run_manager),
+) -> dict[str, str]:
+    try:
+        control = run_manager.get(run_id, case_name)
+        control.add_steering(req.instruction)
+        return {"status": "queued", "run_id": run_id}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
 @app.post("/api/cases/{case_name}/chat")
 def chat_turn(
     case_name: str,
@@ -367,6 +417,7 @@ def chat_stream(
     req: ChatRequest,
     store: CaseStore = Depends(get_store),
     bridge: WorkerBridge = Depends(get_bridge),
+    run_manager: RunManager = Depends(get_run_manager),
 ) -> StreamingResponse:
     try:
         # Validate case exists and provider config is valid before starting SSE stream
@@ -374,6 +425,8 @@ def chat_stream(
         provider = resolve_provider(req)
     except Exception as exc:
         raise _handle_error(exc) from exc
+
+    control = run_manager.create(case_name)
 
     def event_stream() -> Iterator[str]:
         try:
@@ -384,10 +437,13 @@ def chat_stream(
                 store=store,
                 bridge=bridge,
                 max_steps=req.max_steps,
+                control=control,
             ):
                 yield f"data: {json.dumps(event, default=str)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+        finally:
+            run_manager.remove(control.run_id)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 

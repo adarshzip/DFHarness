@@ -137,10 +137,12 @@ export interface ChatMessage {
 }
 
 export type StreamEvent =
+  | { type: "run_started"; run_id: string }
   | { type: "step_start"; step: number; max_steps: number }
   | { type: "usage"; step: number; usage: { input_tokens: number; output_tokens: number } }
   | { type: "reasoning"; step: number; content: string }
   | { type: "rationale"; step: number; content: string }
+  | { type: "steering_applied"; step: number; content: string }
   | { type: "tool_call"; step?: number; id: string; name: string; arguments: Record<string, unknown> }
   | {
       type: "tool_result";
@@ -151,6 +153,7 @@ export type StreamEvent =
       duration_ms?: number;
       result: Record<string, unknown>;
     }
+  | { type: "stopped"; steps: number }
   | { type: "assistant_message"; content: string; message_id: number }
   | { type: "done"; steps: number }
   | { type: "error"; detail: string };

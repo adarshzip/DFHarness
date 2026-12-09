@@ -1,4 +1,4 @@
-"""Bounded forensic agent loop with live event streaming and message persistence."""
+"""Bounded forensic agent loop with live event streaming, stop, and steering."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any
 
 from app.agent.prompt import FORENSIC_SYSTEM_PROMPT
 from app.agent.providers import LLMProvider
+from app.agent.runs import RunControl
 from app.agent.tools import AGENT_TOOLS, AgentToolkit
 from app.case_store import CaseStore
 from app.worker_bridge import WorkerBridge
@@ -21,6 +22,7 @@ def run_agent_turn(
     store: CaseStore,
     bridge: WorkerBridge,
     max_steps: int = 12,
+    control: RunControl | None = None,
 ) -> Generator[dict[str, Any], None, dict[str, Any]]:
     """Run one user turn through the tool-calling loop, yielding progress events."""
     prior_messages = store.list_messages(case_name)
@@ -38,8 +40,26 @@ def run_agent_turn(
     final_content = ""
     steps_taken = 0
     user_persisted = False
+    stopped = False
+
+    if control is not None:
+        yield {"type": "run_started", "run_id": control.run_id}
 
     for step in range(1, max_steps + 1):
+        if control is not None and control.is_stopped():
+            stopped = True
+            break
+
+        if control is not None and step > 1:
+            for instr in control.drain_steering():
+                steered_text = f"[Analyst steering]: {instr}"
+                conversation.append({"role": "user", "content": steered_text})
+                if not user_persisted:
+                    store.append_message(case_name, role="user", content=user_message)
+                    user_persisted = True
+                store.append_message(case_name, role="user", content=steered_text)
+                yield {"type": "steering_applied", "step": step, "content": instr}
+
         steps_taken = step
         yield {"type": "step_start", "step": step, "max_steps": max_steps}
         response = provider.complete(FORENSIC_SYSTEM_PROMPT, conversation, AGENT_TOOLS)
@@ -74,6 +94,10 @@ def run_agent_turn(
         )
 
         for tc_idx, tc in enumerate(response.tool_calls):
+            if control is not None and control.is_stopped():
+                stopped = True
+                break
+
             yield {
                 "type": "tool_call",
                 "step": step,
@@ -122,17 +146,30 @@ def run_agent_turn(
                     "content": json.dumps(result, default=str),
                 }
             )
+
+        if stopped:
+            break
     else:
-        yield {"type": "step_start", "step": max_steps, "max_steps": max_steps}
-        summary_resp = provider.complete(FORENSIC_SYSTEM_PROMPT, conversation, [])
-        if summary_resp.usage:
-            yield {"type": "usage", "step": max_steps, "usage": summary_resp.usage}
-        if summary_resp.reasoning:
-            reasoning_trace.append({"step": max_steps, "content": summary_resp.reasoning})
-            yield {"type": "reasoning", "step": max_steps, "content": summary_resp.reasoning}
-        final_content = summary_resp.content or (
-            f"Stopped after reaching the {max_steps}-step tool limit."
-        )
+        if control is not None and control.is_stopped():
+            stopped = True
+        else:
+            yield {"type": "step_start", "step": max_steps, "max_steps": max_steps}
+            summary_resp = provider.complete(FORENSIC_SYSTEM_PROMPT, conversation, [])
+            if summary_resp.usage:
+                yield {"type": "usage", "step": max_steps, "usage": summary_resp.usage}
+            if summary_resp.reasoning:
+                reasoning_trace.append({"step": max_steps, "content": summary_resp.reasoning})
+                yield {"type": "reasoning", "step": max_steps, "content": summary_resp.reasoning}
+            final_content = summary_resp.content or (
+                f"Stopped after reaching the {max_steps}-step tool limit."
+            )
+
+    if stopped:
+        final_content = "Investigation stopped by analyst."
+        yield {"type": "stopped", "steps": steps_taken}
+
+    if not user_persisted:
+        store.append_message(case_name, role="user", content=user_message)
 
     saved = store.append_message(
         case_name,
@@ -147,4 +184,5 @@ def run_agent_turn(
         "tool_trace": recorded_tool_trace,
         "reasoning_trace": reasoning_trace,
         "steps": steps_taken,
+        "stopped": stopped,
     }
