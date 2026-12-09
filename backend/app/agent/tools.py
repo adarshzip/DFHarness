@@ -17,7 +17,6 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {},
-            "required": [],
         },
     },
     {
@@ -32,7 +31,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "sql": {"type": "string", "description": "Single read-only SQL SELECT/WITH/DESCRIBE/SHOW query."},
-                "limit": {"type": "integer", "description": "Maximum rows to return (1-1000, default 100).", "default": 100},
+                "limit": {"type": "integer", "description": "Maximum rows to return (1-1000, default 100)."},
             },
             "required": ["sql"],
         },
@@ -80,7 +79,6 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {},
-            "required": [],
         },
     },
     {
@@ -90,9 +88,13 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "extracted_file_id": {"type": "integer", "description": "ID from extract_file or list_extracted_files."},
-                "mode": {"type": "string", "enum": ["text", "hex", "strings"], "default": "text"},
-                "offset": {"type": "integer", "description": "Byte offset to start reading from.", "default": 0},
-                "length": {"type": "integer", "description": "Number of bytes to read (1-65536).", "default": 4096},
+                "mode": {
+                    "type": "string",
+                    "enum": ["text", "hex", "strings"],
+                    "description": "Inspection mode (default text).",
+                },
+                "offset": {"type": "integer", "description": "Byte offset to start reading from (default 0)."},
+                "length": {"type": "integer", "description": "Number of bytes to read (1-65536, default 4096)."},
             },
             "required": ["extracted_file_id"],
         },
@@ -123,7 +125,18 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "assessment": {"type": "string", "description": "Conservative forensic assessment separated from observation."},
                 "artifact_ref": {
                     "type": "object",
-                    "description": "Structured reference (for example partition_id, inode, mft_entry, registry_key, or event_record_id).",
+                    "description": "Structured reference identifying the supporting artifact.",
+                    "properties": {
+                        "table": {"type": "string", "description": "DuckDB table name, if applicable."},
+                        "partition_id": {"type": "integer", "description": "Partition ID."},
+                        "inode": {"type": "string", "description": "TSK inode or MFT attribute ID."},
+                        "mft_entry": {"type": "string", "description": "NTFS MFT entry or sequence number."},
+                        "registry_key": {"type": "string", "description": "Windows Registry hive and key path."},
+                        "event_record_id": {"type": "string", "description": "EVTX record number and Event ID."},
+                        "extracted_file_id": {"type": "integer", "description": "Extracted file ID."},
+                        "path": {"type": "string", "description": "Filesystem path inside the image."},
+                        "notes": {"type": "string", "description": "Additional structured reference details."},
+                    },
                 },
                 "audit_ids": {
                     "type": "array",

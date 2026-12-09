@@ -26,6 +26,34 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
 
 
+def _format_api_error(exc: Exception) -> str:
+    """Extract a readable message from OpenAI, Anthropic, or Gemini error responses."""
+    response = getattr(exc, "response", None)
+    status_code = getattr(exc, "status_code", None) or (
+        getattr(response, "status_code", None) if response is not None else None
+    )
+    if response is not None:
+        raw_text = getattr(response, "text", "") or ""
+        if raw_text:
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                    parsed = parsed[0]
+                if isinstance(parsed, dict):
+                    err = parsed.get("error")
+                    if isinstance(err, dict):
+                        msg = err.get("message") or str(err)
+                        status_txt = err.get("status")
+                        prefix = f"Provider error ({status_code}" + (f" {status_txt}" if status_txt else "") + ")"
+                        return f"{prefix}: {msg}"
+                    if parsed.get("message"):
+                        return f"Provider error ({status_code}): {parsed['message']}"
+            except json.JSONDecodeError:
+                pass
+            return f"Provider error ({status_code}): {raw_text[:400]}"
+    return str(exc)
+
+
 class LLMProvider(ABC):
     """Base interface for cloud and test LLM providers."""
 
@@ -98,7 +126,10 @@ class OpenAIProvider(LLMProvider):
                 for t in tools
             ]
 
-        resp = self.client.chat.completions.create(**kwargs)
+        try:
+            resp = self.client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            raise RuntimeError(_format_api_error(exc)) from exc
         choice = resp.choices[0].message
         parsed_calls: list[ToolCall] = []
         for tc in choice.tool_calls or []:
@@ -182,7 +213,10 @@ class AnthropicProvider(LLMProvider):
                 for t in tools
             ]
 
-        resp = self.client.messages.create(**kwargs)
+        try:
+            resp = self.client.messages.create(**kwargs)
+        except Exception as exc:
+            raise RuntimeError(_format_api_error(exc)) from exc
         text_parts: list[str] = []
         parsed_calls: list[ToolCall] = []
         for block in resp.content:

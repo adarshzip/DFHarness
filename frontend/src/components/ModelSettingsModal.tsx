@@ -8,12 +8,33 @@ interface ModelSettingsModalProps {
   onClose: () => void;
 }
 
-const DEFAULT_MODELS: Record<ProviderName, string> = {
-  openai: "gpt-4o",
-  anthropic: "claude-sonnet-4-5",
-  gemini: "gemini-2.5-pro",
-  openai_compatible: "qwen2.5-coder",
+const MODEL_PRESETS: Record<ProviderName, { id: string; label: string }[]> = {
+  gemini: [
+    { id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
+    { id: "gemini-2.5-flash", label: "gemini-2.5-flash" },
+    { id: "gemini-2.0-flash", label: "gemini-2.0-flash" },
+  ],
+  openai: [
+    { id: "gpt-4o", label: "gpt-4o" },
+    { id: "gpt-4o-mini", label: "gpt-4o-mini" },
+    { id: "o3-mini", label: "o3-mini" },
+  ],
+  anthropic: [
+    { id: "claude-sonnet-4-5", label: "claude-sonnet-4-5" },
+    { id: "claude-opus-4-1", label: "claude-opus-4-1" },
+    { id: "claude-3-5-haiku-latest", label: "claude-3-5-haiku-latest" },
+  ],
+  openai_compatible: [
+    { id: "qwen2.5-coder", label: "qwen2.5-coder" },
+    { id: "llama3.3", label: "llama3.3" },
+  ],
 };
+
+const CUSTOM_OPTION = "__custom__";
+
+function isPresetModel(provider: ProviderName, modelId: string): boolean {
+  return MODEL_PRESETS[provider].some((item) => item.id === modelId);
+}
 
 export function ModelSettingsModal({
   config,
@@ -22,20 +43,31 @@ export function ModelSettingsModal({
   onClose,
 }: ModelSettingsModalProps) {
   const [provider, setProvider] = useState<ProviderName>(config.provider);
-  const [model, setModel] = useState(config.model);
+  const [selectedPreset, setSelectedPreset] = useState<string>(
+    isPresetModel(config.provider, config.model) ? config.model : CUSTOM_OPTION
+  );
+  const [customModel, setCustomModel] = useState<string>(
+    isPresetModel(config.provider, config.model) ? "" : config.model
+  );
   const [apiKey, setApiKey] = useState(config.apiKey);
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
 
   function handleProviderChange(nextProvider: ProviderName) {
     setProvider(nextProvider);
-    setModel(DEFAULT_MODELS[nextProvider]);
+    const defaultId = MODEL_PRESETS[nextProvider][0].id;
+    setSelectedPreset(defaultId);
+    setCustomModel("");
   }
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    const resolvedModel =
+      selectedPreset === CUSTOM_OPTION
+        ? customModel.trim() || MODEL_PRESETS[provider][0].id
+        : selectedPreset;
     onSave({
       provider,
-      model: model.trim() || DEFAULT_MODELS[provider],
+      model: resolvedModel,
       apiKey: apiKey.trim(),
       baseUrl: baseUrl.trim(),
     });
@@ -85,14 +117,33 @@ export function ModelSettingsModal({
             </select>
           </div>
           <div className="form-field">
-            <label htmlFor="model-name">Model ID</label>
-            <input
-              id="model-name"
-              className="input mono"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-            />
+            <label htmlFor="model-preset">Model</label>
+            <select
+              id="model-preset"
+              className="select mono"
+              value={selectedPreset}
+              onChange={(e) => setSelectedPreset(e.target.value)}
+            >
+              {MODEL_PRESETS[provider].map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.label}
+                </option>
+              ))}
+              <option value={CUSTOM_OPTION}>Custom model ID...</option>
+            </select>
           </div>
+          {selectedPreset === CUSTOM_OPTION && (
+            <div className="form-field">
+              <label htmlFor="model-custom-name">Custom Model ID</label>
+              <input
+                id="model-custom-name"
+                className="input mono"
+                placeholder="Enter exact model ID"
+                value={customModel}
+                onChange={(e) => setCustomModel(e.target.value)}
+              />
+            </div>
+          )}
           <div className="form-field">
             <label htmlFor="model-api-key">API Key (session only)</label>
             <input

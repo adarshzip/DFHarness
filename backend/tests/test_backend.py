@@ -423,3 +423,50 @@ def test_async_intake_job_manager(
         assert (cases_dir / "My_Disk" / "case_meta.json").is_file()
     finally:
         app.dependency_overrides.clear()
+
+
+def test_agent_tools_gemini_schema_compatibility() -> None:
+    from app.agent.tools import AGENT_TOOLS
+
+    def _walk_schema(node: dict, is_root: bool = False) -> None:
+        assert "default" not in node
+        if node.get("type") == "object" and not is_root:
+            props = node.get("properties")
+            assert isinstance(props, dict) and len(props) > 0
+        for prop in (node.get("properties") or {}).values():
+            _walk_schema(prop, is_root=False)
+        if "items" in node and isinstance(node["items"], dict):
+            _walk_schema(node["items"], is_root=False)
+
+    for tool in AGENT_TOOLS:
+        params = tool["parameters"]
+        if params.get("required") == []:
+            raise AssertionError(f"Tool {tool['name']} should omit empty required list")
+        _walk_schema(params, is_root=True)
+
+
+def test_format_api_error_parses_gemini_array_payload() -> None:
+    from app.agent.providers import _format_api_error
+
+    class FakeResponse:
+        status_code = 400
+        text = json.dumps(
+            [
+                {
+                    "error": {
+                        "code": 400,
+                        "message": "models/gemini-4-hydrogen is not found for API version v1beta",
+                        "status": "INVALID_ARGUMENT",
+                    }
+                }
+            ]
+        )
+
+    class FakeErr(Exception):
+        status_code = 400
+        response = FakeResponse()
+
+    msg = _format_api_error(FakeErr("Error code: 400"))
+    assert "400" in msg
+    assert "INVALID_ARGUMENT" in msg
+    assert "gemini-4-hydrogen is not found" in msg
