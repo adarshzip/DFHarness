@@ -81,7 +81,12 @@ def run_agent_turn(
             yield {"type": "rationale", "step": step, "content": response.content}
 
         assistant_tool_calls = [
-            {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+            {
+                "id": tc.id,
+                "name": tc.name,
+                "arguments": tc.arguments,
+                **({"extra_content": tc.extra_content} if tc.extra_content is not None else {}),
+            }
             for tc in response.tool_calls
         ]
         conversation.append(

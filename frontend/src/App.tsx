@@ -288,7 +288,9 @@ export function App() {
               >
                 <ScrollText size={14} />
                 <span>Audit Log</span>
-                <span className="tab-count">{auditEntries.length}</span>
+                <span className="tab-count">
+                  {auditEntries.filter((e) => e.initiator === "agent").length}
+                </span>
               </button>
             </nav>
 

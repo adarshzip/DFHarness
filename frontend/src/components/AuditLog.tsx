@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { AuditEntry } from "../api/types";
 
 interface AuditLogProps {
@@ -8,8 +8,16 @@ interface AuditLogProps {
 }
 
 export function AuditLog({ entries, highlightedAuditId, onClearHighlight }: AuditLogProps) {
-  const [initiatorFilter, setInitiatorFilter] = useState<string>("all");
+  const [initiatorFilter, setInitiatorFilter] = useState<string>("agent");
   const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    if (highlightedAuditId === null) return;
+    const match = entries.find((e) => e.id === highlightedAuditId);
+    if (match && initiatorFilter !== "all" && match.initiator !== initiatorFilter) {
+      setInitiatorFilter("all");
+    }
+  }, [highlightedAuditId, entries, initiatorFilter]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -31,7 +39,9 @@ export function AuditLog({ entries, highlightedAuditId, onClearHighlight }: Audi
       <div className="panel-card">
         <div className="panel-header" style={{ marginBottom: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className="panel-title">Immutable Audit Log ({entries.length})</span>
+            <span className="panel-title">
+              Immutable Audit Log ({filtered.length} / {entries.length})
+            </span>
             {highlightedAuditId !== null && (
               <button type="button" className="audit-chip" onClick={onClearHighlight}>
                 Focused #{highlightedAuditId} (clear)

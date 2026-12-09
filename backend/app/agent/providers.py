@@ -16,6 +16,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    extra_content: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -101,8 +102,9 @@ class OpenAIProvider(LLMProvider):
                 entry: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
                 tcs = msg.get("tool_calls") or []
                 if tcs:
-                    entry["tool_calls"] = [
-                        {
+                    serialized_calls: list[dict[str, Any]] = []
+                    for tc in tcs:
+                        tc_dict: dict[str, Any] = {
                             "id": tc["id"],
                             "type": "function",
                             "function": {
@@ -110,8 +112,10 @@ class OpenAIProvider(LLMProvider):
                                 "arguments": json.dumps(tc["arguments"]),
                             },
                         }
-                        for tc in tcs
-                    ]
+                        if tc.get("extra_content"):
+                            tc_dict["extra_content"] = tc["extra_content"]
+                        serialized_calls.append(tc_dict)
+                    entry["tool_calls"] = serialized_calls
                 oai_messages.append(entry)
             elif role == "tool":
                 oai_messages.append(
@@ -181,7 +185,17 @@ class OpenAIProvider(LLMProvider):
         for tc in choice.tool_calls or []:
             raw_args = tc.function.arguments or "{}"
             args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            parsed_calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args))
+            tc_extra = getattr(tc, "extra_content", None) or (
+                getattr(tc, "model_extra", None) or {}
+            ).get("extra_content")
+            parsed_calls.append(
+                ToolCall(
+                    id=tc.id,
+                    name=tc.function.name,
+                    arguments=args,
+                    extra_content=tc_extra,
+                )
+            )
         return LLMResponse(
             content=choice.content or "",
             tool_calls=parsed_calls,

@@ -620,3 +620,60 @@ def test_fetch_provider_models_gemini_filters_and_strips_prefix(
         "provider": "gemini",
         "models": ["gemini-2.5-flash", "gemini-2.5-pro"],
     }
+
+
+def test_openai_provider_preserves_gemini_thought_signature() -> None:
+    from types import SimpleNamespace
+    from app.agent.providers import OpenAIProvider
+
+    captured_payloads: list[dict] = []
+
+    class FakeCompletions:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def create(self, **kwargs):
+            captured_payloads.append(kwargs)
+            self.calls += 1
+            if self.calls == 1:
+                tc = SimpleNamespace(
+                    id="call_1",
+                    function=SimpleNamespace(name="get_case_summary", arguments="{}"),
+                    extra_content={"google": {"thought_signature": "sig_abc123"}},
+                )
+                msg = SimpleNamespace(content="", tool_calls=[tc], model_extra={})
+                return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+            msg = SimpleNamespace(content="Done.", tool_calls=None, model_extra={})
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+
+    provider = OpenAIProvider(api_key="test", model="gemini-2.5-pro")
+    provider.client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+
+    r1 = provider.complete("sys", [{"role": "user", "content": "hi"}], [])
+    assert len(r1.tool_calls) == 1
+    assert r1.tool_calls[0].extra_content == {"google": {"thought_signature": "sig_abc123"}}
+
+    provider.complete(
+        "sys",
+        [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": r1.tool_calls[0].id,
+                        "name": r1.tool_calls[0].name,
+                        "arguments": r1.tool_calls[0].arguments,
+                        "extra_content": r1.tool_calls[0].extra_content,
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "{}"},
+        ],
+        [],
+    )
+    sent_assistant = captured_payloads[1]["messages"][2]
+    assert sent_assistant["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "sig_abc123"}
+    }
