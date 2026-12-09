@@ -803,3 +803,290 @@ def test_query_extracted_sqlite_readonly_and_audited(seeded_env: Path) -> None:
             extracted_file_id=db_file_id,
             sql="DELETE FROM transfers",
         )
+
+
+def test_search_extracted_file(seeded_env: Path) -> None:
+    from app.agent.tools import AgentToolkit
+
+    case_dir = seeded_env / "demo_case"
+    log_path = case_dir / "extracted" / "p1" / "notes" / "teamviewer.log"
+    log_bytes = (
+        b"2023-08-18 03:20:01 Start logging\n"
+        b"2023-08-18 03:21:10 Session incoming from 198.51.100.42\n"
+        b"2023-08-18 03:21:15 FileTransfer: Sending IMG_2687.jpeg\n"
+        b"2023-08-18 03:21:20 FileTransfer: Sending IMG_2428.jpeg\n"
+        b"2023-08-18 03:22:00 Session closed\n"
+    )
+    log_path.write_bytes(log_bytes)
+    log_sha = hashlib.sha256(log_bytes).hexdigest()
+
+    s_conn = sqlite3.connect(str(case_dir / "case.sqlite"))
+    cur = s_conn.execute(
+        "INSERT INTO extracted_files (case_id, partition_id, inode, original_path, local_path, sha256, size_bytes, file_type, audit_id) "
+        "VALUES ('cid-1', 1, '14480', '/Program Files/TeamViewer/TeamViewer15_Logfile.log', '/case/extracted/p1/notes/teamviewer.log', ?, ?, 'ASCII text', 1)",
+        (log_sha, len(log_bytes)),
+    )
+    log_file_id = int(cur.lastrowid)
+    s_conn.commit()
+    s_conn.close()
+
+    store = CaseStore()
+    res = store.search_extracted_file(
+        "demo_case",
+        extracted_file_id=log_file_id,
+        pattern="filetransfer",
+        context_lines=1,
+        max_matches=1,
+        initiator="agent",
+    )
+    assert res["total_lines"] == 5
+    assert res["total_matches"] == 2
+    assert res["returned_matches"] == 1
+    assert res["truncated"] is True
+    assert res["audit_id"] >= 2
+    assert res["matches"][0]["line_number"] == 3
+    assert "IMG_2687.jpeg" in res["matches"][0]["line"]
+    assert res["matches"][0]["before"] == ["2023-08-18 03:21:10 Session incoming from 198.51.100.42"]
+    assert res["matches"][0]["after"] == ["2023-08-18 03:21:20 FileTransfer: Sending IMG_2428.jpeg"]
+
+    toolkit = AgentToolkit("demo_case", store, FakeBridge())  # type: ignore[arg-type]
+    regex_res = toolkit.execute(
+        "search_extracted_file",
+        {
+            "extracted_file_id": log_file_id,
+            "pattern": r"IMG_\d+\.jpeg",
+            "regex": True,
+            "context_lines": 0,
+        },
+    )
+    assert regex_res["total_matches"] == 2
+    assert regex_res["truncated"] is False
+
+    with pytest.raises(ValueError):
+        store.search_extracted_file("demo_case", extracted_file_id=log_file_id, pattern="[unclosed", regex=True)
+
+
+def test_summarize_directory_tree_and_expanded_triage(seeded_env: Path) -> None:
+    from app.agent.tools import AgentToolkit
+
+    case_dir = seeded_env / "demo_case"
+    d_conn = duckdb.connect(str(case_dir / "artifacts.duckdb"))
+    d_conn.execute(
+        "CREATE TABLE mft_entries ("
+        "ParentPath VARCHAR, FileName VARCHAR, FileSize BIGINT, EntryNumber INTEGER, "
+        "IsDirectory BOOLEAN, Created0x10 VARCHAR, LastModified0x10 VARCHAR)"
+    )
+    d_conn.executemany(
+        "INSERT INTO mft_entries VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (".", "Program Files (x68)", 0, 100, True, "2023-08-18T03:00:00Z", "2023-08-18T03:00:00Z"),
+            (".\\Users", "craig", 0, 101, True, "2023-07-16T23:00:00Z", "2023-07-16T23:00:00Z"),
+            (".\\Program Files (x68)", "Apple Mail", 0, 102, True, "2023-08-18T03:05:00Z", "2023-08-18T03:05:00Z"),
+            (".\\Program Files (x68)\\Apple Mail", "a.jpg", 1000, 103, False, "2023-08-18T03:05:01Z", "2023-08-18T03:05:02Z"),
+            (".\\Program Files (x68)\\Apple Mail", "b.jpg", 2000, 104, False, "2023-08-18T03:05:03Z", "2023-08-18T03:05:04Z"),
+            (".\\Program Files (x68)\\Mozilla Service Later", "c.jpg", 3500, 105, False, "2023-08-18T03:06:00Z", "2023-08-18T03:06:01Z"),
+            (".\\Program Files (x86)\\Legit", "app.exe", 5000, 106, False, "2023-07-16T00:00:00Z", "2023-07-16T00:00:00Z"),
+        ],
+    )
+    d_conn.execute(
+        "CREATE TABLE registry_entries (KeyPath VARCHAR, ValueName VARCHAR, ValueData VARCHAR, LastWriteTimestamp VARCHAR)"
+    )
+    d_conn.executemany(
+        "INSERT INTO registry_entries VALUES (?, ?, ?, ?)",
+        [
+            ("ROOT\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "Multiple", "TeamViewer", "2023-08-18T03:19:20Z"),
+            ("ROOT\\ControlSet001\\Enum\\USBSTOR", "Multiple", "SanDisk Cruzer Glide", "2023-08-18T03:02:42Z"),
+        ],
+    )
+    d_conn.execute("CREATE TABLE srum_network_usage (ExeInfo VARCHAR, BytesSent BIGINT, BytesRecvd BIGINT)")
+    d_conn.executemany(
+        "INSERT INTO srum_network_usage VALUES (?, ?, ?)",
+        [
+            ("TeamViewer.exe", 1048576, 4096),
+            ("TeamViewer.exe", 2048, 1024),
+        ],
+    )
+    d_conn.execute(
+        "CREATE TABLE jumplist_entries (AppIdDescription VARCHAR, LocalPath VARCHAR, Path VARCHAR, TargetIDAbsolutePath VARCHAR, LastModified VARCHAR, InteractionCount INTEGER)"
+    )
+    d_conn.execute(
+        "INSERT INTO jumplist_entries VALUES ('Windows Explorer', 'C:\\Program Files (x68)\\Apple Mail\\a.jpg', '', '', '2023-08-18T03:10:00Z', 2)"
+    )
+    d_conn.execute(
+        "CREATE TABLE shellbag_entries (AbsolutePath VARCHAR, Value VARCHAR, FirstInteracted VARCHAR, LastInteracted VARCHAR)"
+    )
+    d_conn.execute(
+        "INSERT INTO shellbag_entries VALUES ('Desktop\\Program Files (x68)', 'Program Files (x68)', '2023-08-18T03:06:00Z', '2023-08-18T03:11:00Z')"
+    )
+    d_conn.execute(
+        "CREATE TABLE lnk_entries (SourceFile VARCHAR, LocalPath VARCHAR, TargetIDAbsolutePath VARCHAR, DriveType VARCHAR, VolumeLabel VARCHAR, TargetModified VARCHAR)"
+    )
+    d_conn.execute(
+        "INSERT INTO lnk_entries VALUES ('a.lnk', 'E:\\a.jpg', '', 'Removable', 'CRUZER', '2023-08-18T03:12:00Z')"
+    )
+    d_conn.close()
+
+    store = CaseStore()
+    toolkit = AgentToolkit("demo_case", store, FakeBridge())  # type: ignore[arg-type]
+
+    tree = toolkit.execute("summarize_directory_tree", {"path_prefix": "/Program Files (x68)/"})
+    assert tree["normalized_prefix"] == ".\\Program Files (x68)"
+    assert tree["total_folders"] == 2
+    assert tree["total_files"] == 3
+    assert tree["truncated"] is False
+    assert tree["audit_id"] >= 2
+    assert [f["parent_path"] for f in tree["folders"]] == [
+        ".\\Program Files (x68)\\Apple Mail",
+        ".\\Program Files (x68)\\Mozilla Service Later",
+    ]
+    assert tree["folders"][0]["file_count"] == 2
+    assert tree["folders"][0]["total_bytes"] == 3000
+
+    overview = toolkit.execute("get_triage_overview", {})
+    assert len(overview["usb_devices"]) == 1
+    assert "SanDisk" in overview["usb_devices"][0][2]
+    assert overview["network_usage"] == [["TeamViewer.exe", 1050624, 5120]]
+    assert overview["recent_jumplists"][0][0] == "Windows Explorer"
+    assert overview["recent_shellbags"][0][0] == "Desktop\\Program Files (x68)"
+    assert overview["recent_lnk_files"][0][3] == "CRUZER"
+
+
+def test_prescripted_forensic_tools(seeded_env: Path) -> None:
+    from app.agent.tools import AgentToolkit
+
+    case_dir = seeded_env / "demo_case"
+    d_conn = duckdb.connect(str(case_dir / "artifacts.duckdb"))
+    d_conn.execute(
+        "CREATE TABLE mft_entries ("
+        "EntryNumber BIGINT, SequenceNumber BIGINT, ParentPath VARCHAR, FileName VARCHAR, "
+        "Extension VARCHAR, FileSize BIGINT, IsDirectory BOOLEAN, Created0x10 TIMESTAMP, LastModified0x10 TIMESTAMP)"
+    )
+    d_conn.executemany(
+        "INSERT INTO mft_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (10, 1, ".\\Program Files\\TeamViewer", "TeamViewer15_Logfile.log", ".log", 525407, False, "2023-08-18 03:19:00", "2023-08-18 04:05:00"),
+            (11, 1, ".\\Users\\craig\\AppData\\Local\\TeamViewer\\Cache", "thumb.log", ".log", 128, False, "2023-08-18 03:20:00", "2023-08-18 03:20:00"),
+            (12, 1, ".\\Program Files (x68)\\Apple Mail", "goat1.jpg", ".jpg", 12000, False, "2023-08-18 03:36:19", "2023-08-18 03:36:19"),
+            (13, 1, ".\\Program Files (x68)\\Apple Mail", "goat2.jpg", ".jpg", 15000, False, "2023-08-18 03:36:20", "2023-08-18 03:36:20"),
+            (14, 1, ".\\Windows\\WinSxS\\amd64_icons", "icon.png", ".png", 500, False, "2023-07-16 01:00:00", "2023-07-16 01:00:00"),
+            (15, 1, ".\\Windows\\INF", "setupapi.dev.log", ".log", 90000, False, "2023-07-16 01:00:00", "2023-08-18 03:02:45"),
+        ],
+    )
+    d_conn.execute(
+        "CREATE TABLE usn_journal (UpdateTimestamp TIMESTAMP, ParentPath VARCHAR, Name VARCHAR, UpdateReasons VARCHAR, EntryNumber BIGINT)"
+    )
+    d_conn.execute(
+        "INSERT INTO usn_journal VALUES ('2023-08-18 03:36:21', '.\\Program Files (x68)\\Apple Mail', 'goat1.jpg', 'FileCreate', 12)"
+    )
+    d_conn.execute(
+        "CREATE TABLE prefetch_timeline (RunTime TIMESTAMP, ExecutableName VARCHAR, SourceFilename VARCHAR)"
+    )
+    d_conn.execute(
+        "INSERT INTO prefetch_timeline VALUES ('2023-08-18 03:21:00', 'TEAMVIEWER.EXE', 'TEAMVIEWER.EXE-1234.pf')"
+    )
+    d_conn.execute("DELETE FROM prefetch_entries")
+    d_conn.execute("ALTER TABLE prefetch_entries ADD COLUMN FullPath VARCHAR")
+    d_conn.execute(
+        "INSERT INTO prefetch_entries VALUES ('TEAMVIEWER.EXE', 3, '2023-08-18 03:21:00', '\\VOLUME{1}\\PROGRAM FILES\\TEAMVIEWER\\TEAMVIEWER.EXE')"
+    )
+    d_conn.execute(
+        "CREATE TABLE registry_entries (HiveType VARCHAR, Category VARCHAR, KeyPath VARCHAR, ValueName VARCHAR, ValueData VARCHAR, LastWriteTimestamp TIMESTAMP)"
+    )
+    d_conn.executemany(
+        "INSERT INTO registry_entries VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("SYSTEM", "Devices", "ROOT\\ControlSet001\\Enum\\USBSTOR", "Multiple", "SanDisk Cruzer Glide", "2023-08-18 03:02:42"),
+            ("SYSTEM", "Devices", "ROOT\\MountedDevices", "\\DosDevices\\E:", "530061006e004400690073006b", "2023-08-18 03:02:43"),
+            ("SYSTEM", "Firewall", "ROOT\\ControlSet001\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules", "TV", "Action=Allow|App=TeamViewer.exe", "2023-08-18 03:19:30"),
+        ],
+    )
+    d_conn.execute(
+        "CREATE TABLE evtx_records (EventRecordId BIGINT, TimeCreated TIMESTAMP, EventId BIGINT, Provider VARCHAR, Channel VARCHAR, UserName VARCHAR, RemoteHost VARCHAR, ExecutableInfo VARCHAR, PayloadData1 VARCHAR, MapDescription VARCHAR, Payload VARCHAR)"
+    )
+    d_conn.executemany(
+        "INSERT INTO evtx_records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (101, "2023-08-18 03:19:40", 7045, "Service Control Manager", "System", None, None, "TeamViewer_Service.exe", "TeamViewer", "Service Installed", ""),
+            (102, "2023-08-18 03:22:00", 1149, "TerminalServices-RemoteConnectionManager", "Operational", "craig", "198.51.100.42", "", "craig", "Remote Desktop Auth", ""),
+        ],
+    )
+    d_conn.execute(
+        "CREATE TABLE lnk_entries (SourceFile VARCHAR, LocalPath VARCHAR, TargetIDAbsolutePath VARCHAR, DriveType VARCHAR, VolumeLabel VARCHAR, VolumeSerialNumber VARCHAR, SourceModified TIMESTAMP, TargetModified TIMESTAMP)"
+    )
+    d_conn.execute(
+        "INSERT INTO lnk_entries VALUES ('goat1.lnk', 'E:\\goat1.jpg', '', 'Removable', 'CRUZER', 'AABBCCDD', '2023-08-18 03:40:00', '2023-08-18 03:36:19')"
+    )
+    d_conn.execute(
+        "CREATE TABLE jumplist_entries (AppIdDescription VARCHAR, LocalPath VARCHAR, Path VARCHAR, TargetIDAbsolutePath VARCHAR, DriveType VARCHAR, VolumeLabel VARCHAR, LastModified TIMESTAMP, InteractionCount BIGINT)"
+    )
+    d_conn.execute(
+        "INSERT INTO jumplist_entries VALUES ('Windows Explorer', 'E:\\goat1.jpg', '', '', 'Removable', 'CRUZER', '2023-08-18 03:40:05', 1)"
+    )
+    d_conn.execute(
+        "CREATE TABLE browser_history (browser VARCHAR, username VARCHAR, url VARCHAR, title VARCHAR, visit_count BIGINT, last_visit_utc TIMESTAMPTZ)"
+    )
+    d_conn.execute(
+        "INSERT INTO browser_history VALUES ('chrome', 'craig', 'https://example.com', 'Example', 1, '2023-08-18 03:30:00+00:00')"
+    )
+    d_conn.execute(
+        "CREATE TABLE browser_downloads (browser VARCHAR, username VARCHAR, target_path VARCHAR, tab_url VARCHAR, total_bytes BIGINT, start_time_utc TIMESTAMPTZ, end_time_utc TIMESTAMPTZ)"
+    )
+    d_conn.execute(
+        "INSERT INTO browser_downloads VALUES ('chrome', 'craig', 'C:\\Users\\craig\\Downloads\\TeamViewer_Setup.exe', 'https://teamviewer.com', 40000000, '2023-08-18 03:18:00+00:00', '2023-08-18 03:18:20+00:00')"
+    )
+    d_conn.execute("CREATE TABLE srum_network_usage (ExeInfo VARCHAR, BytesSent BIGINT, BytesRecvd BIGINT)")
+    d_conn.execute("INSERT INTO srum_network_usage VALUES ('TeamViewer.exe', 900000, 120000)")
+    d_conn.close()
+
+    store = CaseStore()
+    toolkit = AgentToolkit("demo_case", store, FakeBridge())  # type: ignore[arg-type]
+
+    # 1. find_app_artifacts (excludes \Cache noise)
+    app_res = toolkit.execute("find_app_artifacts", {"app_name": "TeamViewer"})
+    assert app_res["audit_id"] >= 2
+    assert [f["FileName"] for f in app_res["artifact_files"]] == ["TeamViewer15_Logfile.log"]
+    assert app_res["prefetch"][0]["ExecutableName"] == "TEAMVIEWER.EXE"
+    assert len(app_res["registry"]) == 1
+    assert app_res["evtx"][0]["EventId"] == 7045
+
+    # 2. correlate_time_window
+    corr_res = toolkit.execute(
+        "correlate_time_window",
+        {"start_utc": "2023-08-18T03:15:00Z", "end_utc": "2023-08-18T03:45:00Z"},
+    )
+    assert corr_res["audit_id"] >= 3
+    assert len(corr_res["usn_journal"]) == 1
+    assert len(corr_res["prefetch_timeline"]) == 1
+    assert len(corr_res["evtx_records"]) == 2
+    assert len(corr_res["lnk_entries"]) == 1
+    assert len(corr_res["jumplist_entries"]) == 1
+    assert len(corr_res["browser_history"]) == 1
+    assert len(corr_res["browser_downloads"]) == 1
+
+    # 3. find_files_by_category (with and without system path exclusion)
+    cat_res = toolkit.execute(
+        "find_files_by_category",
+        {"category": "images", "exclude_system_paths": True},
+    )
+    assert cat_res["total_folders"] == 1
+    assert cat_res["total_files"] == 2
+    assert cat_res["folders"][0]["parent_path"] == ".\\Program Files (x68)\\Apple Mail"
+    with pytest.raises(ValueError):
+        toolkit.execute("find_files_by_category", {"category": "unknown_type"})
+
+    # 4. get_usb_history
+    usb_res = toolkit.execute("get_usb_history", {})
+    assert usb_res["audit_id"] >= 5
+    assert "SanDisk" in usb_res["usbstor"][0]["ValueData"]
+    assert usb_res["mounted_devices"][0]["ValueName"] == "\\DosDevices\\E:"
+    assert usb_res["removable_lnk_files"][0]["VolumeLabel"] == "CRUZER"
+    assert usb_res["removable_jumplists"][0]["LocalPath"] == "E:\\goat1.jpg"
+    assert usb_res["setupapi_logs"][0]["FileName"] == "setupapi.dev.log"
+
+    # 5. get_network_and_transfer_summary
+    net_res = toolkit.execute("get_network_and_transfer_summary", {})
+    assert net_res["audit_id"] >= 6
+    assert net_res["srum_network_usage"][0]["exe_info"] == "TeamViewer.exe"
+    assert net_res["firewall_rules"][0]["ValueName"] == "TV"
+    assert net_res["rdp_and_smb_events"][0]["EventId"] == 1149
+    assert net_res["browser_downloads"][0]["browser"] == "chrome"

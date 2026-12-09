@@ -24,11 +24,138 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Run standard baseline Windows DFIR triage queries across indexed artifacts: "
             "root-level directories with creation timestamps, user profiles, top 25 most "
-            "recent Prefetch executions (LastRun DESC), and Registry Uninstall software entries."
+            "recent Prefetch executions (LastRun DESC), Registry Uninstall software entries, "
+            "USBSTOR devices, SRUM network usage, and recent Jump List, Shellbag, and LNK entries."
         ),
         "parameters": {
             "type": "object",
             "properties": {},
+        },
+    },
+    {
+        "name": "summarize_directory_tree",
+        "description": (
+            "Group non-directory MFT file counts, byte totals, and timestamp bounds by ParentPath "
+            "under a directory prefix (for example '/Program Files (x68)/' or 'Users\\craig'). "
+            "Use this to enumerate all sibling subfolders in an anomalous or target tree before summarizing."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path_prefix": {
+                    "type": "string",
+                    "description": "Directory path prefix inside the volume (supports forward or backslashes).",
+                },
+                "max_folders": {
+                    "type": "integer",
+                    "description": "Maximum folder groups to return (1-500, default 100).",
+                },
+            },
+            "required": ["path_prefix"],
+        },
+    },
+    {
+        "name": "find_app_artifacts",
+        "description": (
+            "Locate an application's logs, databases, config files, folder layout, Prefetch runs, "
+            "Registry entries, and EVTX records in one call while filtering out cache directories."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "app_name": {
+                    "type": "string",
+                    "description": "Application name substring to search (for example TeamViewer, Discord, OneDrive).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum rows per artifact source (1-200, default 50).",
+                },
+            },
+            "required": ["app_name"],
+        },
+    },
+    {
+        "name": "correlate_time_window",
+        "description": (
+            "Build a multi-source UTC timeline slice across usn_journal, mft_entries, prefetch_timeline, "
+            "evtx_records, lnk_entries, jumplist_entries, browser_history, and browser_downloads."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "start_utc": {
+                    "type": "string",
+                    "description": "Window start in ISO-8601 UTC (for example 2023-08-18T03:00:00Z).",
+                },
+                "end_utc": {
+                    "type": "string",
+                    "description": "Window end in ISO-8601 UTC (for example 2023-08-18T04:15:00Z).",
+                },
+                "limit_per_source": {
+                    "type": "integer",
+                    "description": "Maximum rows returned per artifact table (1-200, default 50).",
+                },
+            },
+            "required": ["start_utc", "end_utc"],
+        },
+    },
+    {
+        "name": "find_files_by_category",
+        "description": (
+            "Group files across the entire volume by ParentPath for a category (images, archives, "
+            "documents, executables, torrents, or databases) to spot clusters outside normal user folders."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["images", "archives", "documents", "executables", "torrents", "databases"],
+                    "description": "File category to aggregate by ParentPath.",
+                },
+                "exclude_system_paths": {
+                    "type": "boolean",
+                    "description": "Exclude Windows\\WinSxS and Windows\\System32 noise (default false).",
+                },
+                "max_folders": {
+                    "type": "integer",
+                    "description": "Maximum ParentPath groups to return (1-500, default 100).",
+                },
+            },
+            "required": ["category"],
+        },
+    },
+    {
+        "name": "get_usb_history",
+        "description": (
+            "Consolidate USBSTOR and MountedDevices Registry keys, removable-drive LNK and Jump List "
+            "entries, and setupapi.dev.log MFT locations for USB device and volume correlation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum rows per USB artifact source (1-200, default 50).",
+                },
+            },
+        },
+    },
+    {
+        "name": "get_network_and_transfer_summary",
+        "description": (
+            "Consolidate SRUM network usage, SRUM network connections, Windows Firewall rules, "
+            "RDP/SMB logon and session Event IDs, and browser downloads."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum rows per network/transfer source (1-200, default 50).",
+                },
+            },
         },
     },
     {
@@ -112,6 +239,44 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "length": {"type": "integer", "description": "Number of bytes to read (1-65536, default 4096)."},
             },
             "required": ["extracted_file_id"],
+        },
+    },
+    {
+        "name": "search_extracted_file",
+        "description": (
+            "Search an extracted text or log file by substring or regex, returning matching "
+            "line numbers and surrounding context lines. Use this instead of paging byte slices "
+            "on large logs such as TeamViewer logs or setupapi.dev.log."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "extracted_file_id": {
+                    "type": "integer",
+                    "description": "ID from extract_file or list_extracted_files.",
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "Substring or regular expression to search for.",
+                },
+                "regex": {
+                    "type": "boolean",
+                    "description": "Interpret pattern as a Python regular expression (default false).",
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Match case sensitively (default false).",
+                },
+                "context_lines": {
+                    "type": "integer",
+                    "description": "Number of before/after context lines per match (0-10, default 2).",
+                },
+                "max_matches": {
+                    "type": "integer",
+                    "description": "Maximum matching lines to return (1-200, default 50).",
+                },
+            },
+            "required": ["extracted_file_id", "pattern"],
         },
     },
     {
@@ -223,6 +388,54 @@ class AgentToolkit:
         if name == "get_triage_overview":
             return self.store.get_triage_overview(self.case_name, initiator="agent")
 
+        if name == "summarize_directory_tree":
+            return self.store.summarize_directory_tree(
+                self.case_name,
+                path_prefix=str(arguments["path_prefix"]),
+                max_folders=int(arguments.get("max_folders", 100)),
+                initiator="agent",
+            )
+
+        if name == "find_app_artifacts":
+            return self.store.find_app_artifacts(
+                self.case_name,
+                app_name=str(arguments["app_name"]),
+                limit=int(arguments.get("limit", 50)),
+                initiator="agent",
+            )
+
+        if name == "correlate_time_window":
+            return self.store.correlate_time_window(
+                self.case_name,
+                start_utc=str(arguments["start_utc"]),
+                end_utc=str(arguments["end_utc"]),
+                limit_per_source=int(arguments.get("limit_per_source", 50)),
+                initiator="agent",
+            )
+
+        if name == "find_files_by_category":
+            return self.store.find_files_by_category(
+                self.case_name,
+                category=str(arguments["category"]),
+                exclude_system_paths=bool(arguments.get("exclude_system_paths", False)),
+                max_folders=int(arguments.get("max_folders", 100)),
+                initiator="agent",
+            )
+
+        if name == "get_usb_history":
+            return self.store.get_usb_history(
+                self.case_name,
+                limit=int(arguments.get("limit", 50)),
+                initiator="agent",
+            )
+
+        if name == "get_network_and_transfer_summary":
+            return self.store.get_network_and_transfer_summary(
+                self.case_name,
+                limit=int(arguments.get("limit", 50)),
+                initiator="agent",
+            )
+
         if name == "query_artifacts":
             return self.store.query_artifacts(
                 self.case_name,
@@ -266,6 +479,18 @@ class AgentToolkit:
                 mode=str(arguments.get("mode", "text")),
                 offset=int(arguments.get("offset", 0)),
                 length=int(arguments.get("length", 4096)),
+                initiator="agent",
+            )
+
+        if name == "search_extracted_file":
+            return self.store.search_extracted_file(
+                self.case_name,
+                extracted_file_id=int(arguments["extracted_file_id"]),
+                pattern=str(arguments["pattern"]),
+                regex=bool(arguments.get("regex", False)),
+                case_sensitive=bool(arguments.get("case_sensitive", False)),
+                context_lines=int(arguments.get("context_lines", 2)),
+                max_matches=int(arguments.get("max_matches", 50)),
                 initiator="agent",
             )
 

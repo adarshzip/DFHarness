@@ -20,12 +20,20 @@ import duckdb
 from PIL import Image
 
 from app.config import get_case_dir, get_cases_dir
+from app.forensic_queries import (
+    run_correlate_time_window,
+    run_find_app_artifacts,
+    run_find_files_by_category,
+    run_get_network_and_transfer_summary,
+    run_get_usb_history,
+)
 
 _VALID_FINDING_STATUSES = {"unverified", "verified", "rejected"}
 _READONLY_SQL_KEYWORDS = {"SELECT", "WITH", "DESCRIBE", "SHOW", "PRAGMA"}
 _TABLE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _PRINTABLE_RUN_RE = re.compile(rb"[\x20-\x7e]{4,}")
 MAX_INSPECT_BYTES = 65536
+MAX_SEARCH_FILE_BYTES = 50 * 1024 * 1024
 
 
 def _utc_now_iso() -> str:
@@ -380,6 +388,369 @@ class CaseStore:
         finally:
             conn.close()
 
+    def search_extracted_file(
+        self,
+        case_name: str,
+        extracted_file_id: int,
+        pattern: str,
+        regex: bool = False,
+        case_sensitive: bool = False,
+        context_lines: int = 2,
+        max_matches: int = 50,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Search an extracted text/log file by substring or regex with line context."""
+        if not pattern:
+            raise ValueError("pattern cannot be empty")
+        if context_lines < 0 or context_lines > 10:
+            raise ValueError("context_lines must be between 0 and 10")
+        if max_matches < 1 or max_matches > 200:
+            raise ValueError("max_matches must be between 1 and 200")
+
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            compiled = re.compile(pattern if regex else re.escape(pattern), flags)
+        except re.error as exc:
+            raise ValueError(f"Invalid regular expression: {exc}") from exc
+
+        case_dir, conn = self._open_sqlite(case_name)
+        started = time.monotonic()
+        try:
+            case_info = self._get_case_row(conn)
+            row = conn.execute(
+                "SELECT * FROM extracted_files WHERE id = ? AND case_id = ?",
+                (extracted_file_id, case_info["id"]),
+            ).fetchone()
+            if row is None:
+                raise FileNotFoundError(f"extracted_file_id {extracted_file_id} not found")
+
+            host_path = self._resolve_extracted_host_path(case_dir, row["local_path"])
+            if not host_path.is_file():
+                raise FileNotFoundError(f"Extracted file missing on disk: {host_path}")
+
+            total_size = host_path.stat().st_size
+            if total_size > MAX_SEARCH_FILE_BYTES:
+                raise ValueError(
+                    f"Extracted file exceeds {MAX_SEARCH_FILE_BYTES} bytes limit for search ({total_size} bytes)"
+                )
+
+            lines = host_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            matches: list[dict[str, Any]] = []
+            total_matches = 0
+            for idx, line in enumerate(lines):
+                if compiled.search(line):
+                    total_matches += 1
+                    if len(matches) < max_matches:
+                        before_start = max(0, idx - context_lines)
+                        matches.append(
+                            {
+                                "line_number": idx + 1,
+                                "line": line,
+                                "before": lines[before_start:idx] if context_lines > 0 else [],
+                                "after": lines[idx + 1 : idx + 1 + context_lines] if context_lines > 0 else [],
+                            }
+                        )
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            payload: dict[str, Any] = {
+                "extracted_file_id": extracted_file_id,
+                "original_path": row["original_path"],
+                "sha256": row["sha256"],
+                "total_lines": len(lines),
+                "total_matches": total_matches,
+                "returned_matches": len(matches),
+                "truncated": total_matches > max_matches,
+                "matches": matches,
+            }
+            audit_id = self._log_audit(
+                conn,
+                case_id=case_info["id"],
+                initiator=initiator,
+                tool_name="search_extracted_file",
+                command_line=(
+                    f"search id={extracted_file_id} regex={regex} "
+                    f"case_sensitive={case_sensitive} pattern={pattern!r}"
+                ),
+                args_obj={
+                    "extracted_file_id": extracted_file_id,
+                    "pattern": pattern,
+                    "regex": regex,
+                    "case_sensitive": case_sensitive,
+                    "context_lines": context_lines,
+                    "max_matches": max_matches,
+                },
+                exit_code=0,
+                output_bytes=json.dumps(payload).encode("utf-8"),
+                duration_ms=duration_ms,
+                output_path=row["local_path"],
+            )
+            payload["audit_id"] = audit_id
+            return payload
+        finally:
+            conn.close()
+
+    def summarize_directory_tree(
+        self,
+        case_name: str,
+        path_prefix: str,
+        max_folders: int = 100,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Group MFT file counts and timestamps by ParentPath under a directory prefix."""
+        if not path_prefix or not path_prefix.strip():
+            raise ValueError("path_prefix cannot be empty")
+        if max_folders < 1 or max_folders > 500:
+            raise ValueError("max_folders must be between 1 and 500")
+
+        cleaned = path_prefix.strip().replace("/", "\\")
+        cleaned = re.sub(r"^[A-Za-z]:", "", cleaned).strip("\\")
+        if cleaned in {"", "."}:
+            norm_prefix = "."
+        elif cleaned.startswith(".\\"):
+            norm_prefix = cleaned
+        else:
+            norm_prefix = f".\\{cleaned}"
+
+        case_dir, s_conn = self._open_sqlite(case_name)
+        duckdb_path = case_dir / "artifacts.duckdb"
+        if not duckdb_path.is_file():
+            s_conn.close()
+            raise FileNotFoundError(f"DuckDB database not found for {case_name!r}")
+
+        started = time.monotonic()
+        try:
+            case_info = self._get_case_row(s_conn)
+            d_conn = duckdb.connect(str(duckdb_path), read_only=True)
+            try:
+                tables = {
+                    r[0]
+                    for r in d_conn.execute(
+                        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+                    ).fetchall()
+                }
+                folders: list[dict[str, Any]] = []
+                total_folders = 0
+                total_files = 0
+                if "mft_entries" in tables:
+                    cols = {r[0] for r in d_conn.execute("DESCRIBE mft_entries").fetchall()}
+                    size_expr = "SUM(COALESCE(FileSize, 0))" if "FileSize" in cols else "NULL"
+                    created_expr = "MIN(Created0x10)" if "Created0x10" in cols else "NULL"
+                    modified_expr = "MAX(LastModified0x10)" if "LastModified0x10" in cols else "NULL"
+
+                    where_sql = (
+                        "(LOWER(ParentPath) = LOWER(?) OR STARTS_WITH(LOWER(ParentPath), LOWER(?))) "
+                        "AND COALESCE(IsDirectory, false) = false"
+                    )
+                    params = [norm_prefix, f"{norm_prefix}\\"]
+
+                    totals = d_conn.execute(
+                        f"SELECT COUNT(DISTINCT ParentPath), COUNT(*) FROM mft_entries WHERE {where_sql}",
+                        params,
+                    ).fetchone()
+                    total_folders = int(totals[0] or 0)
+                    total_files = int(totals[1] or 0)
+
+                    rows = d_conn.execute(
+                        f"""
+                        SELECT
+                            ParentPath,
+                            COUNT(*) AS file_count,
+                            {size_expr} AS total_bytes,
+                            {created_expr} AS earliest_created,
+                            {modified_expr} AS latest_modified
+                        FROM mft_entries
+                        WHERE {where_sql}
+                        GROUP BY ParentPath
+                        ORDER BY ParentPath ASC
+                        LIMIT ?
+                        """,
+                        [*params, max_folders],
+                    ).fetchall()
+                    for r in rows:
+                        folders.append(
+                            {
+                                "parent_path": r[0],
+                                "file_count": int(r[1]),
+                                "total_bytes": int(r[2]) if r[2] is not None else None,
+                                "earliest_created": _serialize_value(r[3]),
+                                "latest_modified": _serialize_value(r[4]),
+                            }
+                        )
+            finally:
+                d_conn.close()
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            payload: dict[str, Any] = {
+                "normalized_prefix": norm_prefix,
+                "folders": folders,
+                "total_folders": total_folders,
+                "total_files": total_files,
+                "truncated": total_folders > max_folders,
+            }
+            audit_id = self._log_audit(
+                s_conn,
+                case_id=case_info["id"],
+                initiator=initiator,
+                tool_name="summarize_directory_tree",
+                command_line=f"tree_summary[mft_entries]: prefix={norm_prefix} max_folders={max_folders}",
+                args_obj={"path_prefix": path_prefix, "normalized_prefix": norm_prefix, "max_folders": max_folders},
+                exit_code=0,
+                output_bytes=json.dumps(payload).encode("utf-8"),
+                duration_ms=duration_ms,
+            )
+            payload["audit_id"] = audit_id
+            return payload
+        finally:
+            s_conn.close()
+
+    def _run_duckdb_preset(
+        self,
+        case_name: str,
+        tool_name: str,
+        command_line: str,
+        args_obj: dict[str, Any],
+        initiator: str,
+        fn: Any,
+    ) -> dict[str, Any]:
+        """Run a read-only DuckDB forensic preset query and record it in audit_log."""
+        case_dir, s_conn = self._open_sqlite(case_name)
+        duckdb_path = case_dir / "artifacts.duckdb"
+        if not duckdb_path.is_file():
+            s_conn.close()
+            raise FileNotFoundError(f"DuckDB database not found for {case_name!r}")
+
+        started = time.monotonic()
+        try:
+            case_info = self._get_case_row(s_conn)
+            d_conn = duckdb.connect(str(duckdb_path), read_only=True)
+            try:
+                payload = fn(d_conn)
+            finally:
+                d_conn.close()
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            audit_id = self._log_audit(
+                s_conn,
+                case_id=case_info["id"],
+                initiator=initiator,
+                tool_name=tool_name,
+                command_line=command_line,
+                args_obj=args_obj,
+                exit_code=0,
+                output_bytes=json.dumps(payload).encode("utf-8"),
+                duration_ms=duration_ms,
+            )
+            payload["audit_id"] = audit_id
+            return payload
+        finally:
+            s_conn.close()
+
+    def find_app_artifacts(
+        self,
+        case_name: str,
+        app_name: str,
+        limit: int = 50,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Locate MFT logs/databases, folders, Prefetch, Registry, and EVTX rows for an app."""
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="find_app_artifacts",
+            command_line=f"find_app_artifacts: app={app_name!r} limit={limit}",
+            args_obj={"app_name": app_name, "limit": limit},
+            initiator=initiator,
+            fn=lambda d_conn: run_find_app_artifacts(d_conn, app_name=app_name, limit=limit),
+        )
+
+    def correlate_time_window(
+        self,
+        case_name: str,
+        start_utc: str,
+        end_utc: str,
+        limit_per_source: int = 50,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Query indexed artifact tables across a UTC time window."""
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="correlate_time_window",
+            command_line=f"correlate_time_window: {start_utc} .. {end_utc} limit={limit_per_source}",
+            args_obj={
+                "start_utc": start_utc,
+                "end_utc": end_utc,
+                "limit_per_source": limit_per_source,
+            },
+            initiator=initiator,
+            fn=lambda d_conn: run_correlate_time_window(
+                d_conn,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                limit_per_source=limit_per_source,
+            ),
+        )
+
+    def find_files_by_category(
+        self,
+        case_name: str,
+        category: str,
+        exclude_system_paths: bool = False,
+        max_folders: int = 100,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Group MFT files by ParentPath for a target file extension category."""
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="find_files_by_category",
+            command_line=(
+                f"find_files_by_category: category={category!r} "
+                f"exclude_system_paths={exclude_system_paths} max_folders={max_folders}"
+            ),
+            args_obj={
+                "category": category,
+                "exclude_system_paths": exclude_system_paths,
+                "max_folders": max_folders,
+            },
+            initiator=initiator,
+            fn=lambda d_conn: run_find_files_by_category(
+                d_conn,
+                category=category,
+                exclude_system_paths=exclude_system_paths,
+                max_folders=max_folders,
+            ),
+        )
+
+    def get_usb_history(
+        self,
+        case_name: str,
+        limit: int = 50,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Consolidate USB Registry keys, removable LNK/Jump Lists, and setupapi log locations."""
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="get_usb_history",
+            command_line=f"get_usb_history: limit={limit}",
+            args_obj={"limit": limit},
+            initiator=initiator,
+            fn=lambda d_conn: run_get_usb_history(d_conn, limit=limit),
+        )
+
+    def get_network_and_transfer_summary(
+        self,
+        case_name: str,
+        limit: int = 50,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Consolidate SRUM network telemetry, Firewall rules, RDP/SMB events, and downloads."""
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="get_network_and_transfer_summary",
+            command_line=f"get_network_and_transfer_summary: limit={limit}",
+            args_obj={"limit": limit},
+            initiator=initiator,
+            fn=lambda d_conn: run_get_network_and_transfer_summary(d_conn, limit=limit),
+        )
+
     def get_extracted_file_raw(self, case_name: str, extracted_file_id: int) -> tuple[Path, str]:
         """Resolve an extracted file path safely under extracted/ and return (path, mime_type)."""
         case_dir, conn = self._open_sqlite(case_name)
@@ -472,6 +843,11 @@ class CaseStore:
                 "user_profiles": [],
                 "recent_executions": [],
                 "installed_software": [],
+                "usb_devices": [],
+                "network_usage": [],
+                "recent_jumplists": [],
+                "recent_shellbags": [],
+                "recent_lnk_files": [],
             }
             if duckdb_path.is_file():
                 d_conn = duckdb.connect(str(duckdb_path), read_only=True)
@@ -517,6 +893,75 @@ class CaseStore:
                                 "ORDER BY LastWriteTimestamp DESC NULLS LAST LIMIT 50"
                             ).fetchall()
                         ]
+                        try:
+                            overview["usb_devices"] = [
+                                [_serialize_value(v) for v in row]
+                                for row in d_conn.execute(
+                                    "SELECT KeyPath, ValueName, ValueData, LastWriteTimestamp "
+                                    "FROM registry_entries WHERE LOWER(KeyPath) LIKE '%usbstor%' "
+                                    "ORDER BY LastWriteTimestamp DESC NULLS LAST LIMIT 50"
+                                ).fetchall()
+                            ]
+                        except duckdb.Error:
+                            pass
+                    if "srum_network_usage" in tables:
+                        try:
+                            srum_cols = {
+                                r[0] for r in d_conn.execute("DESCRIBE srum_network_usage").fetchall()
+                            }
+                            if {"ExeInfo", "BytesSent"}.issubset(srum_cols):
+                                recvd_expr = (
+                                    "SUM(CAST(BytesRecvd AS BIGINT)) AS TotalRecvd"
+                                    if "BytesRecvd" in srum_cols
+                                    else "NULL AS TotalRecvd"
+                                )
+                                overview["network_usage"] = [
+                                    [_serialize_value(v) for v in row]
+                                    for row in d_conn.execute(
+                                        f"SELECT ExeInfo, SUM(CAST(BytesSent AS BIGINT)) AS TotalSent, "
+                                        f"{recvd_expr} FROM srum_network_usage "
+                                        "GROUP BY ExeInfo ORDER BY TotalSent DESC NULLS LAST LIMIT 25"
+                                    ).fetchall()
+                                ]
+                        except duckdb.Error:
+                            pass
+                    if "jumplist_entries" in tables:
+                        try:
+                            overview["recent_jumplists"] = [
+                                [_serialize_value(v) for v in row]
+                                for row in d_conn.execute(
+                                    "SELECT AppIdDescription, "
+                                    "COALESCE(NULLIF(LocalPath, ''), NULLIF(Path, ''), TargetIDAbsolutePath) AS TargetPath, "
+                                    "LastModified, InteractionCount "
+                                    "FROM jumplist_entries ORDER BY LastModified DESC NULLS LAST LIMIT 25"
+                                ).fetchall()
+                            ]
+                        except duckdb.Error:
+                            pass
+                    if "shellbag_entries" in tables:
+                        try:
+                            overview["recent_shellbags"] = [
+                                [_serialize_value(v) for v in row]
+                                for row in d_conn.execute(
+                                    "SELECT AbsolutePath, Value, FirstInteracted, LastInteracted "
+                                    "FROM shellbag_entries ORDER BY LastInteracted DESC NULLS LAST LIMIT 25"
+                                ).fetchall()
+                            ]
+                        except duckdb.Error:
+                            pass
+                    if "lnk_entries" in tables:
+                        try:
+                            overview["recent_lnk_files"] = [
+                                [_serialize_value(v) for v in row]
+                                for row in d_conn.execute(
+                                    "SELECT SourceFile, "
+                                    "COALESCE(NULLIF(LocalPath, ''), TargetIDAbsolutePath) AS TargetPath, "
+                                    "DriveType, VolumeLabel, TargetModified "
+                                    "FROM lnk_entries ORDER BY TargetModified DESC NULLS LAST LIMIT 25"
+                                ).fetchall()
+                            ]
+                        except duckdb.Error:
+                            pass
                 finally:
                     d_conn.close()
 
@@ -526,7 +971,10 @@ class CaseStore:
                 case_id=case_info["id"],
                 initiator=initiator,
                 tool_name="get_triage_overview",
-                command_line="triage_overview[read_only]: root_dirs, users, recent_prefetch, uninstall_registry",
+                command_line=(
+                    "triage_overview[read_only]: root_dirs, users, recent_prefetch, "
+                    "uninstall_registry, usbstor, srum_network, jumplists, shellbags, lnk_files"
+                ),
                 args_obj={},
                 exit_code=0,
                 output_bytes=json.dumps(overview).encode("utf-8"),
