@@ -204,7 +204,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "extract_file",
-        "description": "Extract a file or stream from the disk image via TSK icat, compute its SHA-256, and register it for inspection.",
+        "description": "Extract a file or stream from the disk image via TSK icat, compute MD5, SHA-1, and SHA-256 hashes, and register it for inspection.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -213,6 +213,59 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "original_path": {"type": "string", "description": "Original path in the image for record-keeping."},
             },
             "required": ["partition_id", "inode"],
+        },
+    },
+    {
+        "name": "hash_and_identify_directory",
+        "description": (
+            "Stream all non-directory files under an MFT path prefix via TSK icat in one audited step, "
+            "computing MD5, SHA-1, and SHA-256 hashes, detecting real MIME types from magic bytes, "
+            "flagging extension mismatches (spoofed extensions), and grouping duplicate hashes across subfolders."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "partition_id": {
+                    "type": "integer",
+                    "description": "Partition ID from get_case_summary.",
+                },
+                "path_prefix": {
+                    "type": "string",
+                    "description": "Directory path prefix inside the volume (for example '/Program Files (x68)/').",
+                },
+                "max_files": {
+                    "type": "integer",
+                    "description": "Maximum files to stream and hash (1-500, default 200).",
+                },
+            },
+            "required": ["partition_id", "path_prefix"],
+        },
+    },
+    {
+        "name": "inspect_archive",
+        "description": (
+            "Inspect an extracted archive (.7z, .zip, .rar, .tar) inside the worker container, "
+            "listing member paths, sizes, timestamps, magic-byte MIME types, extension mismatches, "
+            "and MD5/SHA-1/SHA-256 hashes. Optionally extract specific members into extracted_files for visual review."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "extracted_file_id": {
+                    "type": "integer",
+                    "description": "ID of the extracted archive file from extract_file or list_extracted_files.",
+                },
+                "extract_members": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of relative member_path strings from the archive to extract and register.",
+                },
+                "max_members": {
+                    "type": "integer",
+                    "description": "Maximum archive members to hash and list (1-500, default 200).",
+                },
+            },
+            "required": ["extracted_file_id"],
         },
     },
     {
@@ -466,6 +519,26 @@ class AgentToolkit:
                 partition_id=int(arguments["partition_id"]),
                 inode=str(arguments["inode"]),
                 original_path=arguments.get("original_path"),
+                initiator="agent",
+            )
+
+        if name == "hash_and_identify_directory":
+            return self.bridge.run_hash_directory(
+                self.case_name,
+                partition_id=int(arguments["partition_id"]),
+                path_prefix=str(arguments["path_prefix"]),
+                max_files=int(arguments.get("max_files", 200)),
+                initiator="agent",
+            )
+
+        if name == "inspect_archive":
+            raw_members = arguments.get("extract_members")
+            members = [str(m) for m in raw_members] if isinstance(raw_members, list) else None
+            return self.bridge.run_inspect_archive(
+                self.case_name,
+                extracted_file_id=int(arguments["extracted_file_id"]),
+                extract_members=members,
+                max_members=int(arguments.get("max_members", 200)),
                 initiator="agent",
             )
 

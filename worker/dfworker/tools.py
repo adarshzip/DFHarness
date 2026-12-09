@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
+import json
 import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from dfworker.audit import AuditedRunner, CommandResult, sha256_file
+import duckdb
+
+from dfworker.audit import AuditedRunner, CommandResult, hash_file_all
 
 EZTOOLS_ROOT = Path("/opt/eztools")
 DEFAULT_RECMD_BATCH = EZTOOLS_ROOT / "RECmd" / "BatchExamples" / "Kroll_Batch.reb"
@@ -265,14 +275,504 @@ def extract_inode(
         if file_res.exit_code == 0
         else "unknown"
     )
+    hashes = hash_file_all(dest_path)
     return {
         "ok": True,
         "audit_id": res.audit_id,
         "local_path": str(dest_path),
-        "sha256": sha256_file(dest_path),
+        "md5": hashes["md5"],
+        "sha1": hashes["sha1"],
+        "sha256": hashes["sha256"],
         "size_bytes": dest_path.stat().st_size,
         "file_type": file_type,
     }
+
+
+EXPECTED_EXTENSIONS_BY_MIME: dict[str, set[str]] = {
+    "image/jpeg": {".jpg", ".jpeg", ".jpe", ".jfif"},
+    "image/png": {".png"},
+    "image/gif": {".gif"},
+    "image/webp": {".webp"},
+    "image/avif": {".avif"},
+    "image/heic": {".heic", ".heif"},
+    "image/bmp": {".bmp", ".dib"},
+    "image/tiff": {".tif", ".tiff"},
+    "application/pdf": {".pdf"},
+    "application/x-7z-compressed": {".7z"},
+    "application/zip": {".zip", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".jar", ".apk"},
+    "application/vnd.rar": {".rar"},
+    "application/x-rar": {".rar"},
+    "application/x-sqlite3": {".db", ".sqlite", ".sqlite3"},
+    "application/x-dosexec": {".exe", ".dll", ".sys", ".scr", ".ocx"},
+    "application/vnd.microsoft.portable-executable": {".exe", ".dll", ".sys", ".scr", ".ocx"},
+    "video/mp4": {".mp4", ".m4v", ".mov"},
+}
+
+
+def detect_magic_mime(header: bytes) -> str | None:
+    """Identify common forensic MIME types from leading magic bytes."""
+    if len(header) >= 3 and header[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(header) >= 8 and header[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(header) >= 6 and header[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "image/webp"
+    if len(header) >= 12 and header[4:8] == b"ftyp":
+        brand = header[8:12]
+        if brand in (b"avif", b"avis"):
+            return "image/avif"
+        if brand in (b"heic", b"heix", b"mif1", b"msf1"):
+            return "image/heic"
+        if brand in (b"isom", b"mp41", b"mp42", b"M4V "):
+            return "video/mp4"
+    if len(header) >= 2 and header[:2] == b"BM":
+        return "image/bmp"
+    if len(header) >= 4 and header[:4] in (b"II*\x00", b"MM\x00*"):
+        return "image/tiff"
+    if len(header) >= 5 and header[:5] == b"%PDF-":
+        return "application/pdf"
+    if len(header) >= 6 and header[:6] == b"7z\xbc\xaf\x27\x1c":
+        return "application/x-7z-compressed"
+    if len(header) >= 4 and header[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        return "application/zip"
+    if len(header) >= 7 and header[:7] in (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01"):
+        return "application/vnd.rar"
+    if len(header) >= 16 and header[:16] == b"SQLite format 3\x00":
+        return "application/x-sqlite3"
+    if len(header) >= 2 and header[:2] == b"MZ":
+        return "application/x-dosexec"
+    return None
+
+
+def detect_mime_from_header(header: bytes, fallback_bytes: bytes | None = None) -> str:
+    """Detect MIME type from magic bytes first, falling back to `file --mime-type`."""
+    magic = detect_magic_mime(header)
+    if magic:
+        return magic
+    sample = fallback_bytes if fallback_bytes is not None else header
+    if not sample:
+        return "application/x-empty"
+    try:
+        proc = subprocess.run(
+            ["file", "-b", "--mime-type", "-"],
+            input=sample,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            mime = proc.stdout.decode("utf-8", errors="replace").strip().split(";")[0].strip()
+            if mime:
+                return mime
+    except OSError:
+        pass
+    return "application/octet-stream"
+
+
+def is_extension_mismatch(filename: str, detected_mime: str) -> bool:
+    """Return True when detected_mime maps to known extensions and filename uses another extension."""
+    expected = EXPECTED_EXTENSIONS_BY_MIME.get(detected_mime.lower())
+    if not expected:
+        return False
+    ext = Path(filename).suffix.lower()
+    if not ext:
+        return False
+    return ext not in expected
+
+
+def normalize_mft_prefix(path_prefix: str) -> str:
+    """Normalize a path prefix into MFTECmd ParentPath format (e.g. .\\Program Files (x68))."""
+    cleaned = path_prefix.strip().replace("/", "\\")
+    if not cleaned:
+        raise ValueError("path_prefix cannot be empty")
+    cleaned = re.sub(r"^[A-Za-z]:", "", cleaned).strip("\\")
+    if cleaned in {"", "."}:
+        return "."
+    if cleaned.startswith(".\\"):
+        return cleaned
+    return f".\\{cleaned}"
+
+
+def _build_duplicate_groups(records: list[dict]) -> list[dict]:
+    by_sha256: dict[str, list[dict]] = {}
+    for rec in records:
+        sha = rec.get("sha256")
+        if sha:
+            by_sha256.setdefault(sha, []).append(rec)
+    groups: list[dict] = []
+    for sha, items in by_sha256.items():
+        if len(items) < 2:
+            continue
+        first = items[0]
+        groups.append(
+            {
+                "sha256": sha,
+                "md5": first["md5"],
+                "sha1": first["sha1"],
+                "detected_mime": first["detected_mime"],
+                "size_bytes": first["size_bytes"],
+                "count": len(items),
+                "paths": [it.get("full_path") or it.get("member_path") for it in items],
+            }
+        )
+    groups.sort(key=lambda g: (-g["count"], g["sha256"]))
+    return groups
+
+
+def hash_and_identify_directory(
+    runner: AuditedRunner,
+    case_dir: Path,
+    image_path: Path,
+    partition_id: int,
+    start_sector: int,
+    path_prefix: str,
+    max_files: int = 200,
+) -> dict:
+    """Stream every file under path_prefix via icat, compute MD5/SHA1/SHA256, and detect MIME mismatches."""
+    if max_files < 1 or max_files > 500:
+        raise ValueError("max_files must be between 1 and 500")
+    norm_prefix = normalize_mft_prefix(path_prefix)
+    duckdb_path = case_dir / "artifacts.duckdb"
+    if not duckdb_path.is_file():
+        raise FileNotFoundError(f"DuckDB database not found: {duckdb_path}")
+
+    started = time.monotonic()
+    d_conn = duckdb.connect(str(duckdb_path), read_only=True)
+    try:
+        tables = {
+            r[0]
+            for r in d_conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+            ).fetchall()
+        }
+        if "mft_entries" not in tables:
+            raise RuntimeError("mft_entries table is not present in artifacts.duckdb")
+
+        mft_cols = {r[0] for r in d_conn.execute("DESCRIBE mft_entries").fetchall()}
+        ads_cond = "AND COALESCE(IsAds, false) = false" if "IsAds" in mft_cols else ""
+        size_col = "FileSize" if "FileSize" in mft_cols else "NULL"
+        where_sql = (
+            "(LOWER(ParentPath) = LOWER(?) OR STARTS_WITH(LOWER(ParentPath), LOWER(?))) "
+            f"AND COALESCE(IsDirectory, false) = false {ads_cond}"
+        )
+        params = [norm_prefix, f"{norm_prefix}\\"]
+        total_matching = int(
+            d_conn.execute(
+                f"SELECT COUNT(*) FROM mft_entries WHERE {where_sql}",
+                params,
+            ).fetchone()[0]
+            or 0
+        )
+        rows = d_conn.execute(
+            f"""
+            SELECT EntryNumber, ParentPath, FileName, {size_col} AS FileSize
+            FROM mft_entries
+            WHERE {where_sql}
+            ORDER BY ParentPath ASC, FileName ASC
+            LIMIT ?
+            """,
+            [*params, max_files],
+        ).fetchall()
+    finally:
+        d_conn.close()
+
+    files: list[dict] = []
+    extension_mismatches: list[dict] = []
+    by_detected_mime: dict[str, int] = {}
+    errors: list[dict] = []
+
+    for entry_number, parent_path, file_name, mft_size in rows:
+        full_path = f"{parent_path}\\{file_name}" if parent_path != "." else f".\\{file_name}"
+        ext = Path(file_name).suffix.lower()
+        proc = subprocess.Popen(
+            ["icat", "-o", str(start_sector), str(image_path), str(entry_number)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        md5_h = hashlib.md5()
+        sha1_h = hashlib.sha1()
+        sha256_h = hashlib.sha256()
+        header = bytearray()
+        total_read = 0
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(262144)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if len(header) < 4096:
+                header.extend(chunk[: 4096 - len(header)])
+            md5_h.update(chunk)
+            sha1_h.update(chunk)
+            sha256_h.update(chunk)
+        _, stderr_bytes = proc.communicate()
+
+        if proc.returncode != 0:
+            errors.append(
+                {
+                    "entry_number": int(entry_number),
+                    "full_path": full_path,
+                    "exit_code": proc.returncode,
+                    "stderr": stderr_bytes.decode("utf-8", errors="replace").strip(),
+                }
+            )
+            continue
+
+        detected_mime = detect_mime_from_header(bytes(header))
+        mismatch = is_extension_mismatch(file_name, detected_mime)
+        rec = {
+            "entry_number": int(entry_number),
+            "full_path": full_path,
+            "file_name": file_name,
+            "extension": ext,
+            "size_bytes": total_read,
+            "mft_size_bytes": int(mft_size) if mft_size is not None else None,
+            "md5": md5_h.hexdigest(),
+            "sha1": sha1_h.hexdigest(),
+            "sha256": sha256_h.hexdigest(),
+            "detected_mime": detected_mime,
+            "extension_mismatch": mismatch,
+        }
+        files.append(rec)
+        by_detected_mime[detected_mime] = by_detected_mime.get(detected_mime, 0) + 1
+        if mismatch:
+            extension_mismatches.append(
+                {
+                    "entry_number": rec["entry_number"],
+                    "full_path": full_path,
+                    "extension": ext,
+                    "detected_mime": detected_mime,
+                    "size_bytes": total_read,
+                    "md5": rec["md5"],
+                    "sha1": rec["sha1"],
+                    "sha256": rec["sha256"],
+                }
+            )
+
+    duplicate_groups = _build_duplicate_groups(files)
+    duration_ms = int((time.monotonic() - started) * 1000)
+    payload = {
+        "partition_id": partition_id,
+        "normalized_prefix": norm_prefix,
+        "total_matching_files": total_matching,
+        "total_files_scanned": len(files),
+        "truncated": total_matching > max_files,
+        "unique_md5_count": len({f["md5"] for f in files}),
+        "unique_sha1_count": len({f["sha1"] for f in files}),
+        "unique_sha256_count": len({f["sha256"] for f in files}),
+        "by_detected_mime": by_detected_mime,
+        "extension_mismatch_count": len(extension_mismatches),
+        "extension_mismatches": extension_mismatches,
+        "duplicate_group_count": len(duplicate_groups),
+        "duplicate_groups": duplicate_groups,
+        "files": files,
+        "errors": errors,
+    }
+    audit_id = runner.record_custom(
+        tool_name="hash_and_identify_directory",
+        command_line=f"hash_and_identify_directory partition_id={partition_id} prefix={norm_prefix} max_files={max_files}",
+        args_obj={"partition_id": partition_id, "path_prefix": path_prefix, "max_files": max_files},
+        exit_code=0 if not errors else 1,
+        output_bytes=json.dumps(payload).encode("utf-8"),
+        duration_ms=duration_ms,
+    )
+    payload["audit_id"] = audit_id
+    return payload
+
+
+def _resolve_extracted_path(case_dir: Path, stored_local_path: str) -> Path:
+    extracted_root = (case_dir / "extracted").resolve()
+    if stored_local_path.startswith("/case/"):
+        candidate = (case_dir / stored_local_path[len("/case/") :]).resolve()
+    else:
+        candidate = Path(stored_local_path).resolve()
+    candidate.relative_to(extracted_root)
+    return candidate
+
+
+def inspect_archive_file(
+    runner: AuditedRunner,
+    conn: sqlite3.Connection,
+    case_dir: Path,
+    case_id: str,
+    extracted_file_id: int,
+    extract_members: list[str] | None = None,
+    max_members: int = 200,
+) -> dict:
+    """Unpack an extracted archive safely in temp, hash/identify all members, and optionally extract selected members."""
+    if max_members < 1 or max_members > 500:
+        raise ValueError("max_members must be between 1 and 500")
+
+    row = conn.execute(
+        "SELECT * FROM extracted_files WHERE id = ? AND case_id = ?",
+        (extracted_file_id, case_id),
+    ).fetchone()
+    if row is None:
+        raise FileNotFoundError(f"extracted_file_id {extracted_file_id} not found")
+
+    archive_path = _resolve_extracted_path(case_dir, row["local_path"])
+    if not archive_path.is_file():
+        raise FileNotFoundError(f"Extracted archive missing on disk: {archive_path}")
+
+    started = time.monotonic()
+    requested = {m.strip().replace("\\", "/").lstrip("./") for m in (extract_members or []) if m.strip()}
+    members: list[dict] = []
+    extension_mismatches: list[dict] = []
+    by_detected_mime: dict[str, int] = {}
+    extracted_outputs: list[dict] = []
+
+    with tempfile.TemporaryDirectory(prefix="dfarchive_") as tmpdir:
+        proc = subprocess.run(
+            ["7z", "x", "-y", "-bd", "-p", f"-o{tmpdir}", str(archive_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            err_payload = {
+                "ok": False,
+                "extracted_file_id": extracted_file_id,
+                "original_path": row["original_path"],
+                "exit_code": proc.returncode,
+                "error": proc.stderr.strip() or proc.stdout.strip() or "Failed to unpack archive",
+            }
+            audit_id = runner.record_custom(
+                tool_name="inspect_archive",
+                command_line=f"7z x id={extracted_file_id} path={archive_path}",
+                args_obj={"extracted_file_id": extracted_file_id, "extract_members": sorted(requested)},
+                exit_code=proc.returncode,
+                output_bytes=json.dumps(err_payload).encode("utf-8"),
+                duration_ms=duration_ms,
+                output_path=row["local_path"],
+            )
+            err_payload["audit_id"] = audit_id
+            return err_payload
+
+        tmp_root = Path(tmpdir)
+        all_files = sorted(
+            [p for p in tmp_root.rglob("*") if p.is_file() and not p.is_symlink()],
+            key=lambda p: p.relative_to(tmp_root).as_posix(),
+        )
+        total_members = len(all_files)
+        partition_id = int(row["partition_id"])
+
+        for file_path in all_files[:max_members]:
+            rel_posix = file_path.relative_to(tmp_root).as_posix()
+            st = file_path.stat()
+            hashes = hash_file_all(file_path)
+            with file_path.open("rb") as fh:
+                head = fh.read(4096)
+            detected_mime = detect_mime_from_header(head)
+            mismatch = is_extension_mismatch(file_path.name, detected_mime)
+            mod_utc = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            rec = {
+                "member_path": rel_posix,
+                "file_name": file_path.name,
+                "extension": file_path.suffix.lower(),
+                "size_bytes": st.st_size,
+                "modified_utc": mod_utc,
+                "md5": hashes["md5"],
+                "sha1": hashes["sha1"],
+                "sha256": hashes["sha256"],
+                "detected_mime": detected_mime,
+                "extension_mismatch": mismatch,
+            }
+            members.append(rec)
+            by_detected_mime[detected_mime] = by_detected_mime.get(detected_mime, 0) + 1
+            if mismatch:
+                extension_mismatches.append(
+                    {
+                        "member_path": rel_posix,
+                        "extension": rec["extension"],
+                        "detected_mime": detected_mime,
+                        "size_bytes": st.st_size,
+                        "md5": hashes["md5"],
+                        "sha1": hashes["sha1"],
+                        "sha256": hashes["sha256"],
+                    }
+                )
+
+            if rel_posix in requested:
+                dest_dir = case_dir / "extracted" / f"p{partition_id}" / f"archive_{extracted_file_id}"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", rel_posix.replace("/", "__"))
+                dest_path = dest_dir / safe_name
+                shutil.copy2(file_path, dest_path)
+
+                file_desc_proc = subprocess.run(["file", "-b", str(dest_path)], capture_output=True, text=True, check=False)
+                file_type = file_desc_proc.stdout.strip() if file_desc_proc.returncode == 0 else detected_mime
+                orig_member_path = f"{row['original_path']}::{rel_posix}"
+                cur = conn.execute(
+                    """
+                    INSERT INTO extracted_files (
+                        case_id, partition_id, inode, original_path,
+                        local_path, sha256, size_bytes, file_type, audit_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        case_id,
+                        partition_id,
+                        f"{row['inode']}:{rel_posix}",
+                        orig_member_path,
+                        str(dest_path),
+                        hashes["sha256"],
+                        st.st_size,
+                        file_type,
+                        int(row["audit_id"]),
+                    ),
+                )
+                conn.commit()
+                extracted_outputs.append(
+                    {
+                        "member_path": rel_posix,
+                        "extracted_file_id": int(cur.lastrowid),
+                        "local_path": str(dest_path),
+                        "md5": hashes["md5"],
+                        "sha1": hashes["sha1"],
+                        "sha256": hashes["sha256"],
+                        "detected_mime": detected_mime,
+                        "size_bytes": st.st_size,
+                    }
+                )
+
+    duplicate_groups = _build_duplicate_groups(members)
+    duration_ms = int((time.monotonic() - started) * 1000)
+    payload = {
+        "ok": True,
+        "extracted_file_id": extracted_file_id,
+        "original_path": row["original_path"],
+        "total_members": total_members,
+        "inspected_members": len(members),
+        "truncated": total_members > max_members,
+        "unique_md5_count": len({m["md5"] for m in members}),
+        "unique_sha1_count": len({m["sha1"] for m in members}),
+        "unique_sha256_count": len({m["sha256"] for m in members}),
+        "by_detected_mime": by_detected_mime,
+        "extension_mismatch_count": len(extension_mismatches),
+        "extension_mismatches": extension_mismatches,
+        "duplicate_group_count": len(duplicate_groups),
+        "duplicate_groups": duplicate_groups,
+        "members": members,
+        "extracted_members": extracted_outputs,
+    }
+    audit_id = runner.record_custom(
+        tool_name="inspect_archive",
+        command_line=f"7z x id={extracted_file_id} path={archive_path}",
+        args_obj={
+            "extracted_file_id": extracted_file_id,
+            "extract_members": sorted(requested),
+            "max_members": max_members,
+        },
+        exit_code=0,
+        output_bytes=json.dumps(payload).encode("utf-8"),
+        duration_ms=duration_ms,
+        output_path=row["local_path"],
+    )
+    payload["audit_id"] = audit_id
+    return payload
 
 
 def _collect_csvs(out_dir: Path) -> list[Path]:

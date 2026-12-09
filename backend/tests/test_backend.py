@@ -34,10 +34,42 @@ class FakeBridge:
         return {"audit_id": 1, "exit_code": 0, "output_sha256": "abc", "stdout": "MFT Entry Header Values:", "stderr": ""}
 
     def run_extract(self, case_name: str, partition_id: int, inode: str, original_path: str | None = None, initiator: str = "agent") -> dict:
-        return {"extracted_file_id": 1, "audit_id": 1, "local_path": "/case/extracted/p1/adhoc/10_evil.exe", "sha256": "abc", "size_bytes": 4, "file_type": "data"}
+        return {"extracted_file_id": 1, "audit_id": 1, "local_path": "/case/extracted/p1/adhoc/10_evil.exe", "md5": "d41d8cd98f00b204e9800998ecf8427e", "sha1": "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha256": "abc", "size_bytes": 4, "file_type": "data"}
 
     def run_recmd_key(self, case_name: str, hive_rel_path: str, key_path: str, initiator: str = "agent") -> dict:
         return {"audit_id": 1, "exit_code": 0, "columns": ["KeyPath", "ValueName", "ValueData"], "rows": [[key_path, "RunTest", "C:\\Temp\\evil.exe"]], "truncated": False}
+
+    def run_hash_directory(self, case_name: str, partition_id: int, path_prefix: str, max_files: int = 200, initiator: str = "agent") -> dict:
+        return {
+            "audit_id": 10,
+            "partition_id": partition_id,
+            "normalized_prefix": ".\\Program Files (x68)",
+            "total_matching_files": 2,
+            "total_files_scanned": 2,
+            "truncated": False,
+            "unique_md5_count": 1,
+            "unique_sha1_count": 1,
+            "unique_sha256_count": 1,
+            "by_detected_mime": {"image/jpeg": 2},
+            "extension_mismatch_count": 1,
+            "extension_mismatches": [{"full_path": ".\\Program Files (x68)\\Uncommon Files\\tax.xlsx", "extension": ".xlsx", "detected_mime": "image/jpeg"}],
+            "duplicate_group_count": 1,
+            "duplicate_groups": [{"sha256": "deadbeef", "md5": "0123", "sha1": "4567", "count": 2, "paths": [".\\Program Files (x68)\\Apple Mail\\a.jpg", ".\\Program Files (x68)\\Uncommon Files\\tax.xlsx"]}],
+            "files": [],
+            "errors": [],
+        }
+
+    def run_inspect_archive(self, case_name: str, extracted_file_id: int, extract_members: list[str] | None = None, max_members: int = 200, initiator: str = "agent") -> dict:
+        return {
+            "ok": True,
+            "audit_id": 11,
+            "extracted_file_id": extracted_file_id,
+            "total_members": 3,
+            "inspected_members": 3,
+            "extension_mismatch_count": 1,
+            "duplicate_group_count": 0,
+            "extracted_members": [{"member_path": m, "extracted_file_id": 99} for m in (extract_members or [])],
+        }
 
 
 def _seed_case(cases_dir: Path, case_name: str = "demo_case") -> Path:
@@ -1192,3 +1224,40 @@ def test_thinking_level_provider_and_route(seeded_env: Path) -> None:
     )
     assert resp.status_code == 200
     assert seen_levels == ["xhigh"]
+
+
+def test_hash_directory_inspect_archive_and_avif_category(seeded_env: Path) -> None:
+    from app.agent.tools import AgentToolkit
+
+    case_dir = seeded_env / "demo_case"
+    d_conn = duckdb.connect(str(case_dir / "artifacts.duckdb"))
+    d_conn.execute(
+        "CREATE TABLE mft_entries (ParentPath VARCHAR, FileName VARCHAR, Extension VARCHAR, FileSize BIGINT, IsDirectory BOOLEAN)"
+    )
+    d_conn.execute(
+        "INSERT INTO mft_entries VALUES ('.\\Program Files (x68)\\Teams Uninstaller', 'pic.avif', '.avif', 52910, false)"
+    )
+    d_conn.close()
+
+    store = CaseStore()
+    toolkit = AgentToolkit("demo_case", store, FakeBridge())  # type: ignore[arg-type]
+
+    hash_res = toolkit.execute(
+        "hash_and_identify_directory",
+        {"partition_id": 3, "path_prefix": "/Program Files (x68)/", "max_files": 200},
+    )
+    assert hash_res["extension_mismatch_count"] == 1
+    assert hash_res["unique_md5_count"] == 1
+    assert hash_res["unique_sha1_count"] == 1
+    assert hash_res["unique_sha256_count"] == 1
+
+    arch_res = toolkit.execute(
+        "inspect_archive",
+        {"extracted_file_id": 1, "extract_members": ["hidden.jpg"]},
+    )
+    assert arch_res["ok"] is True
+    assert arch_res["extracted_members"][0]["extracted_file_id"] == 99
+
+    cat_res = toolkit.execute("find_files_by_category", {"category": "images"})
+    assert cat_res["total_files"] == 1
+    assert ".avif" in cat_res["extensions"]

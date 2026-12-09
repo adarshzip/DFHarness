@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from dfworker.audit import AuditedRunner, sha256_bytes, sha256_file
+from dfworker.audit import AuditedRunner, hash_file_all, sha256_bytes, sha256_file
 from dfworker.db import (
     ingest_csv_to_duckdb,
     init_case_db,
@@ -17,7 +17,14 @@ from dfworker.db import (
     query_duckdb_readonly,
 )
 from dfworker.intake import bodyfile_to_csv, parse_browser_history_db
-from dfworker.tools import detect_fs_type, parse_fls_lines, parse_mmls_output
+from dfworker.tools import (
+    detect_fs_type,
+    detect_magic_mime,
+    inspect_archive_file,
+    is_extension_mismatch,
+    parse_fls_lines,
+    parse_mmls_output,
+)
 
 
 def test_init_case_db_creates_tables(tmp_path: Path) -> None:
@@ -236,3 +243,95 @@ def test_parse_browser_history_db_chromium(tmp_path: Path) -> None:
     assert len(d_rows) == 1
     assert d_rows[0][2] == "C:\\Users\\craig\\Downloads\\file.zip"
     assert d_rows[0][5] == 4096
+
+
+def test_multihash_magic_bytes_and_archive_inspection(tmp_path: Path) -> None:
+    import hashlib
+    import subprocess
+    import zipfile
+
+    case_dir = tmp_path / "case"
+    extracted_dir = case_dir / "extracted" / "p3" / "adhoc"
+    extracted_dir.mkdir(parents=True)
+
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"FAKEJPEGDATA" * 4
+    webp_bytes = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+    avif_bytes = b"\x00\x00\x00\x1cftypavif" + b"\x00" * 16
+
+    sample_file = tmp_path / "sample.jpg"
+    sample_file.write_bytes(jpeg_bytes)
+    hashes = hash_file_all(sample_file)
+    assert hashes["md5"] == hashlib.md5(jpeg_bytes).hexdigest()
+    assert hashes["sha1"] == hashlib.sha1(jpeg_bytes).hexdigest()
+    assert hashes["sha256"] == hashlib.sha256(jpeg_bytes).hexdigest()
+
+    assert detect_magic_mime(jpeg_bytes) == "image/jpeg"
+    assert detect_magic_mime(webp_bytes) == "image/webp"
+    assert detect_magic_mime(avif_bytes) == "image/avif"
+    assert is_extension_mismatch("tax_return.xlsx", "image/jpeg") is True
+    assert is_extension_mismatch("7-zip.exe", "image/webp") is True
+    assert is_extension_mismatch("photo.jpg", "image/jpeg") is False
+
+    # Build both a .zip and a .7z archive containing duplicate spoofed JPEGs
+    src_dir = tmp_path / "src_files"
+    src_dir.mkdir()
+    (src_dir / "fake_statement.pdf").write_bytes(jpeg_bytes)
+    (src_dir / "real_copy.jpg").write_bytes(jpeg_bytes)
+
+    zip_path = extracted_dir / "bundle.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.write(src_dir / "fake_statement.pdf", arcname="fake_statement.pdf")
+        zf.write(src_dir / "real_copy.jpg", arcname="real_copy.jpg")
+
+    seven_z_path = extracted_dir / "Windows Defector.7z"
+    subprocess.run(
+        ["7z", "a", str(seven_z_path), str(src_dir / "fake_statement.pdf"), str(src_dir / "real_copy.jpg")],
+        check=True,
+        capture_output=True,
+    )
+
+    conn = init_case_db(case_dir / "case.sqlite")
+    conn.execute(
+        "INSERT INTO cases VALUES ('c3', 'case3', '/evidence/disk.E01', 'abc', 100, '2026-01-01T00:00:00Z', 'ready')"
+    )
+    part_cur = conn.execute(
+        "INSERT INTO partitions (case_id, slot, start_sector, byte_offset, length_sectors, fs_type, description) "
+        "VALUES ('c3', '000:000', 2048, 1048576, 204800, 'NTFS', 'Basic data')"
+    )
+    part_id = int(part_cur.lastrowid)
+    conn.execute(
+        "INSERT INTO audit_log (case_id, timestamp_utc, initiator, tool_name, command_line, args_json, exit_code, output_sha256, output_path, duration_ms) "
+        "VALUES ('c3', '2026-01-01T00:00:01Z', 'agent', 'extract', 'icat', '[]', 0, 'aaa', NULL, 10)"
+    )
+    cur = conn.execute(
+        "INSERT INTO extracted_files (case_id, partition_id, inode, original_path, local_path, sha256, size_bytes, file_type, audit_id) "
+        "VALUES ('c3', ?, '116514', '/Program Files (x68)/Windows Defector.7z', ?, ?, ?, '7-zip archive', 1)",
+        (part_id, str(seven_z_path), sha256_file(seven_z_path), seven_z_path.stat().st_size),
+    )
+    archive_id = int(cur.lastrowid)
+    conn.commit()
+
+    runner = AuditedRunner(conn, case_id="c3", initiator="agent")
+    res = inspect_archive_file(
+        runner=runner,
+        conn=conn,
+        case_dir=case_dir,
+        case_id="c3",
+        extracted_file_id=archive_id,
+        extract_members=["fake_statement.pdf"],
+    )
+    assert res["ok"] is True
+    assert res["total_members"] == 2
+    assert res["unique_md5_count"] == 1
+    assert res["unique_sha1_count"] == 1
+    assert res["unique_sha256_count"] == 1
+    assert res["extension_mismatch_count"] == 1
+    assert res["extension_mismatches"][0]["member_path"] == "fake_statement.pdf"
+    assert res["extension_mismatches"][0]["detected_mime"] == "image/jpeg"
+    assert res["duplicate_group_count"] == 1
+    assert len(res["extracted_members"]) == 1
+    extracted_id = res["extracted_members"][0]["extracted_file_id"]
+    ext_row = conn.execute("SELECT * FROM extracted_files WHERE id = ?", (extracted_id,)).fetchone()
+    assert ext_row is not None
+    assert Path(ext_row["local_path"]).is_file()
+    conn.close()

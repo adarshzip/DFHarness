@@ -55,8 +55,22 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
     argText = `p${String(args.partition_id)}${args.inode ? ` inode ${String(args.inode)}` : ""}`;
   } else if (tc.name === "inspect_extracted_file") {
     argText = `file #${String(args.extracted_file_id)} (${String(args.mode || "text")})`;
+  } else if (tc.name === "search_extracted_file") {
+    argText = `file #${String(args.extracted_file_id)} | "${String(args.pattern || "")}"`;
   } else if (tc.name === "inspect_extracted_image") {
     argText = `image #${String(args.extracted_file_id)}`;
+  } else if (tc.name === "summarize_directory_tree") {
+    argText = String(args.path_prefix || "");
+  } else if (tc.name === "find_app_artifacts") {
+    argText = String(args.app_name || "");
+  } else if (tc.name === "correlate_time_window") {
+    argText = `${String(args.start_utc || "")} .. ${String(args.end_utc || "")}`;
+  } else if (tc.name === "find_files_by_category") {
+    argText = String(args.category || "");
+  } else if (tc.name === "hash_and_identify_directory") {
+    argText = `p${String(args.partition_id)} | ${String(args.path_prefix || "")}`;
+  } else if (tc.name === "inspect_archive") {
+    argText = `archive #${String(args.extracted_file_id)}`;
   } else if (tc.name === "create_finding" && typeof args.title === "string") {
     argText = args.title;
   }
@@ -66,6 +80,19 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
     outcome = "running...";
   } else if (typeof res.error === "string") {
     outcome = `error: ${res.error}`;
+  } else if (typeof res.total_files_scanned === "number") {
+    const mismatchCount =
+      typeof res.extension_mismatch_count === "number" ? res.extension_mismatch_count : 0;
+    const dupCount = typeof res.duplicate_group_count === "number" ? res.duplicate_group_count : 0;
+    outcome = `${res.total_files_scanned} hashed, ${mismatchCount} mismatch(es), ${dupCount} dup group(s)`;
+  } else if (typeof res.inspected_members === "number") {
+    const mismatchCount =
+      typeof res.extension_mismatch_count === "number" ? res.extension_mismatch_count : 0;
+    outcome = `${res.inspected_members}/${String(res.total_members ?? res.inspected_members)} members, ${mismatchCount} mismatch(es)`;
+  } else if (typeof res.total_matches === "number") {
+    outcome = `${res.total_matches} match(es)`;
+  } else if (typeof res.total_folders === "number" && typeof res.total_files === "number") {
+    outcome = `${res.total_folders} folder(s), ${res.total_files} file(s)`;
   } else if (typeof res.row_count === "number") {
     outcome = `${res.row_count} row(s)`;
   } else if (Array.isArray(res.entries)) {
@@ -74,6 +101,12 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
     outcome = `${res.rows.length} row(s)`;
   } else if (typeof res.bytes_read === "number") {
     outcome = `${res.bytes_read} B`;
+  } else if (Array.isArray(res.artifact_files)) {
+    outcome = `${res.artifact_files.length} app file(s)`;
+  } else if (Array.isArray(res.usbstor)) {
+    outcome = `${res.usbstor.length} USBSTOR record(s)`;
+  } else if (Array.isArray(res.browser_downloads)) {
+    outcome = `${res.browser_downloads.length} download(s)`;
   }
 
   return [argText, outcome].filter(Boolean).join(" | ");

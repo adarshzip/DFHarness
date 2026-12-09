@@ -23,13 +23,35 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def sha256_file(path: Path) -> str:
-    """Stream-compute SHA-256 hex digest of a file."""
-    h = hashlib.sha256()
+def hash_bytes_all(data: bytes) -> dict[str, str]:
+    """Compute MD5, SHA-1, and SHA-256 hex digests of raw bytes."""
+    return {
+        "md5": hashlib.md5(data).hexdigest(),
+        "sha1": hashlib.sha1(data).hexdigest(),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def hash_file_all(path: Path) -> dict[str, str]:
+    """Stream-compute MD5, SHA-1, and SHA-256 hex digests of a file."""
+    md5_h = hashlib.md5()
+    sha1_h = hashlib.sha1()
+    sha256_h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+            md5_h.update(chunk)
+            sha1_h.update(chunk)
+            sha256_h.update(chunk)
+    return {
+        "md5": md5_h.hexdigest(),
+        "sha1": sha1_h.hexdigest(),
+        "sha256": sha256_h.hexdigest(),
+    }
+
+
+def sha256_file(path: Path) -> str:
+    """Stream-compute SHA-256 hex digest of a file."""
+    return hash_file_all(path)["sha256"]
 
 
 @dataclass(frozen=True)
@@ -51,6 +73,40 @@ class AuditedRunner:
         self.conn = conn
         self.case_id = case_id
         self.initiator = initiator
+
+    def record_custom(
+        self,
+        tool_name: str,
+        command_line: str,
+        args_obj: dict | list,
+        exit_code: int,
+        output_bytes: bytes,
+        duration_ms: int,
+        output_path: str | None = None,
+    ) -> int:
+        """Append a pre-executed or composite forensic action to audit_log."""
+        cur = self.conn.execute(
+            """
+            INSERT INTO audit_log (
+                case_id, timestamp_utc, initiator, tool_name, command_line,
+                args_json, exit_code, output_sha256, output_path, duration_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self.case_id,
+                utc_now_iso(),
+                self.initiator,
+                tool_name,
+                command_line,
+                json.dumps(args_obj),
+                exit_code,
+                sha256_bytes(output_bytes),
+                output_path,
+                duration_ms,
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
 
     def run(
         self,

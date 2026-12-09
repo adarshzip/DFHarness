@@ -177,3 +177,54 @@ class WorkerBridge:
             initiator,
         ]
         return self._run_docker(case_dir=case_dir, evidence_dir=None, cli_args=args)
+
+    def run_hash_directory(
+        self,
+        case_name: str,
+        partition_id: int,
+        path_prefix: str,
+        max_files: int = 200,
+        initiator: str = "agent",
+    ) -> dict:
+        """Stream, hash (MD5/SHA-1/SHA-256), and check magic bytes for all files under a path prefix."""
+        case_dir = get_case_dir(case_name)
+        evidence_dir = self._load_evidence_dir(case_dir)
+        args = [
+            "hash-dir",
+            "--case-dir",
+            "/case",
+            "--partition-id",
+            str(partition_id),
+            "--path-prefix",
+            path_prefix,
+            "--max-files",
+            str(max_files),
+            "--initiator",
+            initiator,
+        ]
+        return self._run_docker(case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args)
+
+    def run_inspect_archive(
+        self,
+        case_name: str,
+        extracted_file_id: int,
+        extract_members: list[str] | None = None,
+        max_members: int = 200,
+        initiator: str = "agent",
+    ) -> dict:
+        """Unpack an extracted archive inside the worker, hash/identify members, and optionally extract members."""
+        case_dir = get_case_dir(case_name)
+        args = [
+            "inspect-archive",
+            "--case-dir",
+            "/case",
+            "--extracted-file-id",
+            str(extracted_file_id),
+            "--max-members",
+            str(max_members),
+            "--initiator",
+            initiator,
+        ]
+        for member in extract_members or []:
+            args.extend(["--extract-member", member])
+        return self._run_docker(case_dir=case_dir, evidence_dir=None, cli_args=args)

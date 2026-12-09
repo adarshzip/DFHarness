@@ -13,7 +13,14 @@ from pathlib import Path
 from dfworker.audit import AuditedRunner
 from dfworker.db import list_duckdb_tables, query_duckdb_readonly
 from dfworker.intake import run_intake
-from dfworker.tools import extract_inode, get_inode_metadata, list_directory, run_recmd
+from dfworker.tools import (
+    extract_inode,
+    get_inode_metadata,
+    hash_and_identify_directory,
+    inspect_archive_file,
+    list_directory,
+    run_recmd,
+)
 
 
 def _load_case_context(case_dir: Path) -> tuple[sqlite3.Connection, dict, dict[int, dict]]:
@@ -190,6 +197,8 @@ def cmd_extract(args: argparse.Namespace) -> None:
                 "extracted_file_id": extracted_file_id,
                 "audit_id": info["audit_id"],
                 "local_path": info["local_path"],
+                "md5": info["md5"],
+                "sha1": info["sha1"],
                 "sha256": info["sha256"],
                 "size_bytes": info["size_bytes"],
                 "file_type": info["file_type"],
@@ -197,6 +206,49 @@ def cmd_extract(args: argparse.Namespace) -> None:
             indent=2,
         )
     )
+
+
+def cmd_hash_dir(args: argparse.Namespace) -> None:
+    case_dir = Path(args.case_dir)
+    conn, case_info, parts = _load_case_context(case_dir)
+    part = parts.get(args.partition_id)
+    if part is None:
+        conn.close()
+        raise ValueError(f"Unknown partition_id: {args.partition_id}")
+
+    runner = AuditedRunner(conn, case_id=case_info["id"], initiator=args.initiator)
+    try:
+        result = hash_and_identify_directory(
+            runner=runner,
+            case_dir=case_dir,
+            image_path=Path(case_info["image_path"]),
+            partition_id=args.partition_id,
+            start_sector=int(part["start_sector"]),
+            path_prefix=args.path_prefix,
+            max_files=args.max_files,
+        )
+    finally:
+        conn.close()
+    print(json.dumps(result, indent=2))
+
+
+def cmd_inspect_archive(args: argparse.Namespace) -> None:
+    case_dir = Path(args.case_dir)
+    conn, case_info, _ = _load_case_context(case_dir)
+    runner = AuditedRunner(conn, case_id=case_info["id"], initiator=args.initiator)
+    try:
+        result = inspect_archive_file(
+            runner=runner,
+            conn=conn,
+            case_dir=case_dir,
+            case_id=case_info["id"],
+            extracted_file_id=args.extracted_file_id,
+            extract_members=args.extract_member or [],
+            max_members=args.max_members,
+        )
+    finally:
+        conn.close()
+    print(json.dumps(result, indent=2))
 
 
 def cmd_recmd_key(args: argparse.Namespace) -> None:
@@ -301,6 +353,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_recmd.add_argument("--key-path", required=True)
     p_recmd.add_argument("--initiator", choices=["human", "agent"], default="human")
     p_recmd.set_defaults(func=cmd_recmd_key)
+
+    p_hash_dir = sub.add_parser("hash-dir", help="Hash and magic-byte identify all files under a path prefix")
+    p_hash_dir.add_argument("--case-dir", required=True)
+    p_hash_dir.add_argument("--partition-id", type=int, required=True)
+    p_hash_dir.add_argument("--path-prefix", required=True)
+    p_hash_dir.add_argument("--max-files", type=int, default=200)
+    p_hash_dir.add_argument("--initiator", choices=["human", "agent"], default="agent")
+    p_hash_dir.set_defaults(func=cmd_hash_dir)
+
+    p_archive = sub.add_parser("inspect-archive", help="Inspect archive members, hashes, and signatures")
+    p_archive.add_argument("--case-dir", required=True)
+    p_archive.add_argument("--extracted-file-id", type=int, required=True)
+    p_archive.add_argument("--extract-member", action="append", default=[])
+    p_archive.add_argument("--max-members", type=int, default=200)
+    p_archive.add_argument("--initiator", choices=["human", "agent"], default="agent")
+    p_archive.set_defaults(func=cmd_inspect_archive)
 
     return parser
 
