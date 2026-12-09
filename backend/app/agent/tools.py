@@ -20,6 +20,18 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "get_triage_overview",
+        "description": (
+            "Run standard baseline Windows DFIR triage queries across indexed artifacts: "
+            "root-level directories with creation timestamps, user profiles, top 25 most "
+            "recent Prefetch executions (LastRun DESC), and Registry Uninstall software entries."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
         "name": "query_artifacts",
         "description": (
             "Run a read-only SQL query against artifacts.duckdb. Available tables depend on "
@@ -100,6 +112,23 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "inspect_extracted_image",
+        "description": (
+            "Visually inspect an extracted image file (.jpg, .png, .gif, .webp, .bmp). "
+            "Validates and attaches a resized JPEG image to the conversation for visual review."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "extracted_file_id": {
+                    "type": "integer",
+                    "description": "ID from extract_file or list_extracted_files.",
+                },
+            },
+            "required": ["extracted_file_id"],
+        },
+    },
+    {
         "name": "query_registry_key",
         "description": "Run a targeted RECmd lookup for a specific key path on an extracted Windows Registry hive.",
         "parameters": {
@@ -162,6 +191,9 @@ class AgentToolkit:
         if name == "get_case_summary":
             return self.store.get_case_summary(self.case_name)
 
+        if name == "get_triage_overview":
+            return self.store.get_triage_overview(self.case_name, initiator="agent")
+
         if name == "query_artifacts":
             return self.store.query_artifacts(
                 self.case_name,
@@ -205,6 +237,13 @@ class AgentToolkit:
                 mode=str(arguments.get("mode", "text")),
                 offset=int(arguments.get("offset", 0)),
                 length=int(arguments.get("length", 4096)),
+                initiator="agent",
+            )
+
+        if name == "inspect_extracted_image":
+            return self.store.get_extracted_image_payload(
+                self.case_name,
+                extracted_file_id=int(arguments["extracted_file_id"]),
                 initiator="agent",
             )
 

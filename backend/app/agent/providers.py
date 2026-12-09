@@ -252,7 +252,30 @@ class AnthropicProvider(LLMProvider):
 
             _flush_tool_results()
             if role == "user":
-                anth_messages.append({"role": "user", "content": msg["content"]})
+                content = msg["content"]
+                if isinstance(content, list):
+                    anth_blocks: list[dict[str, Any]] = []
+                    for part in content:
+                        if part.get("type") == "text":
+                            anth_blocks.append({"type": "text", "text": part["text"]})
+                        elif part.get("type") == "image_url":
+                            url = str((part.get("image_url") or {}).get("url") or "")
+                            if url.startswith("data:") and ";base64," in url:
+                                header, b64 = url.split(";base64,", 1)
+                                media_type = header[len("data:") :]
+                                anth_blocks.append(
+                                    {
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": media_type,
+                                            "data": b64,
+                                        },
+                                    }
+                                )
+                    anth_messages.append({"role": "user", "content": anth_blocks})
+                else:
+                    anth_messages.append({"role": "user", "content": content})
             elif role == "assistant":
                 blocks: list[dict[str, Any]] = []
                 for tb in msg.get("raw_thinking_blocks") or []:

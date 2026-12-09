@@ -98,6 +98,7 @@ def run_agent_turn(
             }
         )
 
+        pending_image_messages: list[dict[str, Any]] = []
         for tc_idx, tc in enumerate(response.tool_calls):
             if control is not None and control.is_stopped():
                 stopped = True
@@ -116,6 +117,29 @@ def run_agent_turn(
             except Exception as exc:
                 result = {"error": str(exc)}
             duration_ms = int((time.monotonic() - started) * 1000)
+
+            if isinstance(result, dict) and result.get("image_base64"):
+                b64_data = str(result.pop("image_base64"))
+                mime_type = str(result.get("mime_type") or "image/jpeg")
+                result["image_attached"] = True
+                pending_image_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    f"Visual evidence for extracted_file_id={result.get('extracted_file_id')} "
+                                    f"({result.get('original_path')}, audit_id={result.get('audit_id')}):"
+                                ),
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{mime_type};base64,{b64_data}"},
+                            },
+                        ],
+                    }
+                )
 
             audit_id = result.get("audit_id") if isinstance(result, dict) else None
             trace_entry: dict[str, Any] = {
@@ -154,6 +178,9 @@ def run_agent_turn(
 
         if stopped:
             break
+
+        for img_msg in pending_image_messages:
+            conversation.append(img_msg)
     else:
         if control is not None and control.is_stopped():
             stopped = True

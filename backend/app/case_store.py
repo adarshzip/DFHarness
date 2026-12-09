@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import decimal
 import hashlib
+import io
 import json
+import mimetypes
 import re
 import sqlite3
 import time
@@ -13,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+from PIL import Image
 
 from app.config import get_case_dir, get_cases_dir
 
@@ -374,6 +378,163 @@ class CaseStore:
             }
         finally:
             conn.close()
+
+    def get_extracted_file_raw(self, case_name: str, extracted_file_id: int) -> tuple[Path, str]:
+        """Resolve an extracted file path safely under extracted/ and return (path, mime_type)."""
+        case_dir, conn = self._open_sqlite(case_name)
+        try:
+            case_info = self._get_case_row(conn)
+            row = conn.execute(
+                "SELECT * FROM extracted_files WHERE id = ? AND case_id = ?",
+                (extracted_file_id, case_info["id"]),
+            ).fetchone()
+            if row is None:
+                raise FileNotFoundError(f"extracted_file_id {extracted_file_id} not found")
+            host_path = self._resolve_extracted_host_path(case_dir, row["local_path"])
+            if not host_path.is_file():
+                raise FileNotFoundError(f"Extracted file missing on disk: {host_path}")
+            mime_type, _ = mimetypes.guess_type(row["original_path"])
+            return host_path, (mime_type or "application/octet-stream")
+        finally:
+            conn.close()
+
+    def get_extracted_image_payload(
+        self,
+        case_name: str,
+        extracted_file_id: int,
+        max_dim: int = 1024,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Load an extracted image, downscale if needed, encode as JPEG base64, and audit."""
+        case_dir, conn = self._open_sqlite(case_name)
+        started = time.monotonic()
+        try:
+            case_info = self._get_case_row(conn)
+            row = conn.execute(
+                "SELECT * FROM extracted_files WHERE id = ? AND case_id = ?",
+                (extracted_file_id, case_info["id"]),
+            ).fetchone()
+            if row is None:
+                raise FileNotFoundError(f"extracted_file_id {extracted_file_id} not found")
+
+            host_path = self._resolve_extracted_host_path(case_dir, row["local_path"])
+            if not host_path.is_file():
+                raise FileNotFoundError(f"Extracted file missing on disk: {host_path}")
+
+            raw_bytes = host_path.read_bytes()
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                orig_format = img.format or "UNKNOWN"
+                orig_width, orig_height = img.size
+                converted = img.convert("RGB")
+                converted.thumbnail((max_dim, max_dim))
+                buf = io.BytesIO()
+                converted.save(buf, format="JPEG", quality=80)
+                jpeg_bytes = buf.getvalue()
+                out_width, out_height = converted.size
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            audit_id = self._log_audit(
+                conn,
+                case_id=case_info["id"],
+                initiator=initiator,
+                tool_name="inspect_extracted_image",
+                command_line=f"inspect_image id={extracted_file_id} max_dim={max_dim}",
+                args_obj={"extracted_file_id": extracted_file_id, "max_dim": max_dim},
+                exit_code=0,
+                output_bytes=raw_bytes,
+                duration_ms=duration_ms,
+                output_path=row["local_path"],
+            )
+            return {
+                "audit_id": audit_id,
+                "extracted_file_id": extracted_file_id,
+                "original_path": row["original_path"],
+                "sha256": row["sha256"],
+                "original_format": orig_format,
+                "original_dimensions": f"{orig_width}x{orig_height}",
+                "sent_dimensions": f"{out_width}x{out_height}",
+                "mime_type": "image/jpeg",
+                "image_base64": base64.b64encode(jpeg_bytes).decode("ascii"),
+            }
+        finally:
+            conn.close()
+
+    def get_triage_overview(self, case_name: str, initiator: str = "agent") -> dict[str, Any]:
+        """Run general Windows DFIR triage baseline queries against artifacts.duckdb."""
+        case_dir, s_conn = self._open_sqlite(case_name)
+        duckdb_path = case_dir / "artifacts.duckdb"
+        started = time.monotonic()
+        try:
+            case_info = self._get_case_row(s_conn)
+            overview: dict[str, Any] = {
+                "root_directories": [],
+                "user_profiles": [],
+                "recent_executions": [],
+                "installed_software": [],
+            }
+            if duckdb_path.is_file():
+                d_conn = duckdb.connect(str(duckdb_path), read_only=True)
+                try:
+                    tables = {
+                        r[0]
+                        for r in d_conn.execute(
+                            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+                        ).fetchall()
+                    }
+                    if "mft_entries" in tables:
+                        overview["root_directories"] = [
+                            [_serialize_value(v) for v in row]
+                            for row in d_conn.execute(
+                                "SELECT FileName, EntryNumber, Created0x10, LastModified0x10 "
+                                "FROM mft_entries WHERE ParentPath = '.' AND IsDirectory = true "
+                                "ORDER BY FileName LIMIT 100"
+                            ).fetchall()
+                        ]
+                        overview["user_profiles"] = [
+                            [_serialize_value(v) for v in row]
+                            for row in d_conn.execute(
+                                "SELECT FileName, EntryNumber, Created0x10 "
+                                "FROM mft_entries WHERE LOWER(ParentPath) = '.\\users' AND IsDirectory = true "
+                                "ORDER BY FileName LIMIT 50"
+                            ).fetchall()
+                        ]
+                    if "prefetch_entries" in tables:
+                        overview["recent_executions"] = [
+                            [_serialize_value(v) for v in row]
+                            for row in d_conn.execute(
+                                "SELECT ExecutableName, RunCount, LastRun "
+                                "FROM prefetch_entries WHERE LastRun IS NOT NULL "
+                                "ORDER BY LastRun DESC LIMIT 25"
+                            ).fetchall()
+                        ]
+                    if "registry_entries" in tables:
+                        overview["installed_software"] = [
+                            [_serialize_value(v) for v in row]
+                            for row in d_conn.execute(
+                                "SELECT KeyPath, ValueName, ValueData, LastWriteTimestamp "
+                                "FROM registry_entries WHERE LOWER(KeyPath) LIKE '%uninstall%' "
+                                "ORDER BY LastWriteTimestamp DESC NULLS LAST LIMIT 50"
+                            ).fetchall()
+                        ]
+                finally:
+                    d_conn.close()
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            audit_id = self._log_audit(
+                s_conn,
+                case_id=case_info["id"],
+                initiator=initiator,
+                tool_name="get_triage_overview",
+                command_line="triage_overview[read_only]: root_dirs, users, recent_prefetch, uninstall_registry",
+                args_obj={},
+                exit_code=0,
+                output_bytes=json.dumps(overview).encode("utf-8"),
+                duration_ms=duration_ms,
+            )
+            overview["audit_id"] = audit_id
+            return overview
+        finally:
+            s_conn.close()
 
     def list_findings(self, case_name: str) -> list[dict]:
         _, conn = self._open_sqlite(case_name)

@@ -166,3 +166,41 @@ def test_bodyfile_to_csv(tmp_path: Path) -> None:
     content = out_csv.read_text(encoding="utf-8")
     assert "/Windows/notepad.exe" in content
     assert "2023-11-14T22:13:20Z" in content
+
+
+def test_filesystem_entries_preserves_ntfs_string_inodes_after_fat32(tmp_path: Path) -> None:
+    fat_csv = tmp_path / "fat.csv"
+    fat_csv.write_text("partition_id,name,inode\n1,/EFI,5\n", encoding="utf-8")
+    ntfs_csv = tmp_path / "ntfs.csv"
+    ntfs_csv.write_text(
+        "partition_id,name,inode\n3,/Program Files (x68)/test.jpg,116440-128-1\n",
+        encoding="utf-8",
+    )
+    duckdb_path = tmp_path / "artifacts.duckdb"
+    assert (
+        ingest_csv_to_duckdb(
+            duckdb_path,
+            "filesystem_entries",
+            [fat_csv],
+            append=True,
+            types_override={"inode": "VARCHAR"},
+        )
+        == 1
+    )
+    assert (
+        ingest_csv_to_duckdb(
+            duckdb_path,
+            "filesystem_entries",
+            [ntfs_csv],
+            append=True,
+            types_override={"inode": "VARCHAR"},
+        )
+        == 1
+    )
+    res = query_duckdb_readonly(
+        duckdb_path, "SELECT partition_id, name, inode FROM filesystem_entries ORDER BY partition_id"
+    )
+    assert res["rows"] == [
+        [1, "/EFI", "5"],
+        [3, "/Program Files (x68)/test.jpg", "116440-128-1"],
+    ]

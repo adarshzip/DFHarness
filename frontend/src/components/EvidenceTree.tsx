@@ -48,10 +48,16 @@ export function EvidenceTree({
 
   const [selectedFileId, setSelectedFileId] = useState<number | null>(null);
   const [inspectMode, setInspectMode] = useState<InspectMode>("text");
+  const [showImagePreview, setShowImagePreview] = useState(false);
   const [inspectOffset, setInspectOffset] = useState(0);
   const [inspectResult, setInspectResult] = useState<InspectResult | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
+
+  const selectedFile = extractedFiles.find((f) => f.id === selectedFileId) ?? null;
+  const isImageFile = Boolean(
+    selectedFile && /\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(selectedFile.original_path)
+  );
 
   useEffect(() => {
     setSelectedPartId(partitions[0]?.id ?? null);
@@ -104,6 +110,7 @@ export function EvidenceTree({
 
   async function handleInspectExtracted(fileId: number, mode: InspectMode, offset: number) {
     setSelectedFileId(fileId);
+    setShowImagePreview(false);
     setInspectMode(mode);
     setInspectOffset(offset);
     setInspectLoading(true);
@@ -117,6 +124,18 @@ export function EvidenceTree({
     } finally {
       setInspectLoading(false);
     }
+  }
+
+  function handleSelectExtractedRow(ef: ExtractedFile) {
+    const looksLikeImage = /\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(ef.original_path);
+    if (looksLikeImage) {
+      setSelectedFileId(ef.id);
+      setShowImagePreview(true);
+      setInspectError(null);
+      setInspectResult(null);
+      return;
+    }
+    void handleInspectExtracted(ef.id, inspectMode, 0);
   }
 
   function handleEnterDir(entry: FlsEntry) {
@@ -293,7 +312,7 @@ export function EvidenceTree({
                           type="button"
                           className="btn btn-sm"
                           style={{ border: "none", background: "transparent", padding: 0, textAlign: "left" }}
-                          onClick={() => handleInspectExtracted(ef.id, inspectMode, 0)}
+                          onClick={() => handleSelectExtractedRow(ef)}
                         >
                           {ef.original_path}
                         </button>
@@ -321,54 +340,88 @@ export function EvidenceTree({
           <div className="panel-card" style={{ marginBottom: 0 }}>
             <div className="panel-header">
               <span className="panel-title">
-                File Viewer {inspectResult ? `(${inspectResult.original_path})` : ""}
+                File Viewer{" "}
+                {selectedFile
+                  ? `(${selectedFile.original_path})`
+                  : inspectResult
+                    ? `(${inspectResult.original_path})`
+                    : ""}
               </span>
             </div>
 
             {selectedFileId !== null && (
-              <div style={{ display: "flex", gap: 6, marginBottom: 8, alignItems: "center" }}>
+              <div style={{ display: "flex", gap: 6, marginBottom: 8, alignItems: "center", flexWrap: "wrap" }}>
+                {isImageFile && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${showImagePreview ? "btn-primary" : ""}`}
+                    onClick={() => setShowImagePreview(true)}
+                  >
+                    image
+                  </button>
+                )}
                 {(["text", "hex", "strings"] as InspectMode[]).map((m) => (
                   <button
                     key={m}
                     type="button"
-                    className={`btn btn-sm ${inspectMode === m ? "btn-primary" : ""}`}
+                    className={`btn btn-sm ${!showImagePreview && inspectMode === m ? "btn-primary" : ""}`}
                     onClick={() => handleInspectExtracted(selectedFileId, m, inspectOffset)}
                   >
                     {m}
                   </button>
                 ))}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={inspectOffset === 0}
-                  onClick={() =>
-                    handleInspectExtracted(
-                      selectedFileId,
-                      inspectMode,
-                      Math.max(0, inspectOffset - 8192)
-                    )
-                  }
-                >
-                  Prev 8K
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={
-                    !inspectResult ||
-                    inspectOffset + inspectResult.bytes_read >= inspectResult.total_size_bytes
-                  }
-                  onClick={() =>
-                    handleInspectExtracted(selectedFileId, inspectMode, inspectOffset + 8192)
-                  }
-                >
-                  Next 8K
-                </button>
+                {!showImagePreview && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={inspectOffset === 0}
+                      onClick={() =>
+                        handleInspectExtracted(
+                          selectedFileId,
+                          inspectMode,
+                          Math.max(0, inspectOffset - 8192)
+                        )
+                      }
+                    >
+                      Prev 8K
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={
+                        !inspectResult ||
+                        inspectOffset + inspectResult.bytes_read >= inspectResult.total_size_bytes
+                      }
+                      onClick={() =>
+                        handleInspectExtracted(selectedFileId, inspectMode, inspectOffset + 8192)
+                      }
+                    >
+                      Next 8K
+                    </button>
+                  </>
+                )}
               </div>
             )}
 
             {inspectError && <div className="error-banner">{inspectError}</div>}
-            {inspectLoading ? (
+            {showImagePreview && selectedFile ? (
+              <div>
+                <div className="muted mono" style={{ fontSize: 11, marginBottom: 6 }}>
+                  {selectedFile.size_bytes} bytes | sha256 {selectedFile.sha256.slice(0, 16)}
+                </div>
+                <img
+                  src={`/api/cases/${encodeURIComponent(caseName)}/extracted/${selectedFile.id}/raw`}
+                  alt={selectedFile.original_path}
+                  style={{
+                    maxWidth: "100%",
+                    maxHeight: 300,
+                    borderRadius: 4,
+                    border: "1px solid var(--border)",
+                  }}
+                />
+              </div>
+            ) : inspectLoading ? (
               <p className="muted">Reading file slice...</p>
             ) : inspectResult ? (
               <>
@@ -379,7 +432,7 @@ export function EvidenceTree({
                 <pre className="pre-box">{inspectResult.content || "(empty slice)"}</pre>
               </>
             ) : (
-              <p className="muted">Click an extracted file to inspect text, hex, or strings.</p>
+              <p className="muted">Click an extracted file to inspect image, text, hex, or strings.</p>
             )}
           </div>
         </div>

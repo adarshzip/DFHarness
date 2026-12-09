@@ -401,7 +401,10 @@ def _process_ntfs_partition(
     if pf_dir.exists() and any(pf_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Prefetch files with PECmd...")
         _, csvs = run_pecmd(runner, pf_dir, parsed_dir / "prefetch")
-        ingest_csv_to_duckdb(duckdb_path, "prefetch_entries", csvs, append=True)
+        main_csvs = [p for p in csvs if "timeline" not in p.name.lower()]
+        timeline_csvs = [p for p in csvs if "timeline" in p.name.lower()]
+        ingest_csv_to_duckdb(duckdb_path, "prefetch_entries", main_csvs, append=True)
+        ingest_csv_to_duckdb(duckdb_path, "prefetch_timeline", timeline_csvs, append=True)
 
 
 def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:
@@ -471,7 +474,11 @@ def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:
             if bf_res.exit_code == 0 and bodyfile_path.exists():
                 if bodyfile_to_csv(bodyfile_path, fs_csv_path, partition_id) > 0:
                     ingest_csv_to_duckdb(
-                        duckdb_path, "filesystem_entries", [fs_csv_path], append=True
+                        duckdb_path,
+                        "filesystem_entries",
+                        [fs_csv_path],
+                        append=True,
+                        types_override={"inode": "VARCHAR"},
                     )
 
         if part.fs_type == "NTFS":

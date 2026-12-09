@@ -116,17 +116,32 @@ def _validate_table_name(table_name: str) -> str:
     return table_name
 
 
+_ALLOWED_TYPE_OVERRIDES = {"VARCHAR", "BIGINT", "INTEGER", "DOUBLE", "BOOLEAN"}
+
+
 def ingest_csv_to_duckdb(
     duckdb_path: Path,
     table_name: str,
     csv_files: list[Path],
     append: bool = False,
+    types_override: dict[str, str] | None = None,
 ) -> int:
     """Load one or more CSV files into a DuckDB table and return total rows loaded."""
     safe_table = _validate_table_name(table_name)
     valid_files = [str(p) for p in csv_files if _csv_has_data_rows(p)]
     if not valid_files:
         return 0
+
+    types_clause = ""
+    if types_override:
+        pairs: list[str] = []
+        for col, sql_type in types_override.items():
+            safe_col = _validate_table_name(col)
+            upper_type = sql_type.strip().upper()
+            if upper_type not in _ALLOWED_TYPE_OVERRIDES:
+                raise ValueError(f"Unsupported type override: {sql_type!r}")
+            pairs.append(f"'{safe_col}': '{upper_type}'")
+        types_clause = f", types={{{', '.join(pairs)}}}"
 
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     conn = duckdb.connect(str(duckdb_path))
@@ -140,7 +155,7 @@ def ingest_csv_to_duckdb(
         )
 
         read_expr = (
-            "read_csv_auto(?, header=true, union_by_name=true, ignore_errors=true)"
+            f"read_csv_auto(?, header=true, union_by_name=true, ignore_errors=true{types_clause})"
         )
         if append and table_exists:
             before_count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]

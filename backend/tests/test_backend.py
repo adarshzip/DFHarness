@@ -677,3 +677,93 @@ def test_openai_provider_preserves_gemini_thought_signature() -> None:
     assert sent_assistant["tool_calls"][0]["extra_content"] == {
         "google": {"thought_signature": "sig_abc123"}
     }
+
+
+def test_triage_overview_and_multimodal_image_inspection(seeded_env: Path) -> None:
+    from PIL import Image
+    from app.agent.loop import run_agent_turn
+
+    case_dir = seeded_env / "demo_case"
+    # Add mft_entries + registry_entries to artifacts.duckdb
+    d_conn = duckdb.connect(str(case_dir / "artifacts.duckdb"))
+    d_conn.execute(
+        "CREATE TABLE mft_entries (ParentPath VARCHAR, FileName VARCHAR, EntryNumber INTEGER, IsDirectory BOOLEAN, Created0x10 VARCHAR, LastModified0x10 VARCHAR)"
+    )
+    d_conn.execute(
+        "INSERT INTO mft_entries VALUES ('.', 'Program Files (x68)', 116438, true, '2023-08-18T03:36:19Z', '2023-08-18T03:36:19Z')"
+    )
+    d_conn.execute(
+        "INSERT INTO mft_entries VALUES ('.\\Users', 'craig', 2054, true, '2023-07-16T23:41:43Z', '2023-07-16T23:41:43Z')"
+    )
+    d_conn.execute(
+        "CREATE TABLE registry_entries (KeyPath VARCHAR, ValueName VARCHAR, ValueData VARCHAR, LastWriteTimestamp VARCHAR)"
+    )
+    d_conn.execute(
+        "INSERT INTO registry_entries VALUES ('ROOT\\Microsoft\\Windows\\CurrentVersion\\Uninstall', 'Multiple', 'TeamViewer', '2023-08-18T03:19:20Z')"
+    )
+    d_conn.close()
+
+    # Create a synthetic PNG in extracted/ and register it
+    img_path = case_dir / "extracted" / "p1" / "notes" / "sample.png"
+    img = Image.new("RGB", (1600, 1200), color=(40, 120, 200))
+    img.save(img_path, format="PNG")
+    img_bytes = img_path.read_bytes()
+    img_sha = hashlib.sha256(img_bytes).hexdigest()
+
+    s_conn = sqlite3.connect(str(case_dir / "case.sqlite"))
+    cur = s_conn.execute(
+        "INSERT INTO extracted_files (case_id, partition_id, inode, original_path, local_path, sha256, size_bytes, file_type, audit_id) VALUES ('cid-1', 1, '116440', '/Program Files (x68)/sample.png', '/case/extracted/p1/notes/sample.png', ?, ?, 'PNG image', 1)",
+        (img_sha, len(img_bytes)),
+    )
+    img_file_id = int(cur.lastrowid)
+    s_conn.commit()
+    s_conn.close()
+
+    store = CaseStore()
+    overview = store.get_triage_overview("demo_case", initiator="agent")
+    assert overview["audit_id"] >= 2
+    assert overview["root_directories"][0][0] == "Program Files (x68)"
+    assert overview["user_profiles"][0][0] == "craig"
+    assert overview["recent_executions"][0][0] == "POWERSHELL.EXE"
+    assert overview["installed_software"][0][2] == "TeamViewer"
+
+    # Verify raw file endpoint serves the extracted image
+    client = TestClient(app)
+    raw_resp = client.get(f"/api/cases/demo_case/extracted/{img_file_id}/raw")
+    assert raw_resp.status_code == 200
+    assert raw_resp.headers["content-type"].startswith("image/png")
+
+    # Verify inspect_extracted_image attaches image_url for the model and strips base64 from persisted trace
+    mock_provider = MockProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc_img",
+                        name="inspect_extracted_image",
+                        arguments={"extracted_file_id": img_file_id},
+                    )
+                ],
+            ),
+            LLMResponse(content="Visually inspected image."),
+        ]
+    )
+    events = list(
+        run_agent_turn(
+            "demo_case",
+            "Inspect the extracted image.",
+            mock_provider,
+            store,
+            FakeBridge(),  # type: ignore[arg-type]
+        )
+    )
+    tool_res_ev = next(e for e in events if e["type"] == "tool_result")
+    assert tool_res_ev["result"]["image_attached"] is True
+    assert "image_base64" not in tool_res_ev["result"]
+    assert tool_res_ev["result"]["sent_dimensions"] == "1024x768"
+
+    step2_msgs = mock_provider.recorded_calls[1]["messages"]
+    assert isinstance(step2_msgs[-1]["content"], list)
+    assert step2_msgs[-1]["content"][1]["type"] == "image_url"
+    assert step2_msgs[-1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")

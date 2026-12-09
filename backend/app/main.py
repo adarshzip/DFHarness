@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.loop import run_agent_turn
@@ -279,6 +279,19 @@ def inspect_extracted_file(
             length=length,
             initiator="human",
         )
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/extracted/{extracted_file_id}/raw")
+def raw_extracted_file(
+    case_name: str,
+    extracted_file_id: int,
+    store: CaseStore = Depends(get_store),
+) -> FileResponse:
+    try:
+        host_path, mime_type = store.get_extracted_file_raw(case_name, extracted_file_id)
+        return FileResponse(path=str(host_path), media_type=mime_type)
     except Exception as exc:
         raise _handle_error(exc) from exc
 
