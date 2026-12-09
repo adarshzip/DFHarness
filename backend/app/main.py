@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -15,11 +16,18 @@ from pydantic import BaseModel, Field
 from app.agent.loop import run_agent_turn
 from app.agent.providers import LLMProvider, build_provider
 from app.case_store import CaseStore
+from app.config import (
+    get_provider_status,
+    inspect_image_path,
+    sanitize_image_path,
+    suggest_case_name,
+)
 from app.export.exporter import (
     build_export_bundle,
     render_markdown_report,
     render_reproduce_script,
 )
+from app.intake_jobs import IntakeJobManager
 from app.worker_bridge import WorkerBridge, WorkerError
 
 app = FastAPI(title="DFHarness API", version="0.1.0")
@@ -33,12 +41,19 @@ app.add_middleware(
 )
 
 
+_intake_manager = IntakeJobManager()
+
+
 def get_store() -> CaseStore:
     return CaseStore()
 
 
 def get_bridge() -> WorkerBridge:
     return WorkerBridge()
+
+
+def get_intake_manager() -> IntakeJobManager:
+    return _intake_manager
 
 
 def resolve_provider(req: "ChatRequest") -> LLMProvider:
@@ -55,7 +70,11 @@ def resolve_provider(req: "ChatRequest") -> LLMProvider:
 
 class IntakeRequest(BaseModel):
     image_path: str
-    case_name: str
+    case_name: str | None = None
+
+
+class InspectPathRequest(BaseModel):
+    image_path: str
 
 
 class QueryRequest(BaseModel):
@@ -91,6 +110,49 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/config/providers")
+def provider_config_status() -> dict[str, Any]:
+    return get_provider_status()
+
+
+@app.post("/api/system/inspect-path")
+def inspect_system_path(req: InspectPathRequest) -> dict[str, Any]:
+    try:
+        return inspect_image_path(req.image_path)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/system/pick-image")
+def pick_image_dialog() -> dict[str, Any]:
+    if sys.platform != "darwin":
+        raise HTTPException(
+            status_code=400,
+            detail="Native file dialog is only supported on macOS; paste the image path manually.",
+        )
+    proc = subprocess.run(
+        [
+            "osascript",
+            "-e",
+            'POSIX path of (choose file with prompt "Select disk image (.E01, .dd, .raw)")',
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip()
+        if "User canceled" in err or "-128" in err:
+            return {"cancelled": True}
+        raise HTTPException(status_code=500, detail=err or "File picker failed")
+    chosen = proc.stdout.strip()
+    try:
+        info = inspect_image_path(chosen)
+        return {"cancelled": False, **info}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
 @app.get("/api/cases")
 def list_cases(store: CaseStore = Depends(get_store)) -> dict[str, list[dict]]:
     return {"cases": store.list_cases()}
@@ -102,7 +164,35 @@ def run_case_intake(
     bridge: WorkerBridge = Depends(get_bridge),
 ) -> dict[str, Any]:
     try:
-        return bridge.run_intake(Path(req.image_path), req.case_name)
+        resolved = sanitize_image_path(req.image_path)
+        case_name = (
+            req.case_name.strip()
+            if req.case_name and req.case_name.strip()
+            else suggest_case_name(resolved)
+        )
+        return bridge.run_intake(resolved, case_name)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/intake/start")
+def start_case_intake(
+    req: IntakeRequest,
+    manager: IntakeJobManager = Depends(get_intake_manager),
+) -> dict[str, Any]:
+    try:
+        return manager.start_job(req.image_path, req.case_name)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/intake/jobs/{job_id}")
+def get_case_intake_job(
+    job_id: str,
+    manager: IntakeJobManager = Depends(get_intake_manager),
+) -> dict[str, Any]:
+    try:
+        return manager.get_job(job_id)
     except Exception as exc:
         raise _handle_error(exc) from exc
 

@@ -147,3 +147,35 @@ export interface ModelConfig {
   apiKey: string;
   baseUrl: string;
 }
+
+export interface ProviderStatus {
+  providers: {
+    openai: boolean;
+    anthropic: boolean;
+    gemini: boolean;
+  };
+  default_provider: ProviderName;
+  default_model: string;
+}
+
+export interface PathInspectResult {
+  resolved_path: string;
+  suggested_case_name: string;
+  segments: string[];
+  segment_count: number;
+  total_size_bytes: number;
+}
+
+export interface PickImageResult extends Partial<PathInspectResult> {
+  cancelled: boolean;
+}
+
+export interface IntakeJob {
+  job_id: string;
+  case_name: string;
+  image_path: string;
+  status: "running" | "completed" | "failed";
+  logs: string[];
+  result: Record<string, unknown> | null;
+  error: string | null;
+}

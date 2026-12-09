@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from "react";
-import type { ModelConfig, ProviderName } from "../api/types";
+import type { ModelConfig, ProviderName, ProviderStatus } from "../api/types";
 
 interface ModelSettingsModalProps {
   config: ModelConfig;
+  providerStatus: ProviderStatus | null;
   onSave: (next: ModelConfig) => void;
   onClose: () => void;
 }
@@ -14,7 +15,12 @@ const DEFAULT_MODELS: Record<ProviderName, string> = {
   openai_compatible: "qwen2.5-coder",
 };
 
-export function ModelSettingsModal({ config, onSave, onClose }: ModelSettingsModalProps) {
+export function ModelSettingsModal({
+  config,
+  providerStatus,
+  onSave,
+  onClose,
+}: ModelSettingsModalProps) {
   const [provider, setProvider] = useState<ProviderName>(config.provider);
   const [model, setModel] = useState(config.model);
   const [apiKey, setApiKey] = useState(config.apiKey);
@@ -46,9 +52,23 @@ export function ModelSettingsModal({ config, onSave, onClose }: ModelSettingsMod
           </button>
         </div>
         <p className="muted" style={{ marginTop: 0 }}>
-          API keys stay in browser sessionStorage for this tab only and are never persisted by
-          the backend. Leave blank to fall back to backend environment variables.
+          Keys entered here stay in browser sessionStorage for this tab only. Leave blank to use
+          keys configured in <span className="mono">.env</span>.
         </p>
+        {providerStatus && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+            {(["openai", "anthropic", "gemini"] as const).map((name) => (
+              <span
+                key={name}
+                className={`badge ${
+                  providerStatus.providers[name] ? "badge-verified" : "badge-unverified"
+                }`}
+              >
+                {name}: {providerStatus.providers[name] ? ".env ready" : "not set"}
+              </span>
+            ))}
+          </div>
+        )}
         <form onSubmit={handleSubmit}>
           <div className="form-field">
             <label htmlFor="model-provider">Provider</label>

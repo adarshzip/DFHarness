@@ -8,9 +8,13 @@ import type {
   FindingStatus,
   InspectMode,
   InspectResult,
+  IntakeJob,
   IstatResult,
   ListDirResult,
   ModelConfig,
+  PathInspectResult,
+  PickImageResult,
+  ProviderStatus,
   QueryResult,
   StreamEvent,
 } from "./types";
@@ -40,10 +44,38 @@ export async function listCases(): Promise<CaseInfo[]> {
   return data.cases;
 }
 
-export async function runIntake(imagePath: string, caseName: string): Promise<Record<string, unknown>> {
+export async function runIntake(imagePath: string, caseName?: string): Promise<Record<string, unknown>> {
   return requestJson<Record<string, unknown>>("/cases/intake", {
     method: "POST",
-    body: JSON.stringify({ image_path: imagePath, case_name: caseName }),
+    body: JSON.stringify({ image_path: imagePath, case_name: caseName || null }),
+  });
+}
+
+export async function startIntakeJob(imagePath: string, caseName?: string): Promise<IntakeJob> {
+  return requestJson<IntakeJob>("/cases/intake/start", {
+    method: "POST",
+    body: JSON.stringify({ image_path: imagePath, case_name: caseName || null }),
+  });
+}
+
+export async function getIntakeJob(jobId: string): Promise<IntakeJob> {
+  return requestJson<IntakeJob>(`/cases/intake/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export async function getProviderStatus(): Promise<ProviderStatus> {
+  return requestJson<ProviderStatus>("/config/providers");
+}
+
+export async function inspectImagePath(imagePath: string): Promise<PathInspectResult> {
+  return requestJson<PathInspectResult>("/system/inspect-path", {
+    method: "POST",
+    body: JSON.stringify({ image_path: imagePath }),
+  });
+}
+
+export async function pickImageDialog(): Promise<PickImageResult> {
+  return requestJson<PickImageResult>("/system/pick-image", {
+    method: "POST",
   });
 }
 

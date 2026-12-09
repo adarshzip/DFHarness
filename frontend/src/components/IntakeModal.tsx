@@ -1,72 +1,218 @@
-import { useState, type FormEvent } from "react";
-import { runIntake } from "../api/client";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { FolderOpen } from "lucide-react";
+import {
+  getIntakeJob,
+  inspectImagePath,
+  pickImageDialog,
+  startIntakeJob,
+} from "../api/client";
+import type { PathInspectResult } from "../api/types";
 
 interface IntakeModalProps {
   onClose: () => void;
   onSuccess: (caseName: string) => void;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value.toFixed(2)} ${units[idx]}`;
+}
+
 export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
   const [imagePath, setImagePath] = useState("");
   const [caseName, setCaseName] = useState("");
+  const [caseNameTouched, setCaseNameTouched] = useState(false);
+  const [pathInfo, setPathInfo] = useState<PathInspectResult | null>(null);
+  const [picking, setPicking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [logs, setLogs] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+      }
+    };
+  }, []);
+
+  async function handleInspect(rawPath: string) {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      setPathInfo(null);
+      return;
+    }
+    try {
+      const info = await inspectImagePath(trimmed);
+      setPathInfo(info);
+      setImagePath(info.resolved_path);
+      if (!caseNameTouched || !caseName.trim()) {
+        setCaseName(info.suggested_case_name);
+      }
+      setError(null);
+    } catch (err) {
+      setPathInfo(null);
+      setError(err instanceof Error ? err.message : "Could not inspect path");
+    }
+  }
+
+  async function handleBrowse() {
+    setPicking(true);
+    setError(null);
+    try {
+      const res = await pickImageDialog();
+      if (!res.cancelled && res.resolved_path) {
+        setImagePath(res.resolved_path);
+        setPathInfo({
+          resolved_path: res.resolved_path,
+          suggested_case_name: res.suggested_case_name || "case_01",
+          segments: res.segments || [],
+          segment_count: res.segment_count || 1,
+          total_size_bytes: res.total_size_bytes || 0,
+        });
+        if (!caseNameTouched || !caseName.trim()) {
+          setCaseName(res.suggested_case_name || "case_01");
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "File picker failed");
+    } finally {
+      setPicking(false);
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!imagePath.trim() || !caseName.trim()) {
-      setError("Both image path and case name are required.");
+    if (!imagePath.trim()) {
+      setError("Image path is required.");
       return;
     }
     setSubmitting(true);
     setError(null);
+    setLogs([]);
+
     try {
-      await runIntake(imagePath.trim(), caseName.trim());
-      onSuccess(caseName.trim());
+      const job = await startIntakeJob(imagePath.trim(), caseName.trim() || undefined);
+      setLogs(job.logs);
+
+      pollTimerRef.current = window.setInterval(() => {
+        void getIntakeJob(job.job_id)
+          .then((latest) => {
+            setLogs(latest.logs);
+            if (latest.status === "completed") {
+              if (pollTimerRef.current !== null) {
+                window.clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+              }
+              setSubmitting(false);
+              onSuccess(latest.case_name);
+            } else if (latest.status === "failed") {
+              if (pollTimerRef.current !== null) {
+                window.clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+              }
+              setSubmitting(false);
+              setError(latest.error || "Intake failed");
+            }
+          })
+          .catch((pollErr) => {
+            if (pollTimerRef.current !== null) {
+              window.clearInterval(pollTimerRef.current);
+              pollTimerRef.current = null;
+            }
+            setSubmitting(false);
+            setError(pollErr instanceof Error ? pollErr.message : "Failed to poll intake job");
+          });
+      }, 1000);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Intake failed");
-    } finally {
       setSubmitting(false);
+      setError(err instanceof Error ? err.message : "Intake failed");
     }
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop" onClick={submitting ? undefined : onClose}>
+      <div className="modal-card" style={{ width: 540 }} onClick={(e) => e.stopPropagation()}>
         <div className="panel-header">
           <span className="panel-title">New Disk Image Intake</span>
-          <button type="button" className="btn btn-sm" onClick={onClose}>
+          <button type="button" className="btn btn-sm" onClick={onClose} disabled={submitting}>
             Close
           </button>
         </div>
         <p className="muted" style={{ marginTop: 0 }}>
-          Mounts the image read-only inside the network-isolated worker, computes SHA-256,
-          discovers partitions, and runs baseline artifact extraction.
+          Select a disk image (.E01, .dd, .raw) or paste its path. Quotes from Finder or Terminal
+          are stripped automatically.
         </p>
         {error && <div className="error-banner">{error}</div>}
         <form onSubmit={handleSubmit}>
           <div className="form-field">
-            <label htmlFor="intake-image-path">Host Disk Image Path (.dd, .raw, .E01)</label>
-            <input
-              id="intake-image-path"
-              className="input mono"
-              placeholder="/path/to/evidence/disk.E01"
-              value={imagePath}
-              onChange={(e) => setImagePath(e.target.value)}
-              disabled={submitting}
-            />
+            <label htmlFor="intake-image-path">Host Disk Image Path</label>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                id="intake-image-path"
+                className="input mono"
+                style={{ flex: 1 }}
+                placeholder="/path/to/evidence/disk.E01"
+                value={imagePath}
+                onChange={(e) => setImagePath(e.target.value)}
+                onBlur={() => {
+                  if (imagePath.trim() && !submitting) {
+                    void handleInspect(imagePath);
+                  }
+                }}
+                disabled={submitting || picking}
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleBrowse()}
+                disabled={submitting || picking}
+              >
+                <FolderOpen size={13} />
+                <span>{picking ? "Opening..." : "Browse..."}</span>
+              </button>
+            </div>
+            {pathInfo && (
+              <div className="muted mono" style={{ fontSize: 11, marginTop: 4 }}>
+                {pathInfo.segment_count} segment(s) | {formatBytes(pathInfo.total_size_bytes)}
+                {pathInfo.segment_count > 1
+                  ? ` (${pathInfo.segments[0]} .. ${pathInfo.segments[pathInfo.segments.length - 1]})`
+                  : ""}
+              </div>
+            )}
           </div>
           <div className="form-field">
             <label htmlFor="intake-case-name">Case Name (alphanumeric, ., _, -)</label>
             <input
               id="intake-case-name"
               className="input mono"
-              placeholder="workstation_01"
+              placeholder="auto-derived from image filename"
               value={caseName}
-              onChange={(e) => setCaseName(e.target.value)}
+              onChange={(e) => {
+                setCaseName(e.target.value);
+                setCaseNameTouched(true);
+              }}
               disabled={submitting}
             />
           </div>
+
+          {logs.length > 0 && (
+            <div className="form-field">
+              <label>Worker Progress</label>
+              <pre className="pre-box" style={{ maxHeight: 160 }}>
+                {logs.join("\n")}
+              </pre>
+            </div>
+          )}
+
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="btn" onClick={onClose} disabled={submitting}>
               Cancel

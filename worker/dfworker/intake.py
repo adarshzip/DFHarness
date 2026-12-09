@@ -6,6 +6,7 @@ import csv
 import datetime as dt
 import re
 import sqlite3
+import sys
 import uuid
 from pathlib import Path
 
@@ -28,6 +29,11 @@ from dfworker.tools import (
 
 SUPPORTED_FS = {"NTFS", "FAT12", "FAT16", "FAT32", "exFAT"}
 CORE_SYSTEM_HIVES = {"SYSTEM", "SOFTWARE", "SAM", "SECURITY"}
+
+
+def _log_progress(message: str) -> None:
+    """Emit intake progress lines to stderr so stdout stays strictly JSON."""
+    print(f"[intake] {message}", file=sys.stderr, flush=True)
 
 
 def _epoch_to_iso(epoch_str: str) -> str:
@@ -205,6 +211,7 @@ def _process_ntfs_partition(
     _, root_entries = list_directory(runner, image_path, start_sector)
 
     # 1. Extract and parse $MFT
+    _log_progress(f"Partition p{partition_id}: extracting and parsing $MFT with MFTECmd...")
     mft_entry = _find_entry(root_entries, "$mft", require_dir=False)
     mft_inode = mft_entry.inode if mft_entry else "0-128-1"
     mft_dest = part_extract_dir / "ntfs" / "$MFT"
@@ -218,6 +225,7 @@ def _process_ntfs_partition(
     _, extend_entries = _resolve_dir_inode(runner, image_path, start_sector, ["$Extend"])
     usn_j = _find_entry(extend_entries, "$usnjrnl:$j", require_dir=False)
     if usn_j:
+        _log_progress(f"Partition p{partition_id}: extracting and parsing $UsnJrnl:$J...")
         usn_dest = part_extract_dir / "ntfs" / "$UsnJrnl_J"
         if _extract_and_record(
             conn,
@@ -319,10 +327,12 @@ def _process_ntfs_partition(
                 )
 
     if hive_dir.exists() and any(hive_dir.iterdir()):
+        _log_progress(f"Partition p{partition_id}: parsing Registry hives with RECmd...")
         _, csvs = run_recmd(runner, hive_dir, parsed_dir / "registry")
         ingest_csv_to_duckdb(duckdb_path, "registry_entries", csvs, append=True)
 
     if lnk_dir.exists() and any(lnk_dir.iterdir()):
+        _log_progress(f"Partition p{partition_id}: parsing LNK files with LECmd...")
         _, csvs = run_lecmd(runner, lnk_dir, parsed_dir / "lnk")
         ingest_csv_to_duckdb(duckdb_path, "lnk_entries", csvs, append=True)
 
@@ -366,6 +376,7 @@ def _process_ntfs_partition(
                 evtx_dir / _safe_filename(entry.name),
             )
     if evtx_dir.exists() and any(evtx_dir.iterdir()):
+        _log_progress(f"Partition p{partition_id}: parsing Event Logs with EvtxECmd...")
         _, csvs = run_evtxecmd(runner, evtx_dir, parsed_dir / "evtx")
         ingest_csv_to_duckdb(duckdb_path, "evtx_records", csvs, append=True)
 
@@ -388,6 +399,7 @@ def _process_ntfs_partition(
                 pf_dir / _safe_filename(entry.name),
             )
     if pf_dir.exists() and any(pf_dir.iterdir()):
+        _log_progress(f"Partition p{partition_id}: parsing Prefetch files with PECmd...")
         _, csvs = run_pecmd(runner, pf_dir, parsed_dir / "prefetch")
         ingest_csv_to_duckdb(duckdb_path, "prefetch_entries", csvs, append=True)
 
@@ -403,6 +415,7 @@ def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:
 
     conn = init_case_db(sqlite_path)
     case_id = str(uuid.uuid4())
+    _log_progress(f"Computing SHA-256 of {image_path.name}...")
     image_sha256 = sha256_file(image_path)
     image_size = image_path.stat().st_size
 
@@ -416,7 +429,9 @@ def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:
     conn.commit()
 
     runner = AuditedRunner(conn, case_id=case_id, initiator="intake")
+    _log_progress("Discovering partitions with mmls and fsstat...")
     partitions = discover_partitions(runner, image_path)
+    _log_progress(f"Found {len(partitions)} partition(s).")
 
     partition_records: list[dict] = []
     for part in partitions:
@@ -449,6 +464,7 @@ def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:
         )
 
         if part.fs_type in SUPPORTED_FS:
+            _log_progress(f"Partition p{partition_id} ({part.fs_type}): cataloging filesystem with fls...")
             bodyfile_path = case_dir / "parsed" / f"p{partition_id}" / "bodyfile.txt"
             fs_csv_path = case_dir / "parsed" / f"p{partition_id}" / "filesystem_entries.csv"
             bf_res = list_bodyfile(runner, image_path, part.start_sector, bodyfile_path)
@@ -465,6 +481,7 @@ def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:
 
     conn.execute("UPDATE cases SET status = 'ready' WHERE id = ?", (case_id,))
     conn.commit()
+    _log_progress(f"Intake complete for {case_name}.")
 
     audit_count = conn.execute(
         "SELECT COUNT(*) FROM audit_log WHERE case_id = ?", (case_id,)

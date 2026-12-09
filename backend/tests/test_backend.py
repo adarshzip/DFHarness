@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 import duckdb
@@ -327,3 +329,97 @@ def test_gemini_provider_preset() -> None:
     assert isinstance(provider, OpenAIProvider)
     assert provider.model == "gemini-2.5-pro"
     assert "generativelanguage.googleapis.com" in str(provider.client.base_url)
+
+
+def test_path_sanitization_ewf_inspection_and_provider_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.config import sanitize_image_path, suggest_case_name
+
+    ev_dir = tmp_path / "0 - TAC 375" / "Case 1"
+    ev_dir.mkdir(parents=True)
+    e01 = ev_dir / "ITP375-Case1.E01"
+    e02 = ev_dir / "ITP375-Case1.E02"
+    e01.write_bytes(b"seg1")
+    e02.write_bytes(b"seg2-longer")
+
+    assert sanitize_image_path(f"'{e01}'") == e01.resolve()
+    assert sanitize_image_path(f'"{e01}"') == e01.resolve()
+    assert suggest_case_name(e01) == "ITP375-Case1"
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("DFHARNESS_DEFAULT_PROVIDER", raising=False)
+
+    client = TestClient(app)
+    prov_resp = client.get("/api/config/providers")
+    assert prov_resp.status_code == 200
+    prov_data = prov_resp.json()
+    assert prov_data["providers"] == {"openai": False, "anthropic": True, "gemini": False}
+    assert prov_data["default_provider"] == "anthropic"
+    assert "sk-ant-secret" not in prov_resp.text
+
+    inspect_resp = client.post(
+        "/api/system/inspect-path",
+        json={"image_path": f"'{e01}'"},
+    )
+    assert inspect_resp.status_code == 200
+    inspect_data = inspect_resp.json()
+    assert inspect_data["resolved_path"] == str(e01.resolve())
+    assert inspect_data["suggested_case_name"] == "ITP375-Case1"
+    assert inspect_data["segments"] == ["ITP375-Case1.E01", "ITP375-Case1.E02"]
+    assert inspect_data["segment_count"] == 2
+    assert inspect_data["total_size_bytes"] == len(b"seg1") + len(b"seg2-longer")
+
+
+def test_async_intake_job_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.intake_jobs import IntakeJobManager
+    from app.main import get_intake_manager
+
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    monkeypatch.setenv("DFHARNESS_CASES_DIR", str(cases_dir))
+
+    img = tmp_path / "My Disk.E01"
+    img.write_bytes(b"dummy")
+
+    class FakeProc:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.stderr = io.StringIO("[intake] Hashing image...\n[intake] Intake complete.\n")
+            self.stdout = io.StringIO(json.dumps({"case_name": "My_Disk", "status": "ready"}))
+            self.returncode = 0
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr("app.intake_jobs.subprocess.Popen", FakeProc)
+    manager = IntakeJobManager()
+    app.dependency_overrides[get_intake_manager] = lambda: manager
+    try:
+        client = TestClient(app)
+        start_resp = client.post(
+            "/api/cases/intake/start",
+            json={"image_path": f"'{img}'"},
+        )
+        assert start_resp.status_code == 200
+        job_id = start_resp.json()["job_id"]
+        assert start_resp.json()["case_name"] == "My_Disk"
+
+        final_job = None
+        for _ in range(30):
+            poll = client.get(f"/api/cases/intake/jobs/{job_id}").json()
+            if poll["status"] != "running":
+                final_job = poll
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None
+        assert final_job["status"] == "completed"
+        assert final_job["result"]["case_name"] == "My_Disk"
+        assert any("[intake] Hashing image..." in line for line in final_job["logs"])
+        assert (cases_dir / "My_Disk" / "case_meta.json").is_file()
+    finally:
+        app.dependency_overrides.clear()

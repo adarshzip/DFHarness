@@ -2,22 +2,24 @@
 set -euo pipefail
 
 BUILD_WORKER=0
+POSITIONAL=()
 for arg in "$@"; do
   case "$arg" in
     --build-worker)
       BUILD_WORKER=1
       ;;
     -h|--help)
-      echo "Usage: $0 [--build-worker]"
+      echo "Usage: $0 [--build-worker] [image_path] [case_name]"
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--build-worker]" >&2
-      exit 1
+      POSITIONAL+=("$arg")
       ;;
   esac
 done
+
+IMAGE_ARG="${POSITIONAL[0]:-}"
+CASE_ARG="${POSITIONAL[1]:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -49,18 +51,17 @@ fi
 
 BACKEND_PID=""
 FRONTEND_PID=""
+MONITOR_PID=""
 
 cleanup() {
   local exit_code=$?
   trap - INT TERM EXIT
-  if [ -n "$FRONTEND_PID" ] && kill -0 "$FRONTEND_PID" 2>/dev/null; then
-    kill "$FRONTEND_PID" 2>/dev/null || true
-    wait "$FRONTEND_PID" 2>/dev/null || true
-  fi
-  if [ -n "$BACKEND_PID" ] && kill -0 "$BACKEND_PID" 2>/dev/null; then
-    kill "$BACKEND_PID" 2>/dev/null || true
-    wait "$BACKEND_PID" 2>/dev/null || true
-  fi
+  for pid in "$MONITOR_PID" "$FRONTEND_PID" "$BACKEND_PID"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   exit "$exit_code"
 }
 
@@ -87,10 +88,80 @@ for _ in $(seq 1 30); do
   sleep 0.5
 done
 
+TARGET_CASE=""
+if [ "$READY" -eq 1 ] && [ -n "$IMAGE_ARG" ]; then
+  RESOLVED_INFO="$(
+    PYTHONPATH="$BACKEND_DIR" "$BACKEND_DIR/.venv/bin/python" -c '
+import json, sys
+from app.config import get_case_dir, inspect_image_path, validate_case_name
+info = inspect_image_path(sys.argv[1])
+case_name = validate_case_name(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else info["suggested_case_name"]
+case_dir = get_case_dir(case_name)
+print(json.dumps({
+    "resolved_path": info["resolved_path"],
+    "case_name": case_name,
+    "exists": (case_dir / "case.sqlite").is_file(),
+}))
+' "$IMAGE_ARG" "$CASE_ARG"
+  )"
+  TARGET_CASE="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["case_name"])' "$RESOLVED_INFO")"
+  ALREADY_EXISTS="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["exists"])' "$RESOLVED_INFO")"
+  RESOLVED_PATH="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["resolved_path"])' "$RESOLVED_INFO")"
+
+  if [ "$ALREADY_EXISTS" = "True" ]; then
+    echo "[intake] Case '$TARGET_CASE' already exists; skipping re-intake."
+  else
+    JOB_JSON="$(
+      python3 -c '
+import json, sys, urllib.request
+req = urllib.request.Request(
+    "http://127.0.0.1:8000/api/cases/intake/start",
+    data=json.dumps({"image_path": sys.argv[1], "case_name": sys.argv[2]}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=15) as resp:
+    print(resp.read().decode("utf-8"))
+' "$RESOLVED_PATH" "$TARGET_CASE"
+    )"
+    JOB_ID="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["job_id"])' "$JOB_JSON")"
+    echo "[intake] Started background intake job $JOB_ID for case '$TARGET_CASE'."
+    (
+      python3 -c '
+import json, time, urllib.request, sys
+job_id = sys.argv[1]
+seen = 0
+while True:
+    time.sleep(1.5)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:8000/api/cases/intake/jobs/{job_id}", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        break
+    logs = data.get("logs", [])
+    for line in logs[seen:]:
+        print(line, flush=True)
+    seen = len(logs)
+    if data["status"] == "completed":
+        print(f"[intake] Case \x27{data[\"case_name\"]}\x27 is ready.", flush=True)
+        break
+    if data["status"] == "failed":
+        print(f"[intake] Failed: {data.get(\"error\")}", file=sys.stderr, flush=True)
+        break
+' "$JOB_ID"
+    ) &
+    MONITOR_PID=$!
+  fi
+fi
+
 if [ "$READY" -eq 1 ]; then
   echo ""
   echo "DFHarness is running:"
-  echo "  Workbench UI : http://localhost:5173"
+  if [ -n "$TARGET_CASE" ]; then
+    echo "  Workbench UI : http://localhost:5173/?case=$TARGET_CASE"
+  else
+    echo "  Workbench UI : http://localhost:5173"
+  fi
   echo "  Backend API  : http://127.0.0.1:8000"
   echo "Press Ctrl+C to stop."
   echo ""

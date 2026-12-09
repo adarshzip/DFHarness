@@ -3,6 +3,7 @@ import { Database, FolderSearch, Plus, ScrollText, Settings, ShieldAlert } from 
 import {
   getAuditLog,
   getCaseSummary,
+  getProviderStatus,
   listCases,
   listExtractedFiles,
   listFindings,
@@ -16,6 +17,7 @@ import type {
   ExtractedFile,
   Finding,
   ModelConfig,
+  ProviderStatus,
 } from "./api/types";
 import { AgentPanel } from "./components/AgentPanel";
 import { ArtifactTables } from "./components/ArtifactTables";
@@ -46,6 +48,20 @@ function loadInitialModelConfig(): ModelConfig {
   };
 }
 
+function hasSavedSessionModelConfig(): boolean {
+  try {
+    return Boolean(sessionStorage.getItem(MODEL_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+}
+
+function getInitialQueryCase(): string | undefined {
+  const params = new URLSearchParams(window.location.search);
+  const val = params.get("case");
+  return val && val.trim() ? val.trim() : undefined;
+}
+
 export function App() {
   const [cases, setCases] = useState<CaseInfo[]>([]);
   const [activeCaseName, setActiveCaseName] = useState<string>("");
@@ -61,6 +77,7 @@ export function App() {
   const [showIntakeModal, setShowIntakeModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [modelConfig, setModelConfig] = useState<ModelConfig>(loadInitialModelConfig);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
 
   const refreshCases = useCallback(async (preferredCase?: string) => {
     try {
@@ -98,7 +115,21 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void refreshCases();
+    void refreshCases(getInitialQueryCase());
+    void getProviderStatus()
+      .then((status) => {
+        setProviderStatus(status);
+        if (!hasSavedSessionModelConfig()) {
+          setModelConfig((prev) => ({
+            ...prev,
+            provider: status.default_provider,
+            model: status.default_model,
+          }));
+        }
+      })
+      .catch(() => {
+        // Ignore provider status check failures
+      });
   }, [refreshCases]);
 
   useEffect(() => {
@@ -174,6 +205,14 @@ export function App() {
           >
             <Settings size={13} />
             <span>{modelConfig.provider}</span>
+            {(modelConfig.apiKey ||
+              (providerStatus &&
+                modelConfig.provider !== "openai_compatible" &&
+                providerStatus.providers[modelConfig.provider])) && (
+              <span className="badge badge-verified" style={{ padding: "0 4px" }}>
+                key
+              </span>
+            )}
           </button>
         </div>
       </header>
@@ -322,6 +361,7 @@ export function App() {
       {showSettingsModal && (
         <ModelSettingsModal
           config={modelConfig}
+          providerStatus={providerStatus}
           onSave={handleSaveModelConfig}
           onClose={() => setShowSettingsModal(false)}
         />

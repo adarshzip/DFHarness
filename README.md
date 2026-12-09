@@ -15,8 +15,18 @@ Auditable, read-only Windows disk forensics harness built around The Sleuth Kit,
 
 ### Quick Start
 
+1. Optional: copy `.env.example` to `.env` and add your `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`:
+
+```bash
+cp .env.example .env
+```
+
+2. Launch the backend and workbench UI (optionally passing an image path to start intake automatically):
+
 ```bash
 ./scripts/start.sh
+# or directly with an evidence image:
+./scripts/start.sh "/path/to/evidence/disk.E01"
 ```
 
 Pass `--build-worker` to build or rebuild `dfharness-worker:latest` before starting the backend and frontend.
