@@ -9,12 +9,17 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.loop import run_agent_turn
 from app.agent.providers import LLMProvider, build_provider
 from app.case_store import CaseStore
+from app.export.exporter import (
+    build_export_bundle,
+    render_markdown_report,
+    render_reproduce_script,
+)
 from app.worker_bridge import WorkerBridge, WorkerError
 
 app = FastAPI(title="DFHarness API", version="0.1.0")
@@ -295,3 +300,55 @@ def chat_stream(
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@app.get("/api/cases/{case_name}/export/json")
+def export_case_json(
+    case_name: str,
+    include_unverified: bool = Query(default=False),
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return build_export_bundle(store, case_name, include_unverified=include_unverified)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/export/markdown")
+def export_case_markdown(
+    case_name: str,
+    include_unverified: bool = Query(default=False),
+    store: CaseStore = Depends(get_store),
+) -> Response:
+    try:
+        bundle = build_export_bundle(store, case_name, include_unverified=include_unverified)
+        md = render_markdown_report(bundle)
+        return Response(
+            content=md,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{case_name}_report.md"'
+            },
+        )
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/export/reproduce")
+def export_case_reproduce_script(
+    case_name: str,
+    include_unverified: bool = Query(default=False),
+    store: CaseStore = Depends(get_store),
+) -> Response:
+    try:
+        bundle = build_export_bundle(store, case_name, include_unverified=include_unverified)
+        script = render_reproduce_script(bundle)
+        return Response(
+            content=script,
+            media_type="text/x-shellscript; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{case_name}_reproduce.sh"'
+            },
+        )
+    except Exception as exc:
+        raise _handle_error(exc) from exc

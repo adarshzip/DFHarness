@@ -234,6 +234,13 @@ def build_provider(
             raise ValueError("OpenAI API key is required (pass api_key or set OPENAI_API_KEY)")
         return OpenAIProvider(api_key=resolved_key, model=model, base_url=base_url)
 
+    if name == "gemini":
+        resolved_key = api_key or os.environ.get("GEMINI_API_KEY")
+        if not resolved_key:
+            raise ValueError("Gemini API key is required (pass api_key or set GEMINI_API_KEY)")
+        resolved_base = base_url or "https://generativelanguage.googleapis.com/v1beta/openai/"
+        return OpenAIProvider(api_key=resolved_key, model=model, base_url=resolved_base)
+
     if name == "anthropic":
         resolved_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not resolved_key:

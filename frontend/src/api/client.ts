@@ -146,6 +146,14 @@ export async function listMessages(caseName: string): Promise<ChatMessage[]> {
   return data.messages;
 }
 
+export function getExportUrl(
+  caseName: string,
+  format: "markdown" | "json" | "reproduce",
+  includeUnverified: boolean
+): string {
+  return `${API_BASE}/cases/${encodeURIComponent(caseName)}/export/${format}?include_unverified=${String(includeUnverified)}`;
+}
+
 export async function streamChat(
   caseName: string,
   message: string,

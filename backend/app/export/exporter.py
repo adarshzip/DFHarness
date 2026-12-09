@@ -1,0 +1,225 @@
+"""Build JSON, Markdown, and standalone shell reproduction bundles from case records."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from typing import Any
+
+from app.case_store import CaseStore
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def build_export_bundle(
+    store: CaseStore,
+    case_name: str,
+    include_unverified: bool = False,
+) -> dict[str, Any]:
+    """Assemble a self-contained forensic report bundle and command manifest."""
+    summary = store.get_case_summary(case_name)
+    all_findings = store.list_findings(case_name)
+    all_audit = store.get_audit_log(case_name, limit=100000, offset=0, order="asc")
+    extracted_files = store.list_extracted_files(case_name)
+
+    allowed_statuses = {"verified", "unverified"} if include_unverified else {"verified"}
+    selected_findings = [f for f in all_findings if f["status"] in allowed_statuses]
+
+    audit_by_id = {int(entry["id"]): entry for entry in all_audit}
+
+    cited_ids: set[int] = set()
+    enriched_findings: list[dict[str, Any]] = []
+    for finding in selected_findings:
+        citations: list[dict[str, Any]] = []
+        for aid in finding.get("audit_ids", []):
+            cited_ids.add(int(aid))
+            entry = audit_by_id.get(int(aid))
+            if entry:
+                citations.append(
+                    {
+                        "id": entry["id"],
+                        "timestamp_utc": entry["timestamp_utc"],
+                        "initiator": entry["initiator"],
+                        "tool_name": entry["tool_name"],
+                        "command_line": entry["command_line"],
+                        "output_sha256": entry["output_sha256"],
+                    }
+                )
+        enriched = dict(finding)
+        enriched["cited_audit_records"] = citations
+        enriched_findings.append(enriched)
+
+    command_manifest = [
+        {
+            "id": entry["id"],
+            "timestamp_utc": entry["timestamp_utc"],
+            "initiator": entry["initiator"],
+            "tool_name": entry["tool_name"],
+            "command_line": entry["command_line"],
+            "args_json": entry["args_json"],
+            "exit_code": entry["exit_code"],
+            "output_sha256": entry["output_sha256"],
+            "output_path": entry["output_path"],
+        }
+        for entry in all_audit
+        if entry["initiator"] == "intake" or int(entry["id"]) in cited_ids
+    ]
+
+    return {
+        "exported_at_utc": _utc_now_iso(),
+        "include_unverified": include_unverified,
+        "case": summary["case"],
+        "partitions": summary["partitions"],
+        "artifact_tables": summary["artifact_tables"],
+        "findings": enriched_findings,
+        "extracted_files": extracted_files,
+        "command_manifest": command_manifest,
+    }
+
+
+def render_markdown_report(bundle: dict[str, Any]) -> str:
+    """Render an export bundle as a structured Markdown forensic report."""
+    case = bundle["case"]
+    partitions = bundle["partitions"]
+    tables = bundle["artifact_tables"]
+    findings = bundle["findings"]
+    extracted = bundle["extracted_files"]
+    manifest = bundle["command_manifest"]
+
+    lines: list[str] = [
+        f"# Forensic Investigation Report: {case['name']}",
+        "",
+        "## Case Metadata",
+        f"- **Case ID:** `{case['id']}`",
+        f"- **Image Path:** `{case['image_path']}`",
+        f"- **Image SHA-256:** `{case['image_sha256']}`",
+        f"- **Image Size (bytes):** `{case['image_size_bytes']}`",
+        f"- **Intake Created (UTC):** `{case['created_at_utc']}`",
+        f"- **Report Exported (UTC):** `{bundle['exported_at_utc']}`",
+        "",
+        "## Partition Layout",
+    ]
+
+    if not partitions:
+        lines.append("No partitions recorded.")
+    else:
+        lines.extend(
+            [
+                "| ID | Slot | Start Sector | Byte Offset | Length Sectors | Filesystem | Description |",
+                "| --- | --- | ---: | ---: | ---: | --- | --- |",
+            ]
+        )
+        for p in partitions:
+            lines.append(
+                f"| {p['id']} | `{p['slot']}` | {p['start_sector']} | {p['byte_offset']} | "
+                f"{p['length_sectors']} | `{p['fs_type']}` | {p['description']} |"
+            )
+
+    lines.extend(["", "## Indexed Artifact Tables"])
+    if not tables:
+        lines.append("No DuckDB artifact tables indexed.")
+    else:
+        lines.extend(["| Table | Row Count |", "| --- | ---: |"])
+        for tbl, count in tables.items():
+            lines.append(f"| `{tbl}` | {count} |")
+
+    lines.extend(["", "## Findings"])
+    if not findings:
+        scope_note = "verified or unverified" if bundle["include_unverified"] else "verified"
+        lines.append(f"No {scope_note} findings recorded.")
+    else:
+        for f in findings:
+            lines.extend(
+                [
+                    f"### Finding #{f['id']}: {f['title']} (`{f['status']}`)",
+                    f"- **Updated (UTC):** `{f['updated_at_utc']}`",
+                    f"- **Observation:** {f['observation']}",
+                    f"- **Assessment:** {f['assessment']}",
+                    f"- **Artifact Reference:** `{json.dumps(f['artifact_ref'])}`",
+                    "- **Supporting Audit Records:**",
+                ]
+            )
+            for rec in f.get("cited_audit_records", []):
+                lines.append(
+                    f"  - `audit #{rec['id']}` (`{rec['tool_name']}`): "
+                    f"`{rec['command_line']}` (SHA-256 `{rec['output_sha256']}`)"
+                )
+            lines.append("")
+
+    lines.extend(["", "## Extracted Files"])
+    if not extracted:
+        lines.append("No extracted files recorded.")
+    else:
+        lines.extend(
+            [
+                "| ID | Partition | Inode | Original Path | Size (bytes) | SHA-256 | Audit ID |",
+                "| ---: | ---: | --- | --- | ---: | --- | ---: |",
+            ]
+        )
+        for ef in extracted:
+            lines.append(
+                f"| {ef['id']} | {ef['partition_id']} | `{ef['inode']}` | "
+                f"`{ef['original_path']}` | {ef['size_bytes']} | `{ef['sha256']}` | #{ef['audit_id']} |"
+            )
+
+    lines.extend(["", "## Reproducible Command Manifest"])
+    if not manifest:
+        lines.append("No commands in manifest.")
+    else:
+        lines.extend(
+            [
+                "| Audit ID | Timestamp (UTC) | Initiator | Tool | Command Line | Exit | Output SHA-256 |",
+                "| ---: | --- | --- | --- | --- | ---: | --- |",
+            ]
+        )
+        for cmd in manifest:
+            cmd_text = str(cmd["command_line"]).replace("|", "\\|")
+            lines.append(
+                f"| #{cmd['id']} | `{cmd['timestamp_utc']}` | `{cmd['initiator']}` | "
+                f"`{cmd['tool_name']}` | `{cmd_text}` | {cmd['exit_code']} | `{cmd['output_sha256']}` |"
+            )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_reproduce_script(bundle: dict[str, Any]) -> str:
+    """Emit a standalone bash script documenting how to reproduce manifest commands."""
+    case = bundle["case"]
+    manifest = bundle["command_manifest"]
+
+    lines: list[str] = [
+        "#!/usr/bin/env bash",
+        "# Standalone forensic reproduction manifest",
+        f"# Case: {case['name']} ({case['id']})",
+        f"# Image Path: {case['image_path']}",
+        f"# Image SHA-256: {case['image_sha256']}",
+        f"# Exported (UTC): {bundle['exported_at_utc']}",
+        "set -euo pipefail",
+        "",
+    ]
+
+    for entry in manifest:
+        audit_id = entry["id"]
+        sha = entry["output_sha256"]
+        tool = entry["tool_name"]
+        cmd_line = str(entry["command_line"])
+        lines.append(f"# audit_id={audit_id} tool={tool} expected_sha256={sha}")
+
+        if tool == "query_artifacts":
+            try:
+                args_obj = json.loads(entry["args_json"])
+                sql = str(args_obj.get("sql", ""))
+            except Exception:
+                sql = cmd_line
+            escaped_sql = sql.replace('"', '\\"')
+            lines.append(f'duckdb artifacts.duckdb -readonly -c "{escaped_sql}"')
+        elif tool == "inspect_extracted_file":
+            lines.append(f"# Internal inspection record: {cmd_line}")
+        else:
+            lines.append(cmd_line)
+        lines.append("")
+
+    return "\n".join(lines)

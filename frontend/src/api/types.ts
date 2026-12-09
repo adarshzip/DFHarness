@@ -139,7 +139,7 @@ export type StreamEvent =
   | { type: "done"; steps: number }
   | { type: "error"; detail: string };
 
-export type ProviderName = "openai" | "anthropic" | "openai_compatible";
+export type ProviderName = "openai" | "anthropic" | "gemini" | "openai_compatible";
 
 export interface ModelConfig {
   provider: ProviderName;

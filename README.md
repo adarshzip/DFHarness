@@ -5,7 +5,7 @@ Auditable, read-only Windows disk forensics harness built around The Sleuth Kit,
 ## Architecture
 
 - `worker/`: Network-isolated Linux container (`network_mode: none`) containing The Sleuth Kit, `ewf-tools`, .NET runtime, EZ Tools (`MFTECmd`, `RECmd`, `EvtxECmd`, `PECmd`, `LECmd`, `JLECmd`, `AmcacheParser`, `AppCompatCacheParser`), and the `dfworker` Python package.
-- `backend/`: FastAPI server (`app/main.py`) exposing case management, read-only DuckDB queries, audited container bridges (`app/worker_bridge.py`), findings verification, and a bounded forensic agent loop (`app/agent/`) supporting OpenAI, OpenAI-compatible endpoints, and Anthropic.
+- `backend/`: FastAPI server (`app/main.py`) exposing case management, read-only DuckDB queries, audited container bridges (`app/worker_bridge.py`), findings verification, reproducible report exports (`app/export/`), and a bounded forensic agent loop (`app/agent/`) supporting OpenAI, Anthropic, Gemini, and OpenAI-compatible endpoints.
 - `frontend/`: React + TypeScript workbench (`Evidence`, `Artifacts (SQL)`, `Findings`, `Audit Log`, and live streaming `AgentPanel`).
 - Evidence is mounted read-only (`/evidence:ro`) inside the worker.
 - Every tool execution (intake, human query, or agent action) is recorded in an append-only `audit_log` table in `case.sqlite` with UTC timestamps, command lines, exit codes, and SHA-256 hashes.
@@ -44,3 +44,13 @@ npm run dev
 ```
 
 Open `http://localhost:5173` (Vite proxies `/api` to `http://127.0.0.1:8000`).
+
+### 4. Reproducible Export
+
+Export verified findings and the reproducible command manifest from the Findings tab in the UI, or directly via HTTP:
+
+- `GET /api/cases/<case_name>/export/markdown`
+- `GET /api/cases/<case_name>/export/json`
+- `GET /api/cases/<case_name>/export/reproduce`
+
+Pass `?include_unverified=true` to include unverified leads (rejected leads are always excluded).

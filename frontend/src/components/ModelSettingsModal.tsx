@@ -10,6 +10,7 @@ interface ModelSettingsModalProps {
 const DEFAULT_MODELS: Record<ProviderName, string> = {
   openai: "gpt-4o",
   anthropic: "claude-sonnet-4-5",
+  gemini: "gemini-2.5-pro",
   openai_compatible: "qwen2.5-coder",
 };
 
@@ -59,6 +60,7 @@ export function ModelSettingsModal({ config, onSave, onClose }: ModelSettingsMod
             >
               <option value="openai">OpenAI</option>
               <option value="anthropic">Anthropic</option>
+              <option value="gemini">Gemini (Google AI)</option>
               <option value="openai_compatible">OpenAI-Compatible Endpoint</option>
             </select>
           </div>

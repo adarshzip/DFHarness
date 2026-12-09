@@ -176,15 +176,22 @@ class CaseStore:
             "findings_count": findings_count,
         }
 
-    def get_audit_log(self, case_name: str, limit: int = 100, offset: int = 0) -> list[dict]:
+    def get_audit_log(
+        self,
+        case_name: str,
+        limit: int = 100,
+        offset: int = 0,
+        order: str = "desc",
+    ) -> list[dict]:
+        order_dir = "ASC" if order.lower() == "asc" else "DESC"
         _, conn = self._open_sqlite(case_name)
         try:
             case_info = self._get_case_row(conn)
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM audit_log
                 WHERE case_id = ?
-                ORDER BY id DESC
+                ORDER BY id {order_dir}
                 LIMIT ? OFFSET ?
                 """,
                 (case_info["id"], limit, offset),

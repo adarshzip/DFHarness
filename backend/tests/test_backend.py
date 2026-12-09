@@ -11,7 +11,13 @@ import duckdb
 import pytest
 from fastapi.testclient import TestClient
 
-from app.agent.providers import LLMResponse, MockProvider, ToolCall
+from app.agent.providers import (
+    LLMResponse,
+    MockProvider,
+    OpenAIProvider,
+    ToolCall,
+    build_provider,
+)
 from app.case_store import CaseStore
 from app.main import app, get_bridge
 
@@ -248,3 +254,76 @@ def test_agent_sse_stream_route(seeded_env: Path) -> None:
     events = [json.loads(line[len("data: ") :]) for line in raw_lines]
     event_types = [e["type"] for e in events]
     assert event_types == ["tool_call", "tool_result", "assistant_message", "done"]
+
+
+def test_export_endpoints_and_filtering(seeded_env: Path) -> None:
+    store = CaseStore()
+    q_res = store.query_artifacts(
+        "demo_case", "SELECT ExecutableName, RunCount FROM prefetch_entries", initiator="agent"
+    )
+    audit_id = q_res["audit_id"]
+
+    f_verified = store.create_finding(
+        "demo_case",
+        title="Verified PowerShell Lead",
+        observation="prefetch_entries records POWERSHELL.EXE with RunCount 3.",
+        assessment="Consistent with three executions.",
+        artifact_ref={"table": "prefetch_entries"},
+        audit_ids=[audit_id],
+    )
+    store.update_finding_status("demo_case", f_verified["id"], "verified")
+
+    store.create_finding(
+        "demo_case",
+        title="Unverified Note Lead",
+        observation="note.txt contains text referencing powershell.exe.",
+        assessment="Unverified text artifact.",
+        artifact_ref={"extracted_file_id": 1},
+        audit_ids=[1],
+    )
+
+    f_rejected = store.create_finding(
+        "demo_case",
+        title="Rejected Lead",
+        observation="False positive entry.",
+        assessment="Not relevant.",
+        artifact_ref={"inode": "99"},
+        audit_ids=[1],
+    )
+    store.update_finding_status("demo_case", f_rejected["id"], "rejected")
+
+    client = TestClient(app)
+
+    # Default export excludes unverified and rejected
+    json_default = client.get("/api/cases/demo_case/export/json").json()
+    assert [f["title"] for f in json_default["findings"]] == ["Verified PowerShell Lead"]
+    assert json_default["case"]["image_sha256"] == "deadbeef"
+
+    # include_unverified=true includes verified and unverified, never rejected
+    json_with_unverified = client.get(
+        "/api/cases/demo_case/export/json?include_unverified=true"
+    ).json()
+    titles = {f["title"] for f in json_with_unverified["findings"]}
+    assert titles == {"Verified PowerShell Lead", "Unverified Note Lead"}
+
+    md_resp = client.get("/api/cases/demo_case/export/markdown")
+    assert md_resp.status_code == 200
+    assert md_resp.headers["content-type"].startswith("text/markdown")
+    assert "deadbeef" in md_resp.text
+    assert "**Observation:**" in md_resp.text
+    assert "**Assessment:**" in md_resp.text
+    assert "Verified PowerShell Lead" in md_resp.text
+    assert "Rejected Lead" not in md_resp.text
+
+    sh_resp = client.get("/api/cases/demo_case/export/reproduce")
+    assert sh_resp.status_code == 200
+    assert "expected_sha256=" in sh_resp.text
+    assert "mmls /evidence/win.E01" in sh_resp.text
+    assert "duckdb artifacts.duckdb -readonly -c" in sh_resp.text
+
+
+def test_gemini_provider_preset() -> None:
+    provider = build_provider("gemini", "gemini-2.5-pro", api_key="test-gemini-key")
+    assert isinstance(provider, OpenAIProvider)
+    assert provider.model == "gemini-2.5-pro"
+    assert "generativelanguage.googleapis.com" in str(provider.client.base_url)

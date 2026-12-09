@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Check, RotateCcw, X } from "lucide-react";
-import { updateFindingStatus } from "../api/client";
+import { Check, Download, RotateCcw, X } from "lucide-react";
+import { getExportUrl, updateFindingStatus } from "../api/client";
 import type { Finding, FindingStatus } from "../api/types";
 
 interface FindingsBoardProps {
@@ -17,6 +17,7 @@ export function FindingsBoard({
   onSelectAuditId,
 }: FindingsBoardProps) {
   const [filter, setFilter] = useState<"all" | FindingStatus>("all");
+  const [includeUnverified, setIncludeUnverified] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -39,9 +40,9 @@ export function FindingsBoard({
   return (
     <div>
       <div className="panel-card">
-        <div className="panel-header" style={{ marginBottom: 0 }}>
+        <div className="panel-header" style={{ flexWrap: "wrap" }}>
           <span className="panel-title">Findings Ledger ({findings.length})</span>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {(["all", "unverified", "verified", "rejected"] as const).map((statusKey) => (
               <button
                 key={statusKey}
@@ -52,6 +53,55 @@ export function FindingsBoard({
                 {statusKey}
               </button>
             ))}
+          </div>
+        </div>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
+            paddingTop: 8,
+            borderTop: "1px solid var(--border)",
+          }}
+        >
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+            <input
+              type="checkbox"
+              checked={includeUnverified}
+              onChange={(e) => setIncludeUnverified(e.target.checked)}
+            />
+            <span className="muted">Include unverified leads in export</span>
+          </label>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <a
+              className="btn btn-sm"
+              style={{ textDecoration: "none" }}
+              href={getExportUrl(caseName, "markdown", includeUnverified)}
+              download={`${caseName}_report.md`}
+            >
+              <Download size={12} />
+              <span>Export MD</span>
+            </a>
+            <a
+              className="btn btn-sm"
+              style={{ textDecoration: "none" }}
+              href={getExportUrl(caseName, "json", includeUnverified)}
+              download={`${caseName}_report.json`}
+            >
+              <Download size={12} />
+              <span>Export JSON</span>
+            </a>
+            <a
+              className="btn btn-sm"
+              style={{ textDecoration: "none" }}
+              href={getExportUrl(caseName, "reproduce", includeUnverified)}
+              download={`${caseName}_reproduce.sh`}
+            >
+              <Download size={12} />
+              <span>Reproduce (.sh)</span>
+            </a>
           </div>
         </div>
       </div>
