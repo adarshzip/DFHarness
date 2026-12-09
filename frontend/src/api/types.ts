@@ -1,0 +1,149 @@
+export interface CaseInfo {
+  id: string;
+  name: string;
+  case_dir_name?: string;
+  image_path: string;
+  image_sha256: string;
+  image_size_bytes: number;
+  created_at_utc: string;
+  status: string;
+}
+
+export interface Partition {
+  id: number;
+  case_id: string;
+  slot: string;
+  start_sector: number;
+  byte_offset: number;
+  length_sectors: number;
+  fs_type: string;
+  description: string;
+}
+
+export interface CaseSummary {
+  case: CaseInfo;
+  partitions: Partition[];
+  artifact_tables: Record<string, number>;
+  extracted_files_count: number;
+  audit_log_count: number;
+  findings_count: number;
+}
+
+export interface AuditEntry {
+  id: number;
+  case_id: string;
+  timestamp_utc: string;
+  initiator: string;
+  tool_name: string;
+  command_line: string;
+  args_json: string;
+  exit_code: number;
+  output_sha256: string;
+  output_path: string | null;
+  duration_ms: number;
+}
+
+export interface ExtractedFile {
+  id: number;
+  case_id: string;
+  partition_id: number;
+  inode: string;
+  original_path: string;
+  local_path: string;
+  rel_extracted_path: string | null;
+  sha256: string;
+  size_bytes: number;
+  file_type: string;
+  audit_id: number;
+}
+
+export type InspectMode = "text" | "hex" | "strings";
+
+export interface InspectResult {
+  audit_id: number;
+  extracted_file_id: number;
+  original_path: string;
+  sha256: string;
+  total_size_bytes: number;
+  offset: number;
+  bytes_read: number;
+  mode: InspectMode;
+  content: string;
+}
+
+export type FindingStatus = "unverified" | "verified" | "rejected";
+
+export interface Finding {
+  id: number;
+  case_id: string;
+  title: string;
+  observation: string;
+  assessment: string;
+  status: FindingStatus;
+  artifact_ref: Record<string, unknown>;
+  audit_ids: number[];
+  created_by: string;
+  updated_at_utc: string;
+}
+
+export interface QueryResult {
+  audit_id: number;
+  columns: string[];
+  rows: unknown[][];
+  row_count: number;
+  truncated: boolean;
+}
+
+export interface FlsEntry {
+  entry_type: string;
+  deleted: boolean;
+  inode: string;
+  name: string;
+}
+
+export interface ListDirResult {
+  audit_id: number;
+  exit_code: number;
+  entries: FlsEntry[];
+}
+
+export interface IstatResult {
+  audit_id: number;
+  exit_code: number;
+  output_sha256: string;
+  stdout: string;
+  stderr: string;
+}
+
+export interface ToolTraceEntry {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  audit_id?: number | null;
+  result: Record<string, unknown>;
+}
+
+export interface ChatMessage {
+  id: number;
+  case_id: string;
+  role: "user" | "assistant";
+  content: string;
+  tool_calls: ToolTraceEntry[];
+  timestamp_utc: string;
+}
+
+export type StreamEvent =
+  | { type: "tool_call"; id: string; name: string; arguments: Record<string, unknown> }
+  | { type: "tool_result"; id: string; name: string; audit_id?: number | null; result: Record<string, unknown> }
+  | { type: "assistant_message"; content: string; message_id: number }
+  | { type: "done"; steps: number }
+  | { type: "error"; detail: string };
+
+export type ProviderName = "openai" | "anthropic" | "openai_compatible";
+
+export interface ModelConfig {
+  provider: ProviderName;
+  model: string;
+  apiKey: string;
+  baseUrl: string;
+}

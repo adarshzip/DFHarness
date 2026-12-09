@@ -6,6 +6,7 @@ Auditable, read-only Windows disk forensics harness built around The Sleuth Kit,
 
 - `worker/`: Network-isolated Linux container (`network_mode: none`) containing The Sleuth Kit, `ewf-tools`, .NET runtime, EZ Tools (`MFTECmd`, `RECmd`, `EvtxECmd`, `PECmd`, `LECmd`, `JLECmd`, `AmcacheParser`, `AppCompatCacheParser`), and the `dfworker` Python package.
 - `backend/`: FastAPI server (`app/main.py`) exposing case management, read-only DuckDB queries, audited container bridges (`app/worker_bridge.py`), findings verification, and a bounded forensic agent loop (`app/agent/`) supporting OpenAI, OpenAI-compatible endpoints, and Anthropic.
+- `frontend/`: React + TypeScript workbench (`Evidence`, `Artifacts (SQL)`, `Findings`, `Audit Log`, and live streaming `AgentPanel`).
 - Evidence is mounted read-only (`/evidence:ro`) inside the worker.
 - Every tool execution (intake, human query, or agent action) is recorded in an append-only `audit_log` table in `case.sqlite` with UTC timestamps, command lines, exit codes, and SHA-256 hashes.
 - Parsed artifacts are ingested into `artifacts.duckdb` for structured SQL querying.
@@ -33,3 +34,13 @@ Run backend tests:
 ```bash
 backend/.venv/bin/pytest -v backend/tests
 ```
+
+### 3. Frontend Workbench
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173` (Vite proxies `/api` to `http://127.0.0.1:8000`).
