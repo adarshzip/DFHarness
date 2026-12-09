@@ -1,0 +1,23 @@
+[project]
+name = "dfharness-backend"
+version = "0.1.0"
+description = "FastAPI backend and forensic agent harness for DFHarness"
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=0.40.0",
+    "duckdb>=1.1.0",
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "openai>=1.55.0",
+    "pydantic>=2.9.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

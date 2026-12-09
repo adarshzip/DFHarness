@@ -23,6 +23,12 @@ CASE_DIR="$REPO_ROOT/cases/$CASE_NAME"
 
 mkdir -p "$CASE_DIR"
 
+python3 -c '
+import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump({"host_image_path": sys.argv[2], "case_name": sys.argv[3]}, fh, indent=2)
+' "$CASE_DIR/case_meta.json" "$ABS_IMAGE" "$CASE_NAME"
+
 exec docker run --rm \
   --network none \
   -v "$IMAGE_DIR:/evidence:ro" \

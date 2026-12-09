@@ -2,33 +2,34 @@
 
 Auditable, read-only Windows disk forensics harness built around The Sleuth Kit, `libewf`, and Eric Zimmerman's EZ Tools.
 
-## Milestone 1 Architecture
+## Architecture
 
-- `worker/`: Network-isolated Linux container (`network_mode: none`) containing The Sleuth Kit, `ewf-tools`, .NET runtime, EZ Tools (`MFTECmd`, `RECmd`, `EvtxECmd`, `PECmd`, `LECmd`), and the `dfworker` Python package.
+- `worker/`: Network-isolated Linux container (`network_mode: none`) containing The Sleuth Kit, `ewf-tools`, .NET runtime, EZ Tools (`MFTECmd`, `RECmd`, `EvtxECmd`, `PECmd`, `LECmd`, `JLECmd`, `AmcacheParser`, `AppCompatCacheParser`), and the `dfworker` Python package.
+- `backend/`: FastAPI server (`app/main.py`) exposing case management, read-only DuckDB queries, audited container bridges (`app/worker_bridge.py`), findings verification, and a bounded forensic agent loop (`app/agent/`) supporting OpenAI, OpenAI-compatible endpoints, and Anthropic.
 - Evidence is mounted read-only (`/evidence:ro`) inside the worker.
-- Every tool execution is recorded in an append-only `audit_log` table in `case.sqlite` with UTC timestamps, exact command lines, exit codes, and SHA-256 hashes of outputs.
+- Every tool execution (intake, human query, or agent action) is recorded in an append-only `audit_log` table in `case.sqlite` with UTC timestamps, command lines, exit codes, and SHA-256 hashes.
 - Parsed artifacts are ingested into `artifacts.duckdb` for structured SQL querying.
 
-## Usage (Milestone 1)
+## Setup & Usage
 
-Build the worker image:
+### 1. Worker Image & Baseline Intake
 
 ```bash
 docker build -t dfharness-worker:latest ./worker
-```
-
-Run baseline intake on a `.dd`, `.raw`, or `.E01` disk image:
-
-```bash
 ./scripts/run_intake.sh /path/to/image.E01 my_case_name
 ```
 
-Inspect the resulting case summary or run a read-only SQL query against `artifacts.duckdb`:
+### 2. Backend API Server
 
 ```bash
-docker run --rm --network none -v "$(pwd)/cases/my_case_name:/case" dfharness-worker:latest \
-  python3 -m dfworker.cli summary --case-dir /case
+cd backend
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/uvicorn app.main:app --reload --port 8000
+```
 
-docker run --rm --network none -v "$(pwd)/cases/my_case_name:/case" dfharness-worker:latest \
-  python3 -m dfworker.cli query --case-dir /case --sql "SELECT * FROM filesystem_entries LIMIT 10"
+Run backend tests:
+
+```bash
+backend/.venv/bin/pytest -v backend/tests
 ```

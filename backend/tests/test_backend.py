@@ -1,0 +1,250 @@
+"""Backend unit and API integration tests."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+
+import duckdb
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agent.providers import LLMResponse, MockProvider, ToolCall
+from app.case_store import CaseStore
+from app.main import app, get_bridge
+
+
+class FakeBridge:
+    """Stub WorkerBridge for testing backend routes and agent tools without Docker."""
+
+    def run_list_dir(self, case_name: str, partition_id: int, inode: str | None = None, initiator: str = "human") -> dict:
+        return {"audit_id": 1, "exit_code": 0, "entries": [{"entry_type": "r/r", "deleted": False, "inode": "10", "name": "evil.exe"}]}
+
+    def run_istat(self, case_name: str, partition_id: int, inode: str, initiator: str = "human") -> dict:
+        return {"audit_id": 1, "exit_code": 0, "output_sha256": "abc", "stdout": "MFT Entry Header Values:", "stderr": ""}
+
+    def run_extract(self, case_name: str, partition_id: int, inode: str, original_path: str | None = None, initiator: str = "agent") -> dict:
+        return {"extracted_file_id": 1, "audit_id": 1, "local_path": "/case/extracted/p1/adhoc/10_evil.exe", "sha256": "abc", "size_bytes": 4, "file_type": "data"}
+
+    def run_recmd_key(self, case_name: str, hive_rel_path: str, key_path: str, initiator: str = "agent") -> dict:
+        return {"audit_id": 1, "exit_code": 0, "columns": ["KeyPath", "ValueName", "ValueData"], "rows": [[key_path, "RunTest", "C:\\Temp\\evil.exe"]], "truncated": False}
+
+
+def _seed_case(cases_dir: Path, case_name: str = "demo_case") -> Path:
+    case_dir = cases_dir / case_name
+    extracted_dir = case_dir / "extracted" / "p1" / "notes"
+    extracted_dir.mkdir(parents=True, exist_ok=True)
+    sample_file = extracted_dir / "note.txt"
+    sample_bytes = b"User ran powershell.exe at 2026-03-10T14:22:01Z\n"
+    sample_file.write_bytes(sample_bytes)
+    sample_sha = hashlib.sha256(sample_bytes).hexdigest()
+
+    sqlite_path = case_dir / "case.sqlite"
+    conn = sqlite3.connect(str(sqlite_path))
+    conn.executescript(
+        """
+        CREATE TABLE cases (id TEXT PRIMARY KEY, name TEXT, image_path TEXT, image_sha256 TEXT, image_size_bytes INTEGER, created_at_utc TEXT, status TEXT);
+        CREATE TABLE partitions (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, slot TEXT, start_sector INTEGER, byte_offset INTEGER, length_sectors INTEGER, fs_type TEXT, description TEXT);
+        CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, timestamp_utc TEXT, initiator TEXT, tool_name TEXT, command_line TEXT, args_json TEXT, exit_code INTEGER, output_sha256 TEXT, output_path TEXT, duration_ms INTEGER);
+        CREATE TABLE extracted_files (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, partition_id INTEGER, inode TEXT, original_path TEXT, local_path TEXT, sha256 TEXT, size_bytes INTEGER, file_type TEXT, audit_id INTEGER);
+        CREATE TABLE findings (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, title TEXT, observation TEXT, assessment TEXT, status TEXT, artifact_ref_json TEXT, audit_ids_json TEXT, created_by TEXT, updated_at_utc TEXT);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, role TEXT, content TEXT, tool_calls_json TEXT, timestamp_utc TEXT);
+        """
+    )
+    conn.execute(
+        "INSERT INTO cases VALUES ('cid-1', ?, '/evidence/win.E01', 'deadbeef', 1024, '2026-03-10T00:00:00Z', 'ready')",
+        (case_name,),
+    )
+    conn.execute(
+        "INSERT INTO partitions (case_id, slot, start_sector, byte_offset, length_sectors, fs_type, description) VALUES ('cid-1', '000:000', 2048, 1048576, 204800, 'NTFS', 'Basic data')"
+    )
+    conn.execute(
+        "INSERT INTO audit_log (case_id, timestamp_utc, initiator, tool_name, command_line, args_json, exit_code, output_sha256, output_path, duration_ms) VALUES ('cid-1', '2026-03-10T00:00:01Z', 'intake', 'mmls', 'mmls /evidence/win.E01', '[]', 0, 'aaa', NULL, 12)"
+    )
+    conn.execute(
+        "INSERT INTO extracted_files (case_id, partition_id, inode, original_path, local_path, sha256, size_bytes, file_type, audit_id) VALUES ('cid-1', 1, '55-128-1', '/Users/alice/note.txt', '/case/extracted/p1/notes/note.txt', ?, ?, 'ASCII text', 1)",
+        (sample_sha, len(sample_bytes)),
+    )
+    conn.commit()
+    conn.close()
+
+    d_conn = duckdb.connect(str(case_dir / "artifacts.duckdb"))
+    d_conn.execute(
+        "CREATE TABLE prefetch_entries (ExecutableName VARCHAR, RunCount INTEGER, LastRun VARCHAR)"
+    )
+    d_conn.execute(
+        "INSERT INTO prefetch_entries VALUES ('POWERSHELL.EXE', 3, '2026-03-10 14:22:01')"
+    )
+    d_conn.close()
+    return case_dir
+
+
+@pytest.fixture()
+def seeded_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    _seed_case(cases_dir, "demo_case")
+    monkeypatch.setenv("DFHARNESS_CASES_DIR", str(cases_dir))
+    app.dependency_overrides[get_bridge] = lambda: FakeBridge()
+    yield cases_dir
+    app.dependency_overrides.clear()
+    app.state.provider_factory = None
+
+
+def test_case_store_query_and_inspect_safeguards(seeded_env: Path) -> None:
+    store = CaseStore()
+
+    q_res = store.query_artifacts("demo_case", "SELECT ExecutableName, RunCount FROM prefetch_entries", initiator="agent")
+    assert q_res["rows"] == [["POWERSHELL.EXE", 3]]
+    assert q_res["audit_id"] >= 2
+
+    with pytest.raises(ValueError):
+        store.query_artifacts("demo_case", "DELETE FROM prefetch_entries")
+
+    text_view = store.inspect_extracted_file("demo_case", 1, mode="text", offset=0, length=20)
+    assert "User ran powershell" in text_view["content"]
+    assert text_view["bytes_read"] == 20
+
+    hex_view = store.inspect_extracted_file("demo_case", 1, mode="hex", offset=0, length=16)
+    assert "00000000" in hex_view["content"]
+
+    strings_view = store.inspect_extracted_file("demo_case", 1, mode="strings", offset=0, length=64)
+    assert "User ran powershell.exe" in strings_view["content"]
+
+    # Path traversal check on stored extracted path
+    case_dir = seeded_env / "demo_case"
+    conn = sqlite3.connect(str(case_dir / "case.sqlite"))
+    conn.execute(
+        "INSERT INTO extracted_files (case_id, partition_id, inode, original_path, local_path, sha256, size_bytes, file_type, audit_id) VALUES ('cid-1', 1, '99', '/etc/passwd', '/etc/passwd', '0', 10, 'text', 1)"
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError):
+        store.inspect_extracted_file("demo_case", 2, mode="text")
+
+
+def test_findings_require_valid_audit_ids_and_status_transitions(seeded_env: Path) -> None:
+    store = CaseStore()
+    with pytest.raises(ValueError):
+        store.create_finding(
+            "demo_case",
+            title="Invalid",
+            observation="obs",
+            assessment="assm",
+            artifact_ref={"inode": "55"},
+            audit_ids=[9999],
+        )
+
+    created = store.create_finding(
+        "demo_case",
+        title="PowerShell execution",
+        observation="POWERSHELL.EXE Prefetch entry shows LastRun 2026-03-10 14:22:01 UTC.",
+        assessment="Consistent with execution of powershell.exe.",
+        artifact_ref={"table": "prefetch_entries", "executable": "POWERSHELL.EXE"},
+        audit_ids=[1],
+    )
+    assert created["status"] == "unverified"
+
+    updated = store.update_finding_status("demo_case", created["id"], "verified")
+    assert updated["status"] == "verified"
+
+    with pytest.raises(ValueError):
+        store.update_finding_status("demo_case", created["id"], "approved")
+
+
+def test_agent_loop_and_fastapi_routes(seeded_env: Path) -> None:
+    mock_provider = MockProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id="tc1", name="get_case_summary", arguments={})],
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc2",
+                        name="query_artifacts",
+                        arguments={"sql": "SELECT ExecutableName, RunCount, LastRun FROM prefetch_entries"},
+                    )
+                ],
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc3",
+                        name="create_finding",
+                        arguments={
+                            "title": "PowerShell Prefetch Execution",
+                            "observation": "prefetch_entries records POWERSHELL.EXE with RunCount 3 and LastRun 2026-03-10 14:22:01 UTC.",
+                            "assessment": "Consistent with three executions of POWERSHELL.EXE.",
+                            "artifact_ref": {"table": "prefetch_entries", "executable": "POWERSHELL.EXE"},
+                            "audit_ids": [2],
+                        },
+                    )
+                ],
+            ),
+            LLMResponse(
+                content="Observation: prefetch_entries (audit_id 2) records POWERSHELL.EXE with LastRun 2026-03-10 14:22:01 UTC. Lead recorded as unverified."
+            ),
+        ]
+    )
+    app.state.provider_factory = lambda _req: mock_provider
+
+    client = TestClient(app)
+    assert client.get("/api/health").json() == {"status": "ok"}
+    assert len(client.get("/api/cases").json()["cases"]) == 1
+
+    chat_resp = client.post(
+        "/api/cases/demo_case/chat",
+        json={"message": "Check for PowerShell execution."},
+    )
+    assert chat_resp.status_code == 200
+    body = chat_resp.json()
+    assert body["steps"] == 4
+    assert len(body["tool_trace"]) == 3
+    assert "POWERSHELL.EXE" in body["message"]["content"]
+
+    findings = client.get("/api/cases/demo_case/findings").json()["findings"]
+    assert len(findings) == 1
+    assert findings[0]["status"] == "unverified"
+    assert findings[0]["audit_ids"] == [2]
+
+    patch_resp = client.patch(
+        f"/api/cases/demo_case/findings/{findings[0]['id']}",
+        json={"status": "verified"},
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["status"] == "verified"
+
+    messages = client.get("/api/cases/demo_case/messages").json()["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+
+
+def test_agent_sse_stream_route(seeded_env: Path) -> None:
+    mock_provider = MockProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id="tc1", name="get_case_summary", arguments={})],
+            ),
+            LLMResponse(content="Case summary checked."),
+        ]
+    )
+    app.state.provider_factory = lambda _req: mock_provider
+
+    client = TestClient(app)
+    with client.stream(
+        "POST",
+        "/api/cases/demo_case/chat/stream",
+        json={"message": "Summarize case"},
+    ) as resp:
+        assert resp.status_code == 200
+        raw_lines = [line for line in resp.iter_lines() if line.startswith("data: ")]
+
+    events = [json.loads(line[len("data: ") :]) for line in raw_lines]
+    event_types = [e["type"] for e in events]
+    assert event_types == ["tool_call", "tool_result", "assistant_message", "done"]

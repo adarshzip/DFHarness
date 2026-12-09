@@ -1,0 +1,297 @@
+"""FastAPI application for DFHarness."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from app.agent.loop import run_agent_turn
+from app.agent.providers import LLMProvider, build_provider
+from app.case_store import CaseStore
+from app.worker_bridge import WorkerBridge, WorkerError
+
+app = FastAPI(title="DFHarness API", version="0.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def get_store() -> CaseStore:
+    return CaseStore()
+
+
+def get_bridge() -> WorkerBridge:
+    return WorkerBridge()
+
+
+def resolve_provider(req: "ChatRequest") -> LLMProvider:
+    factory = getattr(app.state, "provider_factory", None)
+    if factory is not None:
+        return factory(req)
+    return build_provider(
+        provider_name=req.provider,
+        model=req.model,
+        api_key=req.api_key,
+        base_url=req.base_url,
+    )
+
+
+class IntakeRequest(BaseModel):
+    image_path: str
+    case_name: str
+
+
+class QueryRequest(BaseModel):
+    sql: str
+    limit: int = Field(default=100, ge=1, le=1000)
+
+
+class FindingStatusRequest(BaseModel):
+    status: str
+
+
+class ChatRequest(BaseModel):
+    message: str
+    provider: str = "openai"
+    model: str = "gpt-4o"
+    api_key: str | None = None
+    base_url: str | None = None
+    max_steps: int = Field(default=12, ge=1, le=30)
+
+
+def _handle_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, WorkerError):
+        return HTTPException(status_code=500, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/cases")
+def list_cases(store: CaseStore = Depends(get_store)) -> dict[str, list[dict]]:
+    return {"cases": store.list_cases()}
+
+
+@app.post("/api/cases/intake")
+def run_case_intake(
+    req: IntakeRequest,
+    bridge: WorkerBridge = Depends(get_bridge),
+) -> dict[str, Any]:
+    try:
+        return bridge.run_intake(Path(req.image_path), req.case_name)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/summary")
+def case_summary(
+    case_name: str,
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return store.get_case_summary(case_name)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/audit")
+def case_audit_log(
+    case_name: str,
+    limit: int = Query(default=100, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return {"entries": store.get_audit_log(case_name, limit=limit, offset=offset)}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/extracted")
+def case_extracted_files(
+    case_name: str,
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return {"files": store.list_extracted_files(case_name)}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/extracted/{extracted_file_id}/inspect")
+def inspect_extracted_file(
+    case_name: str,
+    extracted_file_id: int,
+    mode: str = Query(default="text"),
+    offset: int = Query(default=0, ge=0),
+    length: int = Query(default=4096, ge=1, le=65536),
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return store.inspect_extracted_file(
+            case_name,
+            extracted_file_id=extracted_file_id,
+            mode=mode,
+            offset=offset,
+            length=length,
+            initiator="human",
+        )
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/findings")
+def list_findings(
+    case_name: str,
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return {"findings": store.list_findings(case_name)}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.patch("/api/cases/{case_name}/findings/{finding_id}")
+def update_finding(
+    case_name: str,
+    finding_id: int,
+    req: FindingStatusRequest,
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return store.update_finding_status(case_name, finding_id, req.status)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/query")
+def query_case_artifacts(
+    case_name: str,
+    req: QueryRequest,
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return store.query_artifacts(case_name, sql=req.sql, limit=req.limit, initiator="human")
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/partitions/{partition_id}/dir")
+def list_partition_dir(
+    case_name: str,
+    partition_id: int,
+    inode: str | None = Query(default=None),
+    bridge: WorkerBridge = Depends(get_bridge),
+) -> dict[str, Any]:
+    try:
+        return bridge.run_list_dir(case_name, partition_id=partition_id, inode=inode, initiator="human")
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/partitions/{partition_id}/inode/{inode}")
+def inspect_inode(
+    case_name: str,
+    partition_id: int,
+    inode: str,
+    bridge: WorkerBridge = Depends(get_bridge),
+) -> dict[str, Any]:
+    try:
+        return bridge.run_istat(case_name, partition_id=partition_id, inode=inode, initiator="human")
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/messages")
+def list_chat_messages(
+    case_name: str,
+    store: CaseStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return {"messages": store.list_messages(case_name)}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/chat")
+def chat_turn(
+    case_name: str,
+    req: ChatRequest,
+    store: CaseStore = Depends(get_store),
+    bridge: WorkerBridge = Depends(get_bridge),
+) -> dict[str, Any]:
+    try:
+        provider = resolve_provider(req)
+        gen = run_agent_turn(
+            case_name=case_name,
+            user_message=req.message,
+            provider=provider,
+            store=store,
+            bridge=bridge,
+            max_steps=req.max_steps,
+        )
+        events: list[dict[str, Any]] = []
+        result: dict[str, Any] = {}
+        try:
+            while True:
+                events.append(next(gen))
+        except StopIteration as stop:
+            result = stop.value or {}
+        return {
+            "message": result.get("message"),
+            "tool_trace": result.get("tool_trace", []),
+            "steps": result.get("steps", 0),
+            "events": events,
+        }
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/chat/stream")
+def chat_stream(
+    case_name: str,
+    req: ChatRequest,
+    store: CaseStore = Depends(get_store),
+    bridge: WorkerBridge = Depends(get_bridge),
+) -> StreamingResponse:
+    try:
+        # Validate case exists and provider config is valid before starting SSE stream
+        store.get_case_summary(case_name)
+        provider = resolve_provider(req)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+    def event_stream() -> Iterator[str]:
+        try:
+            for event in run_agent_turn(
+                case_name=case_name,
+                user_message=req.message,
+                provider=provider,
+                store=store,
+                bridge=bridge,
+                max_steps=req.max_steps,
+            ):
+                yield f"data: {json.dumps(event, default=str)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
