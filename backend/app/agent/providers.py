@@ -136,17 +136,19 @@ class OpenAIProvider(LLMProvider):
                 for t in tools
             ]
         if self.enable_gemini_thoughts:
-            kwargs["extra_body"] = {"google": {"thinking_config": {"include_thoughts": True}}}
+            kwargs["extra_body"] = {
+                "extra_body": {"google": {"thinking_config": {"include_thoughts": True}}}
+            }
 
         try:
             resp = self.client.chat.completions.create(**kwargs)
         except Exception as exc:
             formatted = _format_api_error(exc)
-            if (
-                self.enable_gemini_thoughts
-                and "extra_body" in kwargs
-                and ("thinking" in formatted.lower() or "extra_body" in formatted.lower())
+            status_code = getattr(exc, "status_code", None)
+            if self.enable_gemini_thoughts and "extra_body" in kwargs and (
+                status_code == 400 or "400" in formatted
             ):
+                self.enable_gemini_thoughts = False
                 kwargs.pop("extra_body", None)
                 try:
                     resp = self.client.chat.completions.create(**kwargs)

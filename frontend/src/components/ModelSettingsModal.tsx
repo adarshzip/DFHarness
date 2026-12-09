@@ -10,6 +10,8 @@ interface ModelSettingsModalProps {
 
 const MODEL_PRESETS: Record<ProviderName, { id: string; label: string }[]> = {
   gemini: [
+    { id: "gemini-3-flash", label: "gemini-3-flash" },
+    { id: "gemini-3-pro", label: "gemini-3-pro" },
     { id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
     { id: "gemini-2.5-flash", label: "gemini-2.5-flash" },
     { id: "gemini-2.0-flash", label: "gemini-2.0-flash" },

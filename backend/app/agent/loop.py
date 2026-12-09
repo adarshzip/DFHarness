@@ -24,7 +24,6 @@ def run_agent_turn(
 ) -> Generator[dict[str, Any], None, dict[str, Any]]:
     """Run one user turn through the tool-calling loop, yielding progress events."""
     prior_messages = store.list_messages(case_name)
-    store.append_message(case_name, role="user", content=user_message)
 
     conversation: list[dict[str, Any]] = [
         {"role": m["role"], "content": m["content"]}
@@ -38,11 +37,15 @@ def run_agent_turn(
     reasoning_trace: list[dict[str, Any]] = []
     final_content = ""
     steps_taken = 0
+    user_persisted = False
 
     for step in range(1, max_steps + 1):
         steps_taken = step
         yield {"type": "step_start", "step": step, "max_steps": max_steps}
         response = provider.complete(FORENSIC_SYSTEM_PROMPT, conversation, AGENT_TOOLS)
+        if not user_persisted:
+            store.append_message(case_name, role="user", content=user_message)
+            user_persisted = True
 
         if response.usage:
             yield {"type": "usage", "step": step, "usage": response.usage}
