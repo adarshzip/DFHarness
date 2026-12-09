@@ -13,6 +13,14 @@ Auditable, read-only Windows disk forensics harness built around The Sleuth Kit,
 
 ## Setup & Usage
 
+### Quick Start
+
+```bash
+./scripts/start.sh
+```
+
+Pass `--build-worker` to build or rebuild `dfharness-worker:latest` before starting the backend and frontend.
+
 ### 1. Worker Image & Baseline Intake
 
 ```bash
