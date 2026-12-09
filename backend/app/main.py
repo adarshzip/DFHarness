@@ -14,7 +14,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.loop import run_agent_turn
-from app.agent.providers import LLMProvider, build_provider
+from app.agent.providers import LLMProvider, build_provider, list_provider_models
 from app.agent.runs import RunManager
 from app.case_store import CaseStore
 from app.config import (
@@ -96,6 +96,12 @@ class SteerRequest(BaseModel):
     instruction: str
 
 
+class FetchModelsRequest(BaseModel):
+    provider: str
+    api_key: str | None = None
+    base_url: str | None = None
+
+
 class ChatRequest(BaseModel):
     message: str
     provider: str = "openai"
@@ -123,6 +129,19 @@ def health() -> dict[str, str]:
 @app.get("/api/config/providers")
 def provider_config_status() -> dict[str, Any]:
     return get_provider_status()
+
+
+@app.post("/api/config/models")
+def list_models_for_provider(req: FetchModelsRequest) -> dict[str, Any]:
+    try:
+        models = list_provider_models(
+            provider_name=req.provider,
+            api_key=req.api_key,
+            base_url=req.base_url,
+        )
+        return {"provider": req.provider, "models": models}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
 
 
 @app.post("/api/system/inspect-path")

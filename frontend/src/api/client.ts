@@ -66,6 +66,22 @@ export async function getProviderStatus(): Promise<ProviderStatus> {
   return requestJson<ProviderStatus>("/config/providers");
 }
 
+export async function fetchProviderModels(
+  provider: string,
+  apiKey: string,
+  baseUrl: string
+): Promise<string[]> {
+  const data = await requestJson<{ provider: string; models: string[] }>("/config/models", {
+    method: "POST",
+    body: JSON.stringify({
+      provider,
+      api_key: apiKey.trim() || null,
+      base_url: baseUrl.trim() || null,
+    }),
+  });
+  return data.models;
+}
+
 export async function inspectImagePath(imagePath: string): Promise<PathInspectResult> {
   return requestJson<PathInspectResult>("/system/inspect-path", {
     method: "POST",

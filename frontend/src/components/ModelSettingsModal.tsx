@@ -1,4 +1,6 @@
 import { useState, type FormEvent } from "react";
+import { RefreshCw } from "lucide-react";
+import { fetchProviderModels } from "../api/client";
 import type { ModelConfig, ProviderName, ProviderStatus } from "../api/types";
 
 interface ModelSettingsModalProps {
@@ -8,35 +10,19 @@ interface ModelSettingsModalProps {
   onClose: () => void;
 }
 
-const MODEL_PRESETS: Record<ProviderName, { id: string; label: string }[]> = {
+const MODEL_PRESETS: Record<ProviderName, string[]> = {
   gemini: [
-    { id: "gemini-3-flash", label: "gemini-3-flash" },
-    { id: "gemini-3-pro", label: "gemini-3-pro" },
-    { id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
-    { id: "gemini-2.5-flash", label: "gemini-2.5-flash" },
-    { id: "gemini-2.0-flash", label: "gemini-2.0-flash" },
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-3-flash-preview",
   ],
-  openai: [
-    { id: "gpt-4o", label: "gpt-4o" },
-    { id: "gpt-4o-mini", label: "gpt-4o-mini" },
-    { id: "o3-mini", label: "o3-mini" },
-  ],
-  anthropic: [
-    { id: "claude-sonnet-4-5", label: "claude-sonnet-4-5" },
-    { id: "claude-opus-4-1", label: "claude-opus-4-1" },
-    { id: "claude-3-5-haiku-latest", label: "claude-3-5-haiku-latest" },
-  ],
-  openai_compatible: [
-    { id: "qwen2.5-coder", label: "qwen2.5-coder" },
-    { id: "llama3.3", label: "llama3.3" },
-  ],
+  openai: ["gpt-4o", "gpt-4o-mini", "o3-mini"],
+  anthropic: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-3-5-haiku-latest"],
+  openai_compatible: ["qwen2.5-coder", "llama3.3"],
 };
 
 const CUSTOM_OPTION = "__custom__";
-
-function isPresetModel(provider: ProviderName, modelId: string): boolean {
-  return MODEL_PRESETS[provider].some((item) => item.id === modelId);
-}
 
 export function ModelSettingsModal({
   config,
@@ -45,27 +31,62 @@ export function ModelSettingsModal({
   onClose,
 }: ModelSettingsModalProps) {
   const [provider, setProvider] = useState<ProviderName>(config.provider);
+  const [fetchedModels, setFetchedModels] = useState<string[] | null>(null);
+  const initialOptions = MODEL_PRESETS[config.provider];
   const [selectedPreset, setSelectedPreset] = useState<string>(
-    isPresetModel(config.provider, config.model) ? config.model : CUSTOM_OPTION
+    initialOptions.includes(config.model) ? config.model : CUSTOM_OPTION
   );
   const [customModel, setCustomModel] = useState<string>(
-    isPresetModel(config.provider, config.model) ? "" : config.model
+    initialOptions.includes(config.model) ? "" : config.model
   );
   const [apiKey, setApiKey] = useState(config.apiKey);
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
+  const [fetching, setFetching] = useState(false);
+  const [fetchInfo, setFetchInfo] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const activeOptions = fetchedModels ?? MODEL_PRESETS[provider];
 
   function handleProviderChange(nextProvider: ProviderName) {
     setProvider(nextProvider);
-    const defaultId = MODEL_PRESETS[nextProvider][0].id;
-    setSelectedPreset(defaultId);
+    setFetchedModels(null);
+    setFetchInfo(null);
+    setFetchError(null);
+    setSelectedPreset(MODEL_PRESETS[nextProvider][0]);
     setCustomModel("");
+  }
+
+  async function handleFetchModels() {
+    setFetching(true);
+    setFetchError(null);
+    setFetchInfo(null);
+    try {
+      const models = await fetchProviderModels(provider, apiKey, baseUrl);
+      if (models.length === 0) {
+        setFetchError("Provider returned 0 models.");
+        return;
+      }
+      setFetchedModels(models);
+      const currentModel =
+        selectedPreset === CUSTOM_OPTION ? customModel.trim() : selectedPreset;
+      if (currentModel && models.includes(currentModel)) {
+        setSelectedPreset(currentModel);
+      } else {
+        setSelectedPreset(models[0]);
+      }
+      setFetchInfo(`Loaded ${models.length} model(s) from ${provider}.`);
+    } catch (err) {
+      setFetchError(err instanceof Error ? err.message : "Failed to fetch models");
+    } finally {
+      setFetching(false);
+    }
   }
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const resolvedModel =
       selectedPreset === CUSTOM_OPTION
-        ? customModel.trim() || MODEL_PRESETS[provider][0].id
+        ? customModel.trim() || activeOptions[0]
         : selectedPreset;
     onSave({
       provider,
@@ -103,6 +124,7 @@ export function ModelSettingsModal({
             ))}
           </div>
         )}
+        {fetchError && <div className="error-banner">{fetchError}</div>}
         <form onSubmit={handleSubmit}>
           <div className="form-field">
             <label htmlFor="model-provider">Provider</label>
@@ -120,19 +142,36 @@ export function ModelSettingsModal({
           </div>
           <div className="form-field">
             <label htmlFor="model-preset">Model</label>
-            <select
-              id="model-preset"
-              className="select mono"
-              value={selectedPreset}
-              onChange={(e) => setSelectedPreset(e.target.value)}
-            >
-              {MODEL_PRESETS[provider].map((preset) => (
-                <option key={preset.id} value={preset.id}>
-                  {preset.label}
-                </option>
-              ))}
-              <option value={CUSTOM_OPTION}>Custom model ID...</option>
-            </select>
+            <div style={{ display: "flex", gap: 6 }}>
+              <select
+                id="model-preset"
+                className="select mono"
+                style={{ flex: 1 }}
+                value={selectedPreset}
+                onChange={(e) => setSelectedPreset(e.target.value)}
+              >
+                {activeOptions.map((modelId) => (
+                  <option key={modelId} value={modelId}>
+                    {modelId}
+                  </option>
+                ))}
+                <option value={CUSTOM_OPTION}>Custom model ID...</option>
+              </select>
+              <button
+                type="button"
+                className="btn"
+                disabled={fetching}
+                onClick={() => void handleFetchModels()}
+              >
+                <RefreshCw size={13} />
+                <span>{fetching ? "Fetching..." : "Fetch Models"}</span>
+              </button>
+            </div>
+            {fetchInfo && (
+              <div className="muted mono" style={{ fontSize: 11, marginTop: 4 }}>
+                {fetchInfo}
+              </div>
+            )}
           </div>
           {selectedPreset === CUSTOM_OPTION && (
             <div className="form-field">

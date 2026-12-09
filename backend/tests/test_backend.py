@@ -580,3 +580,43 @@ def test_agent_run_stop_steering_and_clear_messages(seeded_env: Path) -> None:
     assert del_resp.json()["deleted"] >= 2
     assert store.list_messages("demo_case") == []
     assert len(store.get_audit_log("demo_case")) == audit_before
+
+
+def test_fetch_provider_models_gemini_filters_and_strips_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    class FakeHttpResp:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict:
+            return {
+                "models": [
+                    {
+                        "name": "models/gemini-2.5-pro",
+                        "supportedGenerationMethods": ["generateContent"],
+                    },
+                    {
+                        "name": "models/gemini-2.5-flash",
+                        "supportedGenerationMethods": ["generateContent", "countTokens"],
+                    },
+                    {
+                        "name": "models/embedding-001",
+                        "supportedGenerationMethods": ["embedContent"],
+                    },
+                ]
+            }
+
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: FakeHttpResp())
+    client = TestClient(app)
+    resp = client.post(
+        "/api/config/models",
+        json={"provider": "gemini", "api_key": "fake-key"},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "provider": "gemini",
+        "models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+    }

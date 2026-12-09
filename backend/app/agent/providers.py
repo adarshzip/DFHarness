@@ -396,3 +396,67 @@ def build_provider(
         return AnthropicProvider(api_key=resolved_key, model=model)
 
     raise ValueError(f"Unsupported provider: {provider_name!r}")
+
+
+def list_provider_models(
+    provider_name: str,
+    api_key: str | None = None,
+    base_url: str | None = None,
+) -> list[str]:
+    """Query the provider's model listing endpoint and return sorted model IDs."""
+    import httpx
+
+    name = provider_name.strip().lower()
+    if name == "gemini":
+        resolved_key = api_key or os.environ.get("GEMINI_API_KEY")
+        if not resolved_key:
+            raise ValueError("Gemini API key is required (pass api_key or set GEMINI_API_KEY)")
+        resp = httpx.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": resolved_key, "pageSize": 200},
+            timeout=15.0,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Failed to list Gemini models ({resp.status_code}): {resp.text[:300]}")
+        payload = resp.json()
+        models: list[str] = []
+        for item in payload.get("models") or []:
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            raw_name = str(item.get("name") or "")
+            model_id = raw_name[len("models/") :] if raw_name.startswith("models/") else raw_name
+            if model_id:
+                models.append(model_id)
+        return sorted(set(models))
+
+    if name in {"openai", "openai_compatible"}:
+        from openai import OpenAI
+
+        resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
+        if not resolved_key:
+            if name == "openai_compatible" and base_url:
+                resolved_key = "local"
+            else:
+                raise ValueError("OpenAI API key is required (pass api_key or set OPENAI_API_KEY)")
+        client = OpenAI(api_key=resolved_key, base_url=base_url or None)
+        try:
+            page = client.models.list()
+        except Exception as exc:
+            raise RuntimeError(_format_api_error(exc)) from exc
+        return sorted({str(m.id) for m in page.data if getattr(m, "id", None)})
+
+    if name == "anthropic":
+        from anthropic import Anthropic
+
+        resolved_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+        if not resolved_key:
+            raise ValueError("Anthropic API key is required (pass api_key or set ANTHROPIC_API_KEY)")
+        client = Anthropic(api_key=resolved_key)
+        try:
+            page = client.models.list()
+        except Exception as exc:
+            raise RuntimeError(_format_api_error(exc)) from exc
+        return sorted({str(m.id) for m in page.data if getattr(m, "id", None)})
+
+    raise ValueError(f"Unsupported provider: {provider_name!r}")
