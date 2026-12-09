@@ -9,6 +9,41 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+VALID_THINKING_LEVELS: tuple[str, ...] = (
+    "default",
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
+
+_ANTHROPIC_THINKING_PRESETS: dict[str, tuple[bool, int, int]] = {
+    "default": (True, 2048, 6144),
+    "off": (False, 0, 4096),
+    "minimal": (True, 1024, 6144),
+    "low": (True, 1024, 6144),
+    "medium": (True, 4096, 8192),
+    "high": (True, 10240, 16384),
+    "xhigh": (True, 24576, 32768),
+}
+
+
+def normalize_thinking_level(level: str | None) -> str:
+    """Validate and normalize a user-supplied thinking level string."""
+    if level is None:
+        return "default"
+    cleaned = level.strip().lower()
+    if not cleaned:
+        return "default"
+    if cleaned not in VALID_THINKING_LEVELS:
+        raise ValueError(
+            f"Unsupported thinking_level {level!r}; expected one of: {', '.join(VALID_THINKING_LEVELS)}"
+        )
+    return cleaned
+
+
 @dataclass(frozen=True)
 class ToolCall:
     """Normalized tool invocation emitted by an LLM provider."""
@@ -80,11 +115,13 @@ class OpenAIProvider(LLMProvider):
         model: str,
         base_url: str | None = None,
         enable_gemini_thoughts: bool = False,
+        thinking_level: str = "default",
     ) -> None:
         from openai import OpenAI
 
         self.model = model
         self.enable_gemini_thoughts = enable_gemini_thoughts
+        self.thinking_level = normalize_thinking_level(thinking_level)
         self.client = OpenAI(api_key=api_key, base_url=base_url)
 
     def complete(
@@ -139,10 +176,24 @@ class OpenAIProvider(LLMProvider):
                 }
                 for t in tools
             ]
-        if self.enable_gemini_thoughts:
+        if self.thinking_level != "default":
+            kwargs["reasoning_effort"] = (
+                "none" if self.thinking_level == "off" else self.thinking_level
+            )
+        if self.enable_gemini_thoughts and self.thinking_level != "off":
             kwargs["extra_body"] = {
                 "extra_body": {"google": {"thinking_config": {"include_thoughts": True}}}
             }
+
+        def _raise_openai_error(err_exc: Exception) -> None:
+            msg = _format_api_error(err_exc)
+            err_status = getattr(err_exc, "status_code", None)
+            if "reasoning_effort" in kwargs and (err_status == 400 or "400" in msg):
+                msg = (
+                    f"{msg} (try changing Thinking Level to 'default' or "
+                    f"another level supported by {self.model})"
+                )
+            raise RuntimeError(msg) from err_exc
 
         try:
             resp = self.client.chat.completions.create(**kwargs)
@@ -157,9 +208,9 @@ class OpenAIProvider(LLMProvider):
                 try:
                     resp = self.client.chat.completions.create(**kwargs)
                 except Exception as retry_exc:
-                    raise RuntimeError(_format_api_error(retry_exc)) from retry_exc
+                    _raise_openai_error(retry_exc)
             else:
-                raise RuntimeError(formatted) from exc
+                _raise_openai_error(exc)
 
         choice = resp.choices[0].message
         extra = getattr(choice, "model_extra", None) or {}
@@ -214,13 +265,21 @@ class AnthropicProvider(LLMProvider):
         max_tokens: int = 6144,
         enable_thinking: bool = True,
         thinking_budget: int = 2048,
+        thinking_level: str = "default",
     ) -> None:
         from anthropic import Anthropic
 
         self.model = model
-        self.max_tokens = max_tokens
-        self.enable_thinking = enable_thinking
-        self.thinking_budget = thinking_budget
+        self.thinking_level = normalize_thinking_level(thinking_level)
+        if self.thinking_level != "default":
+            preset_enable, preset_budget, preset_max = _ANTHROPIC_THINKING_PRESETS[self.thinking_level]
+            self.enable_thinking = preset_enable
+            self.thinking_budget = preset_budget
+            self.max_tokens = preset_max
+        else:
+            self.max_tokens = max_tokens
+            self.enable_thinking = enable_thinking
+            self.thinking_budget = thinking_budget
         self.client = Anthropic(api_key=api_key)
 
     def complete(
@@ -319,11 +378,16 @@ class AnthropicProvider(LLMProvider):
         except Exception as exc:
             formatted = _format_api_error(exc)
             if "thinking" in kwargs and "thinking" in formatted.lower():
-                kwargs.pop("thinking", None)
-                try:
-                    resp = self.client.messages.create(**kwargs)
-                except Exception as retry_exc:
-                    raise RuntimeError(_format_api_error(retry_exc)) from retry_exc
+                if self.thinking_level == "default":
+                    kwargs.pop("thinking", None)
+                    try:
+                        resp = self.client.messages.create(**kwargs)
+                    except Exception as retry_exc:
+                        raise RuntimeError(_format_api_error(retry_exc)) from retry_exc
+                else:
+                    raise RuntimeError(
+                        f"{formatted} (try setting Thinking Level to 'off' or 'default' for {self.model})"
+                    ) from exc
             else:
                 raise RuntimeError(formatted) from exc
 
@@ -405,14 +469,21 @@ def build_provider(
     model: str,
     api_key: str | None = None,
     base_url: str | None = None,
+    thinking_level: str = "default",
 ) -> LLMProvider:
     """Construct an LLMProvider from request parameters and environment fallback."""
+    normalized_level = normalize_thinking_level(thinking_level)
     name = provider_name.strip().lower()
     if name in {"openai", "openai_compatible"}:
         resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
         if not resolved_key:
             raise ValueError("OpenAI API key is required (pass api_key or set OPENAI_API_KEY)")
-        return OpenAIProvider(api_key=resolved_key, model=model, base_url=base_url)
+        return OpenAIProvider(
+            api_key=resolved_key,
+            model=model,
+            base_url=base_url,
+            thinking_level=normalized_level,
+        )
 
     if name == "gemini":
         resolved_key = api_key or os.environ.get("GEMINI_API_KEY")
@@ -424,13 +495,18 @@ def build_provider(
             model=model,
             base_url=resolved_base,
             enable_gemini_thoughts=True,
+            thinking_level=normalized_level,
         )
 
     if name == "anthropic":
         resolved_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not resolved_key:
             raise ValueError("Anthropic API key is required (pass api_key or set ANTHROPIC_API_KEY)")
-        return AnthropicProvider(api_key=resolved_key, model=model)
+        return AnthropicProvider(
+            api_key=resolved_key,
+            model=model,
+            thinking_level=normalized_level,
+        )
 
     raise ValueError(f"Unsupported provider: {provider_name!r}")
 

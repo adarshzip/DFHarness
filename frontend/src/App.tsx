@@ -46,6 +46,7 @@ function loadInitialModelConfig(): ModelConfig {
     apiKey: "",
     baseUrl: "",
     maxSteps: 50,
+    thinkingLevel: "default",
   };
 }
 
@@ -346,6 +347,7 @@ export function App() {
             onTurnComplete={() => void refreshActiveCase(activeCaseName)}
             onSelectAuditId={handleJumpToAudit}
             onOpenSettings={() => setShowSettingsModal(true)}
+            onUpdateModelConfig={handleSaveModelConfig}
           />
         </div>
       )}

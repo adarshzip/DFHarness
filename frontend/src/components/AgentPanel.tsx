@@ -6,11 +6,13 @@ import {
   stopAgentRun,
   streamChat,
 } from "../api/client";
-import type {
-  ChatMessage,
-  ModelConfig,
-  StreamEvent,
-  ToolTraceEntry,
+import {
+  THINKING_LEVEL_OPTIONS,
+  type ChatMessage,
+  type ModelConfig,
+  type StreamEvent,
+  type ThinkingLevel,
+  type ToolTraceEntry,
 } from "../api/types";
 
 interface AgentPanelProps {
@@ -20,6 +22,7 @@ interface AgentPanelProps {
   onTurnComplete: () => void;
   onSelectAuditId: (auditId: number) => void;
   onOpenSettings: () => void;
+  onUpdateModelConfig: (next: ModelConfig) => void;
 }
 
 type LiveTimelineItem =
@@ -83,6 +86,7 @@ export function AgentPanel({
   onTurnComplete,
   onSelectAuditId,
   onOpenSettings,
+  onUpdateModelConfig,
 }: AgentPanelProps) {
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -352,7 +356,27 @@ export function AgentPanel({
             {modelConfig.provider} / {modelConfig.model}
           </div>
         </div>
-        <div style={{ display: "flex", gap: 6 }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <select
+            aria-label="Thinking Level"
+            title="Model thinking level"
+            className="select mono"
+            style={{ fontSize: 11, padding: "2px 6px", height: 26 }}
+            disabled={streaming}
+            value={modelConfig.thinkingLevel ?? "default"}
+            onChange={(e) =>
+              onUpdateModelConfig({
+                ...modelConfig,
+                thinkingLevel: e.target.value as ThinkingLevel,
+              })
+            }
+          >
+            {THINKING_LEVEL_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                Thinking: {opt.shortLabel}
+              </option>
+            ))}
+          </select>
           {messages.length > 0 && (
             <button
               type="button"

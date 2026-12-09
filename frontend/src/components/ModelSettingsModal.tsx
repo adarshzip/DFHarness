@@ -1,7 +1,13 @@
 import { useState, type FormEvent } from "react";
 import { RefreshCw } from "lucide-react";
 import { fetchProviderModels } from "../api/client";
-import type { ModelConfig, ProviderName, ProviderStatus } from "../api/types";
+import {
+  THINKING_LEVEL_OPTIONS,
+  type ModelConfig,
+  type ProviderName,
+  type ProviderStatus,
+  type ThinkingLevel,
+} from "../api/types";
 
 interface ModelSettingsModalProps {
   config: ModelConfig;
@@ -42,6 +48,9 @@ export function ModelSettingsModal({
   const [apiKey, setApiKey] = useState(config.apiKey);
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
   const [maxSteps, setMaxSteps] = useState<number>(config.maxSteps ?? 50);
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(
+    config.thinkingLevel ?? "default"
+  );
   const [fetching, setFetching] = useState(false);
   const [fetchInfo, setFetchInfo] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -95,6 +104,7 @@ export function ModelSettingsModal({
       apiKey: apiKey.trim(),
       baseUrl: baseUrl.trim(),
       maxSteps,
+      thinkingLevel,
     });
     onClose();
   }
@@ -210,6 +220,24 @@ export function ModelSettingsModal({
               />
             </div>
           )}
+          <div className="form-field">
+            <label htmlFor="model-thinking-level">Thinking Level</label>
+            <select
+              id="model-thinking-level"
+              className="select"
+              value={thinkingLevel}
+              onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
+            >
+              {THINKING_LEVEL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+              Maps to reasoning_effort (Gemini/OpenAI) or thinking budget_tokens (Anthropic).
+            </div>
+          </div>
           <div className="form-field">
             <label htmlFor="model-max-steps">Max Agent Steps per Turn</label>
             <select

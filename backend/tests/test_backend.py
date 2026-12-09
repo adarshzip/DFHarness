@@ -1090,3 +1090,105 @@ def test_prescripted_forensic_tools(seeded_env: Path) -> None:
     assert net_res["firewall_rules"][0]["ValueName"] == "TV"
     assert net_res["rdp_and_smb_events"][0]["EventId"] == 1149
     assert net_res["browser_downloads"][0]["browser"] == "chrome"
+
+
+def test_thinking_level_provider_and_route(seeded_env: Path) -> None:
+    from types import SimpleNamespace
+    from app.agent.providers import AnthropicProvider
+
+    # 1. build_provider forwarding & validation
+    oai = build_provider("openai", "o3-mini", api_key="test-oai", thinking_level="high")
+    assert isinstance(oai, OpenAIProvider)
+    assert oai.thinking_level == "high"
+
+    gem = build_provider("gemini", "gemini-2.5-pro", api_key="test-gem", thinking_level="OFF")
+    assert isinstance(gem, OpenAIProvider)
+    assert gem.thinking_level == "off"
+
+    anth = build_provider("anthropic", "claude-sonnet-4-5", api_key="test-anth", thinking_level="high")
+    assert isinstance(anth, AnthropicProvider)
+    assert anth.thinking_level == "high"
+    assert anth.enable_thinking is True
+    assert anth.thinking_budget == 10240
+    assert anth.max_tokens == 16384
+
+    anth_off = build_provider("anthropic", "claude-sonnet-4-5", api_key="test-anth", thinking_level="off")
+    assert isinstance(anth_off, AnthropicProvider)
+    assert anth_off.enable_thinking is False
+
+    with pytest.raises(ValueError):
+        build_provider("openai", "gpt-4o", api_key="test-oai", thinking_level="turbo")
+
+    # 2. OpenAIProvider.complete reasoning_effort + Gemini extra_body fallback preserves reasoning_effort
+    captured_oai: list[dict] = []
+
+    class FakeOaiCompletions:
+        def create(self, **kwargs):
+            captured_oai.append(dict(kwargs))
+            if "extra_body" in kwargs:
+                err = RuntimeError("400 extra_body rejected")
+                err.status_code = 400  # type: ignore[attr-defined]
+                raise err
+            msg = SimpleNamespace(content="done", tool_calls=[])
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+
+    gem_high = OpenAIProvider(
+        api_key="test-gem",
+        model="gemini-2.5-pro",
+        enable_gemini_thoughts=True,
+        thinking_level="high",
+    )
+    gem_high.client = SimpleNamespace(chat=SimpleNamespace(completions=FakeOaiCompletions()))
+    gem_high.complete("sys", [{"role": "user", "content": "hi"}], [])
+    assert captured_oai[0]["reasoning_effort"] == "high"
+    assert "extra_body" in captured_oai[0]
+    assert captured_oai[1]["reasoning_effort"] == "high"
+    assert "extra_body" not in captured_oai[1]
+
+    captured_oai.clear()
+    gem_off = OpenAIProvider(
+        api_key="test-gem",
+        model="gemini-2.5-flash",
+        enable_gemini_thoughts=True,
+        thinking_level="off",
+    )
+    gem_off.client = SimpleNamespace(chat=SimpleNamespace(completions=FakeOaiCompletions()))
+    gem_off.complete("sys", [{"role": "user", "content": "hi"}], [])
+    assert captured_oai[0]["reasoning_effort"] == "none"
+    assert "extra_body" not in captured_oai[0]
+
+    # 3. AnthropicProvider.complete scaled budget vs off
+    captured_anth: list[dict] = []
+
+    class FakeAnthMessages:
+        def create(self, **kwargs):
+            captured_anth.append(dict(kwargs))
+            block = SimpleNamespace(type="text", text="done")
+            return SimpleNamespace(content=[block], usage=None)
+
+    anth_high = AnthropicProvider(api_key="test-anth", model="claude-sonnet-4-5", thinking_level="high")
+    anth_high.client = SimpleNamespace(messages=FakeAnthMessages())
+    anth_high.complete("sys", [{"role": "user", "content": "hi"}], [])
+    assert captured_anth[0]["thinking"] == {"type": "enabled", "budget_tokens": 10240}
+    assert captured_anth[0]["max_tokens"] == 16384
+
+    anth_disabled = AnthropicProvider(api_key="test-anth", model="claude-sonnet-4-5", thinking_level="off")
+    anth_disabled.client = SimpleNamespace(messages=FakeAnthMessages())
+    anth_disabled.complete("sys", [{"role": "user", "content": "hi"}], [])
+    assert "thinking" not in captured_anth[1]
+
+    # 4. FastAPI route accepts thinking_level
+    seen_levels: list[str] = []
+
+    def _factory(req):
+        seen_levels.append(req.thinking_level)
+        return MockProvider([LLMResponse(content="ok")])
+
+    app.state.provider_factory = _factory
+    client = TestClient(app)
+    resp = client.post(
+        "/api/cases/demo_case/chat",
+        json={"message": "hi", "provider": "gemini", "model": "gemini-2.5-pro", "thinking_level": "xhigh"},
+    )
+    assert resp.status_code == 200
+    assert seen_levels == ["xhigh"]

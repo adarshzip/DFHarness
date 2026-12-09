@@ -160,12 +160,29 @@ export type StreamEvent =
 
 export type ProviderName = "openai" | "anthropic" | "gemini" | "openai_compatible";
 
+export type ThinkingLevel = "default" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+
+export const THINKING_LEVEL_OPTIONS: ReadonlyArray<{
+  value: ThinkingLevel;
+  label: string;
+  shortLabel: string;
+}> = [
+  { value: "default", label: "Default (provider default)", shortLabel: "Default" },
+  { value: "off", label: "Off", shortLabel: "Off" },
+  { value: "minimal", label: "Minimal", shortLabel: "Minimal" },
+  { value: "low", label: "Low", shortLabel: "Low" },
+  { value: "medium", label: "Medium", shortLabel: "Medium" },
+  { value: "high", label: "High", shortLabel: "High" },
+  { value: "xhigh", label: "Extra High", shortLabel: "Extra High" },
+];
+
 export interface ModelConfig {
   provider: ProviderName;
   model: string;
   apiKey: string;
   baseUrl: string;
   maxSteps?: number;
+  thinkingLevel?: ThinkingLevel;
 }
 
 export interface ProviderStatus {

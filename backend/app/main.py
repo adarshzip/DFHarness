@@ -71,6 +71,7 @@ def resolve_provider(req: "ChatRequest") -> LLMProvider:
         model=req.model,
         api_key=req.api_key,
         base_url=req.base_url,
+        thinking_level=req.thinking_level,
     )
 
 
@@ -109,6 +110,7 @@ class ChatRequest(BaseModel):
     api_key: str | None = None
     base_url: str | None = None
     max_steps: int = Field(default=50, ge=1, le=200)
+    thinking_level: str = "default"
 
 
 def _handle_error(exc: Exception) -> HTTPException:
