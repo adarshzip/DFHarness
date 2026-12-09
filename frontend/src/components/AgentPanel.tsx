@@ -41,6 +41,8 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
 
   if (tc.name === "query_artifacts" && typeof args.sql === "string") {
     argText = args.sql.replace(/\s+/g, " ").trim();
+  } else if (tc.name === "query_extracted_sqlite" && typeof args.sql === "string") {
+    argText = `file #${String(args.extracted_file_id)} | ${args.sql.replace(/\s+/g, " ").trim()}`;
   } else if (tc.name === "query_registry_key") {
     argText = `${String(args.hive_rel_path || "")} :: ${String(args.key_path || "")}`;
   } else if (
@@ -50,6 +52,8 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
     argText = `p${String(args.partition_id)}${args.inode ? ` inode ${String(args.inode)}` : ""}`;
   } else if (tc.name === "inspect_extracted_file") {
     argText = `file #${String(args.extracted_file_id)} (${String(args.mode || "text")})`;
+  } else if (tc.name === "inspect_extracted_image") {
+    argText = `image #${String(args.extracted_file_id)}`;
   } else if (tc.name === "create_finding" && typeof args.title === "string") {
     argText = args.title;
   }

@@ -767,3 +767,39 @@ def test_triage_overview_and_multimodal_image_inspection(seeded_env: Path) -> No
     assert isinstance(step2_msgs[-1]["content"], list)
     assert step2_msgs[-1]["content"][1]["type"] == "image_url"
     assert step2_msgs[-1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_query_extracted_sqlite_readonly_and_audited(seeded_env: Path) -> None:
+    case_dir = seeded_env / "demo_case"
+    db_path = case_dir / "extracted" / "p1" / "notes" / "app.db"
+    ext_conn = sqlite3.connect(str(db_path))
+    ext_conn.execute("CREATE TABLE transfers (id INTEGER PRIMARY KEY, target TEXT, bytes INTEGER)")
+    ext_conn.execute("INSERT INTO transfers VALUES (1, 'remote_peer', 8192)")
+    ext_conn.commit()
+    ext_conn.close()
+
+    s_conn = sqlite3.connect(str(case_dir / "case.sqlite"))
+    cur = s_conn.execute(
+        "INSERT INTO extracted_files (case_id, partition_id, inode, original_path, local_path, sha256, size_bytes, file_type, audit_id) VALUES ('cid-1', 1, '200', '/Users/craig/AppData/Local/App/app.db', '/case/extracted/p1/notes/app.db', 'abc', 100, 'SQLite 3.x', 1)"
+    )
+    db_file_id = int(cur.lastrowid)
+    s_conn.commit()
+    s_conn.close()
+
+    store = CaseStore()
+    res = store.query_extracted_sqlite(
+        "demo_case",
+        extracted_file_id=db_file_id,
+        sql="SELECT target, bytes FROM transfers",
+        initiator="agent",
+    )
+    assert res["columns"] == ["target", "bytes"]
+    assert res["rows"] == [["remote_peer", 8192]]
+    assert res["audit_id"] >= 2
+
+    with pytest.raises(ValueError):
+        store.query_extracted_sqlite(
+            "demo_case",
+            extracted_file_id=db_file_id,
+            sql="DELETE FROM transfers",
+        )

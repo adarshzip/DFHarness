@@ -36,7 +36,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Run a read-only SQL query against artifacts.duckdb. Available tables depend on "
             "intake and may include filesystem_entries, mft_entries, usn_journal, "
-            "registry_entries, evtx_records, prefetch_entries, lnk_entries, and amcache_entries. "
+            "registry_entries, shimcache_entries, shellbag_entries, evtx_records, "
+            "prefetch_entries, prefetch_timeline, lnk_entries, jumplist_entries, "
+            "amcache_entries, recycle_bin_entries, browser_history, browser_downloads, "
+            "srum_app_usage, srum_network_usage, and srum_network_connections. "
             "Use DESCRIBE <table> or SHOW TABLES to inspect columns before querying."
         ),
         "parameters": {
@@ -126,6 +129,32 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["extracted_file_id"],
+        },
+    },
+    {
+        "name": "query_extracted_sqlite",
+        "description": (
+            "Run a read-only SQL query against any extracted SQLite database file (for example "
+            "third-party app databases, Teams/Discord/OneDrive/Google Drive stores, or browser "
+            "databases). Use SELECT name FROM sqlite_master WHERE type='table' to list tables first."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "extracted_file_id": {
+                    "type": "integer",
+                    "description": "ID from extract_file or list_extracted_files.",
+                },
+                "sql": {
+                    "type": "string",
+                    "description": "Single read-only SQL SELECT/WITH/PRAGMA/EXPLAIN query.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum rows to return (1-1000, default 100).",
+                },
+            },
+            "required": ["extracted_file_id", "sql"],
         },
     },
     {
@@ -244,6 +273,15 @@ class AgentToolkit:
             return self.store.get_extracted_image_payload(
                 self.case_name,
                 extracted_file_id=int(arguments["extracted_file_id"]),
+                initiator="agent",
+            )
+
+        if name == "query_extracted_sqlite":
+            return self.store.query_extracted_sqlite(
+                self.case_name,
+                extracted_file_id=int(arguments["extracted_file_id"]),
+                sql=str(arguments["sql"]),
+                limit=int(arguments.get("limit", 100)),
                 initiator="agent",
             )
 

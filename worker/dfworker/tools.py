@@ -354,3 +354,59 @@ def run_amcache_parser(runner: AuditedRunner, amcache_file: Path, out_dir: Path)
     cmd = ["dotnet", str(dll), "-f", str(amcache_file), "--csv", str(out_dir)]
     res = runner.run("AmcacheParser", cmd, output_path=out_dir)
     return res, _collect_csvs(out_dir)
+
+
+def run_jlecmd(runner: AuditedRunner, jumplist_dir: Path, out_dir: Path) -> tuple[CommandResult, list[Path]]:
+    """Run JLECmd across a directory of Jump List files."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dll = EZTOOLS_ROOT / "JLECmd" / "JLECmd.dll"
+    cmd = ["dotnet", str(dll), "-d", str(jumplist_dir), "--csv", str(out_dir), "-q"]
+    res = runner.run("JLECmd", cmd, output_path=out_dir)
+    return res, _collect_csvs(out_dir)
+
+
+def run_appcompatcache_parser(
+    runner: AuditedRunner, system_hive: Path, out_dir: Path
+) -> tuple[CommandResult, list[Path]]:
+    """Run AppCompatCacheParser (ShimCache) against an extracted SYSTEM hive."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dll = EZTOOLS_ROOT / "AppCompatCacheParser" / "AppCompatCacheParser.dll"
+    cmd = ["dotnet", str(dll), "-f", str(system_hive), "--nl", "--csv", str(out_dir)]
+    res = runner.run("AppCompatCacheParser", cmd, output_path=out_dir)
+    return res, _collect_csvs(out_dir)
+
+
+def run_sbecmd(runner: AuditedRunner, hive_dir: Path, out_dir: Path) -> tuple[CommandResult, list[Path]]:
+    """Run SBECmd (ShellBags) across a directory of Registry hives."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dll = EZTOOLS_ROOT / "SBECmd" / "SBECmd.dll"
+    cmd = ["dotnet", str(dll), "-d", str(hive_dir), "--nl", "--dedupe", "--csv", str(out_dir)]
+    res = runner.run("SBECmd", cmd, output_path=out_dir)
+    return res, _collect_csvs(out_dir)
+
+
+def run_rbcmd(runner: AuditedRunner, recycle_dir: Path, out_dir: Path) -> tuple[CommandResult, list[Path]]:
+    """Run RBCmd across a directory of extracted $I Recycle Bin metadata files."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dll = EZTOOLS_ROOT / "RBCmd" / "RBCmd.dll"
+    cmd = ["dotnet", str(dll), "-d", str(recycle_dir), "-q", "--csv", str(out_dir)]
+    res = runner.run("RBCmd", cmd, output_path=out_dir)
+    return res, _collect_csvs(out_dir)
+
+
+def run_srumecmd(
+    runner: AuditedRunner,
+    sru_file: Path,
+    out_dir: Path,
+    software_hive: Path | None = None,
+) -> tuple[CommandResult, list[Path]]:
+    """Run SrumECmd against an extracted SRUDB.dat and optional SOFTWARE hive."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path("/tmp/srum_temp")
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    dll = EZTOOLS_ROOT / "SrumECmd" / "SrumECmd.dll"
+    cmd = ["dotnet", str(dll), "-f", str(sru_file), "--csv", str(out_dir), "--temp", str(temp_dir)]
+    if software_hive is not None and software_hive.is_file():
+        cmd.extend(["-r", str(software_hive)])
+    res = runner.run("SrumECmd", cmd, output_path=out_dir)
+    return res, _collect_csvs(out_dir)

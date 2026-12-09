@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 from dfworker.audit import AuditedRunner, sha256_file, utc_now_iso
 from dfworker.db import ingest_csv_to_duckdb, init_case_db, list_duckdb_tables
@@ -20,11 +21,16 @@ from dfworker.tools import (
     list_bodyfile,
     list_directory,
     run_amcache_parser,
+    run_appcompatcache_parser,
     run_evtxecmd,
+    run_jlecmd,
     run_lecmd,
     run_mftecmd,
     run_pecmd,
+    run_rbcmd,
     run_recmd,
+    run_sbecmd,
+    run_srumecmd,
 )
 
 SUPPORTED_FS = {"NTFS", "FAT12", "FAT16", "FAT32", "exFAT"}
@@ -44,6 +50,116 @@ def _epoch_to_iso(epoch_str: str) -> str:
     if val <= 0:
         return ""
     return dt.datetime.fromtimestamp(val, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _webkit_to_iso(webkit_us: int | None) -> str:
+    if not webkit_us or webkit_us <= 0:
+        return ""
+    unix_us = webkit_us - 11644473600000000
+    if unix_us <= 0:
+        return ""
+    try:
+        return dt.datetime.fromtimestamp(unix_us / 1_000_000, tz=dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _prtime_to_iso(prtime_us: int | None) -> str:
+    if not prtime_us or prtime_us <= 0:
+        return ""
+    try:
+        return dt.datetime.fromtimestamp(prtime_us / 1_000_000, tz=dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def parse_browser_history_db(
+    db_path: Path,
+    browser: str,
+    username: str,
+) -> tuple[list[list], list[list]]:
+    """Read Chrome/Edge/Brave History or Firefox places.sqlite read-only into row lists."""
+    history_rows: list[list] = []
+    download_rows: list[list] = []
+    if not db_path.is_file():
+        return history_rows, download_rows
+
+    uri = f"file:{quote(str(db_path.resolve()))}?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "urls" in tables:
+            for url, title, visit_count, typed_count, last_visit in conn.execute(
+                "SELECT url, title, visit_count, typed_count, last_visit_time FROM urls"
+            ):
+                history_rows.append(
+                    [
+                        browser,
+                        username,
+                        url or "",
+                        title or "",
+                        visit_count or 0,
+                        typed_count or 0,
+                        _webkit_to_iso(last_visit),
+                    ]
+                )
+        if "downloads" in tables:
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(downloads)").fetchall()
+            }
+            path_col = "target_path" if "target_path" in cols else ("current_path" if "current_path" in cols else "''")
+            tab_col = "tab_url" if "tab_url" in cols else "''"
+            ref_col = "referrer" if "referrer" in cols else "''"
+            total_col = "total_bytes" if "total_bytes" in cols else "0"
+            recv_col = "received_bytes" if "received_bytes" in cols else "0"
+            start_col = "start_time" if "start_time" in cols else "0"
+            end_col = "end_time" if "end_time" in cols else "0"
+            for target_path, tab_url, referrer, total_b, recv_b, st, et in conn.execute(
+                f"SELECT {path_col}, {tab_col}, {ref_col}, {total_col}, {recv_col}, {start_col}, {end_col} FROM downloads"
+            ):
+                download_rows.append(
+                    [
+                        browser,
+                        username,
+                        target_path or "",
+                        tab_url or "",
+                        referrer or "",
+                        total_b or 0,
+                        recv_b or 0,
+                        _webkit_to_iso(st),
+                        _webkit_to_iso(et),
+                    ]
+                )
+        if "moz_places" in tables:
+            for url, title, visit_count, typed, last_visit in conn.execute(
+                "SELECT url, title, visit_count, typed, last_visit_date FROM moz_places"
+            ):
+                history_rows.append(
+                    [
+                        browser,
+                        username,
+                        url or "",
+                        title or "",
+                        visit_count or 0,
+                        typed or 0,
+                        _prtime_to_iso(last_visit),
+                    ]
+                )
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return history_rows, download_rows
 
 
 def bodyfile_to_csv(bodyfile_path: Path, csv_path: Path, partition_id: int) -> int:
@@ -262,8 +378,14 @@ def _process_ntfs_partition(
                 hive_dir / f"system_{entry.name}",
             )
 
-    # 4. Extract per-user hives and LNK files
+    # 4. Extract per-user hives, LNKs, Jump Lists, Browser DBs, and PowerShell history
     lnk_dir = part_extract_dir / "lnk"
+    jumplist_dir = part_extract_dir / "jumplists"
+    browser_dir = part_extract_dir / "browsers"
+    ps_dir = part_extract_dir / "powershell"
+    browser_history_rows: list[list] = []
+    browser_download_rows: list[list] = []
+
     _, users_entries = _resolve_dir_inode(runner, image_path, start_sector, ["Users"])
     for user_entry in users_entries:
         if user_entry.deleted or not user_entry.is_dir:
@@ -326,15 +448,149 @@ def _process_ntfs_partition(
                     lnk_dir / f"{username}_{_safe_filename(lnk.name)}",
                 )
 
+        for jl_subdir, jl_ext in (
+            ("AutomaticDestinations", ".automaticdestinations-ms"),
+            ("CustomDestinations", ".customdestinations-ms"),
+        ):
+            _, jl_entries = _resolve_dir_inode(
+                runner,
+                image_path,
+                start_sector,
+                ["Users", user_entry.name, "AppData", "Roaming", "Microsoft", "Windows", "Recent", jl_subdir],
+            )
+            for jl in jl_entries:
+                if not jl.deleted and not jl.is_dir and jl.name.lower().endswith(jl_ext):
+                    _extract_and_record(
+                        conn,
+                        runner,
+                        case_id,
+                        partition_id,
+                        image_path,
+                        start_sector,
+                        jl.inode,
+                        f"/Users/{user_entry.name}/AppData/Roaming/Microsoft/Windows/Recent/{jl_subdir}/{jl.name}",
+                        jumplist_dir / f"{username}_{_safe_filename(jl.name)}",
+                    )
+
+        # Chromium Browser History (Chrome, Edge, Brave)
+        for browser_name, rel_segments in (
+            ("Chrome", ["Users", user_entry.name, "AppData", "Local", "Google", "Chrome", "User Data", "Default"]),
+            ("Edge", ["Users", user_entry.name, "AppData", "Local", "Microsoft", "Edge", "User Data", "Default"]),
+            ("Brave", ["Users", user_entry.name, "AppData", "Local", "BraveSoftware", "Brave-Browser", "User Data", "Default"]),
+        ):
+            _, prof_entries = _resolve_dir_inode(runner, image_path, start_sector, rel_segments)
+            hist = _find_entry(prof_entries, "history", require_dir=False)
+            if hist:
+                dest_db = browser_dir / f"{username}_{browser_name}_History"
+                if _extract_and_record(
+                    conn,
+                    runner,
+                    case_id,
+                    partition_id,
+                    image_path,
+                    start_sector,
+                    hist.inode,
+                    f"/{'/'.join(rel_segments)}/{hist.name}",
+                    dest_db,
+                ):
+                    h_rows, d_rows = parse_browser_history_db(dest_db, browser_name, user_entry.name)
+                    browser_history_rows.extend(h_rows)
+                    browser_download_rows.extend(d_rows)
+
+        # Firefox places.sqlite across Profiles/*
+        _, ff_profiles = _resolve_dir_inode(
+            runner,
+            image_path,
+            start_sector,
+            ["Users", user_entry.name, "AppData", "Roaming", "Mozilla", "Firefox", "Profiles"],
+        )
+        for ff_prof in ff_profiles:
+            if ff_prof.deleted or not ff_prof.is_dir or ff_prof.name in {".", ".."}:
+                continue
+            _, ff_files = list_directory(runner, image_path, start_sector, inode=ff_prof.inode)
+            places = _find_entry(ff_files, "places.sqlite", require_dir=False)
+            if places:
+                dest_db = browser_dir / f"{username}_Firefox_{_safe_filename(ff_prof.name)}_places.sqlite"
+                if _extract_and_record(
+                    conn,
+                    runner,
+                    case_id,
+                    partition_id,
+                    image_path,
+                    start_sector,
+                    places.inode,
+                    f"/Users/{user_entry.name}/AppData/Roaming/Mozilla/Firefox/Profiles/{ff_prof.name}/{places.name}",
+                    dest_db,
+                ):
+                    h_rows, d_rows = parse_browser_history_db(dest_db, "Firefox", user_entry.name)
+                    browser_history_rows.extend(h_rows)
+                    browser_download_rows.extend(d_rows)
+
+        # PowerShell ConsoleHost_history.txt
+        _, ps_entries = _resolve_dir_inode(
+            runner,
+            image_path,
+            start_sector,
+            ["Users", user_entry.name, "AppData", "Roaming", "Microsoft", "Windows", "PowerShell", "PSReadLine"],
+        )
+        ps_hist = _find_entry(ps_entries, "consolehost_history.txt", require_dir=False)
+        if ps_hist:
+            _extract_and_record(
+                conn,
+                runner,
+                case_id,
+                partition_id,
+                image_path,
+                start_sector,
+                ps_hist.inode,
+                f"/Users/{user_entry.name}/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/{ps_hist.name}",
+                ps_dir / f"{username}_ConsoleHost_history.txt",
+            )
+
+    if browser_history_rows:
+        bh_csv = parsed_dir / "browsers" / "browser_history.csv"
+        bh_csv.parent.mkdir(parents=True, exist_ok=True)
+        with bh_csv.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["browser", "username", "url", "title", "visit_count", "typed_count", "last_visit_utc"])
+            w.writerows(browser_history_rows)
+        ingest_csv_to_duckdb(duckdb_path, "browser_history", [bh_csv], append=True)
+
+    if browser_download_rows:
+        bd_csv = parsed_dir / "browsers" / "browser_downloads.csv"
+        bd_csv.parent.mkdir(parents=True, exist_ok=True)
+        with bd_csv.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(
+                ["browser", "username", "target_path", "tab_url", "referrer", "total_bytes", "received_bytes", "start_time_utc", "end_time_utc"]
+            )
+            w.writerows(browser_download_rows)
+        ingest_csv_to_duckdb(duckdb_path, "browser_downloads", [bd_csv], append=True)
+
     if hive_dir.exists() and any(hive_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Registry hives with RECmd...")
         _, csvs = run_recmd(runner, hive_dir, parsed_dir / "registry")
         ingest_csv_to_duckdb(duckdb_path, "registry_entries", csvs, append=True)
 
+        system_hive = hive_dir / "system_SYSTEM"
+        if system_hive.is_file():
+            _log_progress(f"Partition p{partition_id}: parsing ShimCache with AppCompatCacheParser...")
+            _, shim_csvs = run_appcompatcache_parser(runner, system_hive, parsed_dir / "shimcache")
+            ingest_csv_to_duckdb(duckdb_path, "shimcache_entries", shim_csvs, append=True)
+
+        _log_progress(f"Partition p{partition_id}: parsing ShellBags with SBECmd...")
+        _, sbe_csvs = run_sbecmd(runner, hive_dir, parsed_dir / "shellbags")
+        ingest_csv_to_duckdb(duckdb_path, "shellbag_entries", sbe_csvs, append=True)
+
     if lnk_dir.exists() and any(lnk_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing LNK files with LECmd...")
         _, csvs = run_lecmd(runner, lnk_dir, parsed_dir / "lnk")
         ingest_csv_to_duckdb(duckdb_path, "lnk_entries", csvs, append=True)
+
+    if jumplist_dir.exists() and any(jumplist_dir.iterdir()):
+        _log_progress(f"Partition p{partition_id}: parsing Jump Lists with JLECmd...")
+        _, jl_csvs = run_jlecmd(runner, jumplist_dir, parsed_dir / "jumplists")
+        ingest_csv_to_duckdb(duckdb_path, "jumplist_entries", jl_csvs, append=True)
 
     # 5. Extract Amcache.hve
     _, appcompat_dir = _resolve_dir_inode(
@@ -405,6 +661,66 @@ def _process_ntfs_partition(
         timeline_csvs = [p for p in csvs if "timeline" in p.name.lower()]
         ingest_csv_to_duckdb(duckdb_path, "prefetch_entries", main_csvs, append=True)
         ingest_csv_to_duckdb(duckdb_path, "prefetch_timeline", timeline_csvs, append=True)
+
+    # 8. Extract Recycle Bin $I* metadata files
+    rb_dir = part_extract_dir / "recycle_bin"
+    _, rb_sids = _resolve_dir_inode(runner, image_path, start_sector, ["$Recycle.Bin"])
+    for sid_entry in rb_sids:
+        if sid_entry.deleted or not sid_entry.is_dir or sid_entry.name in {".", ".."}:
+            continue
+        _, sid_files = list_directory(runner, image_path, start_sector, inode=sid_entry.inode)
+        for rf in sid_files:
+            if not rf.deleted and not rf.is_dir and rf.name.startswith("$I"):
+                _extract_and_record(
+                    conn,
+                    runner,
+                    case_id,
+                    partition_id,
+                    image_path,
+                    start_sector,
+                    rf.inode,
+                    f"/$Recycle.Bin/{sid_entry.name}/{rf.name}",
+                    rb_dir / f"{_safe_filename(sid_entry.name)}_{_safe_filename(rf.name)}",
+                )
+    if rb_dir.exists() and any(rb_dir.iterdir()):
+        _log_progress(f"Partition p{partition_id}: parsing Recycle Bin with RBCmd...")
+        _, rb_csvs = run_rbcmd(runner, rb_dir, parsed_dir / "recycle_bin")
+        ingest_csv_to_duckdb(duckdb_path, "recycle_bin_entries", rb_csvs, append=True)
+
+    # 9. Extract SRUM (SRUDB.dat)
+    _, sru_entries = _resolve_dir_inode(
+        runner, image_path, start_sector, ["Windows", "System32", "sru"]
+    )
+    srudb = _find_entry(sru_entries, "srudb.dat", require_dir=False)
+    if srudb:
+        sru_dest = part_extract_dir / "srum" / "SRUDB.dat"
+        if _extract_and_record(
+            conn,
+            runner,
+            case_id,
+            partition_id,
+            image_path,
+            start_sector,
+            srudb.inode,
+            "/Windows/System32/sru/SRUDB.dat",
+            sru_dest,
+        ):
+            _log_progress(f"Partition p{partition_id}: parsing SRUM database with SrumECmd...")
+            software_hive = hive_dir / "system_SOFTWARE"
+            _, srum_csvs = run_srumecmd(
+                runner,
+                sru_dest,
+                parsed_dir / "srum",
+                software_hive=software_hive if software_hive.is_file() else None,
+            )
+            for csv_file in srum_csvs:
+                lname = csv_file.name.lower()
+                if "appresourceuse" in lname:
+                    ingest_csv_to_duckdb(duckdb_path, "srum_app_usage", [csv_file], append=True)
+                elif "networkusage" in lname:
+                    ingest_csv_to_duckdb(duckdb_path, "srum_network_usage", [csv_file], append=True)
+                elif "networkconnection" in lname:
+                    ingest_csv_to_duckdb(duckdb_path, "srum_network_connections", [csv_file], append=True)
 
 
 def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:

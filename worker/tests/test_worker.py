@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from dfworker.db import (
     list_duckdb_tables,
     query_duckdb_readonly,
 )
-from dfworker.intake import bodyfile_to_csv
+from dfworker.intake import bodyfile_to_csv, parse_browser_history_db
 from dfworker.tools import detect_fs_type, parse_fls_lines, parse_mmls_output
 
 
@@ -204,3 +205,34 @@ def test_filesystem_entries_preserves_ntfs_string_inodes_after_fat32(tmp_path: P
         [1, "/EFI", "5"],
         [3, "/Program Files (x68)/test.jpg", "116440-128-1"],
     ]
+
+
+def test_parse_browser_history_db_chromium(tmp_path: Path) -> None:
+    db_path = tmp_path / "History"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, typed_count INTEGER, last_visit_time INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE downloads (id INTEGER PRIMARY KEY, target_path TEXT, tab_url TEXT, referrer TEXT, total_bytes INTEGER, received_bytes INTEGER, start_time INTEGER, end_time INTEGER)"
+    )
+    # 2023-08-18T03:00:00Z in WebKit microseconds: 13336801200000000
+    webkit_ts = 13336801200000000
+    conn.execute(
+        "INSERT INTO urls VALUES (1, 'https://example.com/upload', 'Upload Page', 3, 1, ?)",
+        (webkit_ts,),
+    )
+    conn.execute(
+        "INSERT INTO downloads VALUES (1, 'C:\\Users\\craig\\Downloads\\file.zip', 'https://example.com/dl', '', 4096, 4096, ?, ?)",
+        (webkit_ts, webkit_ts),
+    )
+    conn.commit()
+    conn.close()
+
+    h_rows, d_rows = parse_browser_history_db(db_path, "Chrome", "craig")
+    assert len(h_rows) == 1
+    assert h_rows[0][0:4] == ["Chrome", "craig", "https://example.com/upload", "Upload Page"]
+    assert h_rows[0][6].startswith("2023-08-18T")
+    assert len(d_rows) == 1
+    assert d_rows[0][2] == "C:\\Users\\craig\\Downloads\\file.zip"
+    assert d_rows[0][5] == 4096

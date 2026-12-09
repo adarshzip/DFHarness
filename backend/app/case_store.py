@@ -14,6 +14,7 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import duckdb
 from PIL import Image
@@ -533,6 +534,78 @@ class CaseStore:
             )
             overview["audit_id"] = audit_id
             return overview
+        finally:
+            s_conn.close()
+
+    def query_extracted_sqlite(
+        self,
+        case_name: str,
+        extracted_file_id: int,
+        sql: str,
+        limit: int = 100,
+        initiator: str = "agent",
+    ) -> dict[str, Any]:
+        """Run a read-only SQL query against an extracted SQLite database file."""
+        if limit < 1 or limit > 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        stripped = sql.strip().rstrip(";")
+        if not stripped:
+            raise ValueError("SQL query cannot be empty")
+        if ";" in stripped:
+            raise ValueError("Multiple SQL statements are not allowed")
+        first_kw = stripped.split(None, 1)[0].upper()
+        if first_kw not in {"SELECT", "WITH", "PRAGMA", "EXPLAIN"}:
+            raise ValueError(f"Read-only queries only; rejected statement starting with {first_kw}")
+
+        case_dir, s_conn = self._open_sqlite(case_name)
+        started = time.monotonic()
+        try:
+            case_info = self._get_case_row(s_conn)
+            row = s_conn.execute(
+                "SELECT * FROM extracted_files WHERE id = ? AND case_id = ?",
+                (extracted_file_id, case_info["id"]),
+            ).fetchone()
+            if row is None:
+                raise FileNotFoundError(f"extracted_file_id {extracted_file_id} not found")
+
+            host_path = self._resolve_extracted_host_path(case_dir, row["local_path"])
+            if not host_path.is_file():
+                raise FileNotFoundError(f"Extracted file missing on disk: {host_path}")
+
+            uri = f"file:{quote(str(host_path))}?mode=ro&immutable=1"
+            ext_conn = sqlite3.connect(uri, uri=True)
+            try:
+                cursor = ext_conn.execute(stripped)
+                columns = [desc[0] for desc in (cursor.description or [])]
+                fetched = cursor.fetchmany(limit + 1)
+                truncated = len(fetched) > limit
+                rows = [[_serialize_value(cell) for cell in r] for r in fetched[:limit]]
+            finally:
+                ext_conn.close()
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            payload: dict[str, Any] = {
+                "extracted_file_id": extracted_file_id,
+                "original_path": row["original_path"],
+                "columns": columns,
+                "rows": rows,
+                "row_count": len(rows),
+                "truncated": truncated,
+            }
+            audit_id = self._log_audit(
+                s_conn,
+                case_id=case_info["id"],
+                initiator=initiator,
+                tool_name="query_extracted_sqlite",
+                command_line=f"sqlite[ro,id={extracted_file_id}]: {stripped} (limit={limit})",
+                args_obj={"extracted_file_id": extracted_file_id, "sql": stripped, "limit": limit},
+                exit_code=0,
+                output_bytes=json.dumps(payload).encode("utf-8"),
+                duration_ms=duration_ms,
+                output_path=row["local_path"],
+            )
+            payload["audit_id"] = audit_id
+            return payload
         finally:
             s_conn.close()
 
