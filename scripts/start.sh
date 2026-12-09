@@ -69,7 +69,7 @@ trap cleanup INT TERM EXIT
 
 (
   cd "$BACKEND_DIR"
-  exec "$BACKEND_DIR/.venv/bin/uvicorn" app.main:app --host 127.0.0.1 --port 8000
+  exec "$BACKEND_DIR/.venv/bin/uvicorn" app.main:app --host 127.0.0.1 --port 8000 --reload
 ) &
 BACKEND_PID=$!
 
