@@ -248,6 +248,7 @@ export async function streamChat(
       model: modelConfig.model,
       api_key: modelConfig.apiKey || null,
       base_url: modelConfig.baseUrl || null,
+      max_steps: modelConfig.maxSteps ?? 50,
     }),
   });
 

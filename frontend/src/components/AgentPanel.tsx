@@ -143,7 +143,7 @@ export function AgentPanel({
     setStopping(false);
     setPendingUserText(trimmed);
     setLiveItems([]);
-    setStepInfo({ step: 1, maxSteps: 12, phase: "starting..." });
+    setStepInfo({ step: 1, maxSteps: modelConfig.maxSteps ?? 50, phase: "starting..." });
     setTokenUsage({ input: 0, output: 0 });
 
     try {
@@ -195,7 +195,7 @@ export function AgentPanel({
           setStepInfo((prev) =>
             prev
               ? { ...prev, phase: `running ${event.name}...` }
-              : { step: event.step || 1, maxSteps: 12, phase: `running ${event.name}...` }
+              : { step: event.step || 1, maxSteps: modelConfig.maxSteps ?? 50, phase: `running ${event.name}...` }
           );
           setLiveItems((prev) => [
             ...prev,

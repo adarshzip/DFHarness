@@ -108,7 +108,7 @@ class ChatRequest(BaseModel):
     model: str = "gpt-4o"
     api_key: str | None = None
     base_url: str | None = None
-    max_steps: int = Field(default=12, ge=1, le=30)
+    max_steps: int = Field(default=50, ge=1, le=200)
 
 
 def _handle_error(exc: Exception) -> HTTPException:

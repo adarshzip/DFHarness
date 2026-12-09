@@ -39,7 +39,6 @@ export function EvidenceTree({
   );
   const [breadcrumbs, setBreadcrumbs] = useState<Crumb[]>([{ label: "/" }]);
   const [entries, setEntries] = useState<FlsEntry[]>([]);
-  const [dirAuditId, setDirAuditId] = useState<number | null>(null);
   const [dirLoading, setDirLoading] = useState(false);
   const [dirError, setDirError] = useState<string | null>(null);
 
@@ -73,7 +72,6 @@ export function EvidenceTree({
       .then((res) => {
         if (cancelled) return;
         setEntries(res.entries);
-        setDirAuditId(res.audit_id);
         onAuditRecorded();
       })
       .catch((err) => {
@@ -134,15 +132,6 @@ export function EvidenceTree({
             <HardDrive size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} />
             Partitions &amp; Filesystem Browser
           </span>
-          {dirAuditId !== null && (
-            <button
-              type="button"
-              className="audit-chip"
-              onClick={() => onSelectAuditId(dirAuditId)}
-            >
-              audit #{dirAuditId}
-            </button>
-          )}
         </div>
 
         {partitions.length === 0 ? (
@@ -259,15 +248,6 @@ export function EvidenceTree({
               <span className="panel-title">
                 Inode Metadata {istatTarget ? `(${istatTarget})` : ""}
               </span>
-              {istatResult && (
-                <button
-                  type="button"
-                  className="audit-chip"
-                  onClick={() => onSelectAuditId(istatResult.audit_id)}
-                >
-                  audit #{istatResult.audit_id}
-                </button>
-              )}
             </div>
             {istatLoading ? (
               <p className="muted">Running istat...</p>
@@ -343,15 +323,6 @@ export function EvidenceTree({
               <span className="panel-title">
                 File Viewer {inspectResult ? `(${inspectResult.original_path})` : ""}
               </span>
-              {inspectResult && (
-                <button
-                  type="button"
-                  className="audit-chip"
-                  onClick={() => onSelectAuditId(inspectResult.audit_id)}
-                >
-                  audit #{inspectResult.audit_id}
-                </button>
-              )}
             </div>
 
             {selectedFileId !== null && (

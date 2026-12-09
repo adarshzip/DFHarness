@@ -41,6 +41,7 @@ export function ModelSettingsModal({
   );
   const [apiKey, setApiKey] = useState(config.apiKey);
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
+  const [maxSteps, setMaxSteps] = useState<number>(config.maxSteps ?? 50);
   const [fetching, setFetching] = useState(false);
   const [fetchInfo, setFetchInfo] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -93,6 +94,7 @@ export function ModelSettingsModal({
       model: resolvedModel,
       apiKey: apiKey.trim(),
       baseUrl: baseUrl.trim(),
+      maxSteps,
     });
     onClose();
   }
@@ -208,6 +210,20 @@ export function ModelSettingsModal({
               />
             </div>
           )}
+          <div className="form-field">
+            <label htmlFor="model-max-steps">Max Agent Steps per Turn</label>
+            <select
+              id="model-max-steps"
+              className="select mono"
+              value={maxSteps}
+              onChange={(e) => setMaxSteps(Number(e.target.value))}
+            >
+              <option value={25}>25 steps</option>
+              <option value={50}>50 steps (default)</option>
+              <option value={100}>100 steps</option>
+              <option value={200}>200 steps</option>
+            </select>
+          </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="btn" onClick={onClose}>
               Cancel

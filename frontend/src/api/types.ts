@@ -165,6 +165,7 @@ export interface ModelConfig {
   model: string;
   apiKey: string;
   baseUrl: string;
+  maxSteps?: number;
 }
 
 export interface ProviderStatus {

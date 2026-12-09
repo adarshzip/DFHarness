@@ -21,7 +21,7 @@ def run_agent_turn(
     provider: LLMProvider,
     store: CaseStore,
     bridge: WorkerBridge,
-    max_steps: int = 12,
+    max_steps: int = 50,
     control: RunControl | None = None,
 ) -> Generator[dict[str, Any], None, dict[str, Any]]:
     """Run one user turn through the tool-calling loop, yielding progress events."""

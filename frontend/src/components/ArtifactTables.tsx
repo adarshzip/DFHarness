@@ -15,14 +15,12 @@ import type { QueryResult } from "../api/types";
 interface ArtifactTablesProps {
   caseName: string;
   artifactTables: Record<string, number>;
-  onSelectAuditId: (auditId: number) => void;
   onAuditRecorded: () => void;
 }
 
 export function ArtifactTables({
   caseName,
   artifactTables,
-  onSelectAuditId,
   onAuditRecorded,
 }: ArtifactTablesProps) {
   const tableNames = Object.keys(artifactTables);
@@ -112,15 +110,6 @@ export function ArtifactTables({
       <div className="panel-card">
         <div className="panel-header">
           <span className="panel-title">Indexed Artifact Tables (Read-Only DuckDB)</span>
-          {result && (
-            <button
-              type="button"
-              className="audit-chip"
-              onClick={() => onSelectAuditId(result.audit_id)}
-            >
-              audit #{result.audit_id}
-            </button>
-          )}
         </div>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>

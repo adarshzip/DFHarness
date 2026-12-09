@@ -45,6 +45,7 @@ function loadInitialModelConfig(): ModelConfig {
     model: "gpt-4o",
     apiKey: "",
     baseUrl: "",
+    maxSteps: 50,
   };
 }
 
@@ -311,7 +312,6 @@ export function App() {
                 <ArtifactTables
                   caseName={activeCaseName}
                   artifactTables={summary.artifact_tables}
-                  onSelectAuditId={handleJumpToAudit}
                   onAuditRecorded={() => {
                     void getAuditLog(activeCaseName, 500, 0).then(setAuditEntries);
                   }}
