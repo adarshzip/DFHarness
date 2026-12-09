@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Generator
 from typing import Any
 
@@ -34,16 +35,27 @@ def run_agent_turn(
 
     toolkit = AgentToolkit(case_name=case_name, store=store, bridge=bridge)
     recorded_tool_trace: list[dict[str, Any]] = []
+    reasoning_trace: list[dict[str, Any]] = []
     final_content = ""
     steps_taken = 0
 
     for step in range(1, max_steps + 1):
         steps_taken = step
+        yield {"type": "step_start", "step": step, "max_steps": max_steps}
         response = provider.complete(FORENSIC_SYSTEM_PROMPT, conversation, AGENT_TOOLS)
+
+        if response.usage:
+            yield {"type": "usage", "step": step, "usage": response.usage}
+        if response.reasoning:
+            reasoning_trace.append({"step": step, "content": response.reasoning})
+            yield {"type": "reasoning", "step": step, "content": response.reasoning}
 
         if not response.tool_calls:
             final_content = response.content
             break
+
+        if response.content:
+            yield {"type": "rationale", "step": step, "content": response.content}
 
         assistant_tool_calls = [
             {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
@@ -54,36 +66,49 @@ def run_agent_turn(
                 "role": "assistant",
                 "content": response.content,
                 "tool_calls": assistant_tool_calls,
+                "raw_thinking_blocks": response.raw_thinking_blocks,
             }
         )
 
-        for tc in response.tool_calls:
+        for tc_idx, tc in enumerate(response.tool_calls):
             yield {
                 "type": "tool_call",
+                "step": step,
                 "id": tc.id,
                 "name": tc.name,
                 "arguments": tc.arguments,
             }
+            started = time.monotonic()
             try:
                 result = toolkit.execute(tc.name, tc.arguments)
             except Exception as exc:
                 result = {"error": str(exc)}
+            duration_ms = int((time.monotonic() - started) * 1000)
 
             audit_id = result.get("audit_id") if isinstance(result, dict) else None
-            trace_entry = {
+            trace_entry: dict[str, Any] = {
                 "id": tc.id,
+                "step": step,
                 "name": tc.name,
                 "arguments": tc.arguments,
                 "audit_id": audit_id,
+                "duration_ms": duration_ms,
                 "result": result,
             }
+            if tc_idx == 0:
+                if response.reasoning:
+                    trace_entry["step_reasoning"] = response.reasoning
+                if response.content:
+                    trace_entry["step_rationale"] = response.content
             recorded_tool_trace.append(trace_entry)
 
             yield {
                 "type": "tool_result",
+                "step": step,
                 "id": tc.id,
                 "name": tc.name,
                 "audit_id": audit_id,
+                "duration_ms": duration_ms,
                 "result": result,
             }
             conversation.append(
@@ -95,7 +120,13 @@ def run_agent_turn(
                 }
             )
     else:
+        yield {"type": "step_start", "step": max_steps, "max_steps": max_steps}
         summary_resp = provider.complete(FORENSIC_SYSTEM_PROMPT, conversation, [])
+        if summary_resp.usage:
+            yield {"type": "usage", "step": max_steps, "usage": summary_resp.usage}
+        if summary_resp.reasoning:
+            reasoning_trace.append({"step": max_steps, "content": summary_resp.reasoning})
+            yield {"type": "reasoning", "step": max_steps, "content": summary_resp.reasoning}
         final_content = summary_resp.content or (
             f"Stopped after reaching the {max_steps}-step tool limit."
         )
@@ -111,5 +142,6 @@ def run_agent_turn(
     return {
         "message": saved,
         "tool_trace": recorded_tool_trace,
+        "reasoning_trace": reasoning_trace,
         "steps": steps_taken,
     }

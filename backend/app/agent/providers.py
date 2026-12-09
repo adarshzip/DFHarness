@@ -24,6 +24,9 @@ class LLMResponse:
 
     content: str
     tool_calls: list[ToolCall] = field(default_factory=list)
+    reasoning: str = ""
+    usage: dict[str, int] | None = None
+    raw_thinking_blocks: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _format_api_error(exc: Exception) -> str:
@@ -70,10 +73,17 @@ class LLMProvider(ABC):
 class OpenAIProvider(LLMProvider):
     """Adapter for OpenAI and OpenAI-compatible chat completion APIs."""
 
-    def __init__(self, api_key: str, model: str, base_url: str | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str | None = None,
+        enable_gemini_thoughts: bool = False,
+    ) -> None:
         from openai import OpenAI
 
         self.model = model
+        self.enable_gemini_thoughts = enable_gemini_thoughts
         self.client = OpenAI(api_key=api_key, base_url=base_url)
 
     def complete(
@@ -125,28 +135,76 @@ class OpenAIProvider(LLMProvider):
                 }
                 for t in tools
             ]
+        if self.enable_gemini_thoughts:
+            kwargs["extra_body"] = {"google": {"thinking_config": {"include_thoughts": True}}}
 
         try:
             resp = self.client.chat.completions.create(**kwargs)
         except Exception as exc:
-            raise RuntimeError(_format_api_error(exc)) from exc
+            formatted = _format_api_error(exc)
+            if (
+                self.enable_gemini_thoughts
+                and "extra_body" in kwargs
+                and ("thinking" in formatted.lower() or "extra_body" in formatted.lower())
+            ):
+                kwargs.pop("extra_body", None)
+                try:
+                    resp = self.client.chat.completions.create(**kwargs)
+                except Exception as retry_exc:
+                    raise RuntimeError(_format_api_error(retry_exc)) from retry_exc
+            else:
+                raise RuntimeError(formatted) from exc
+
         choice = resp.choices[0].message
+        extra = getattr(choice, "model_extra", None) or {}
+        reasoning_text = (
+            getattr(choice, "reasoning_content", None)
+            or getattr(choice, "reasoning", None)
+            or extra.get("reasoning_content")
+            or extra.get("reasoning")
+            or extra.get("thought")
+            or ""
+        )
+        raw_usage = getattr(resp, "usage", None)
+        usage = (
+            {
+                "input_tokens": int(getattr(raw_usage, "prompt_tokens", 0) or 0),
+                "output_tokens": int(getattr(raw_usage, "completion_tokens", 0) or 0),
+            }
+            if raw_usage is not None
+            else None
+        )
+
         parsed_calls: list[ToolCall] = []
         for tc in choice.tool_calls or []:
             raw_args = tc.function.arguments or "{}"
             args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
             parsed_calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args))
-        return LLMResponse(content=choice.content or "", tool_calls=parsed_calls)
+        return LLMResponse(
+            content=choice.content or "",
+            tool_calls=parsed_calls,
+            reasoning=str(reasoning_text) if reasoning_text else "",
+            usage=usage,
+        )
 
 
 class AnthropicProvider(LLMProvider):
     """Adapter for Anthropic Messages API."""
 
-    def __init__(self, api_key: str, model: str, max_tokens: int = 4096) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        max_tokens: int = 6144,
+        enable_thinking: bool = True,
+        thinking_budget: int = 2048,
+    ) -> None:
         from anthropic import Anthropic
 
         self.model = model
         self.max_tokens = max_tokens
+        self.enable_thinking = enable_thinking
+        self.thinking_budget = thinking_budget
         self.client = Anthropic(api_key=api_key)
 
     def complete(
@@ -181,6 +239,8 @@ class AnthropicProvider(LLMProvider):
                 anth_messages.append({"role": "user", "content": msg["content"]})
             elif role == "assistant":
                 blocks: list[dict[str, Any]] = []
+                for tb in msg.get("raw_thinking_blocks") or []:
+                    blocks.append(tb)
                 if msg.get("content"):
                     blocks.append({"type": "text", "text": msg["content"]})
                 for tc in msg.get("tool_calls") or []:
@@ -212,21 +272,68 @@ class AnthropicProvider(LLMProvider):
                 }
                 for t in tools
             ]
+        if self.enable_thinking and self.max_tokens > self.thinking_budget:
+            kwargs["thinking"] = {"type": "enabled", "budget_tokens": self.thinking_budget}
 
         try:
             resp = self.client.messages.create(**kwargs)
         except Exception as exc:
-            raise RuntimeError(_format_api_error(exc)) from exc
+            formatted = _format_api_error(exc)
+            if "thinking" in kwargs and "thinking" in formatted.lower():
+                kwargs.pop("thinking", None)
+                try:
+                    resp = self.client.messages.create(**kwargs)
+                except Exception as retry_exc:
+                    raise RuntimeError(_format_api_error(retry_exc)) from retry_exc
+            else:
+                raise RuntimeError(formatted) from exc
+
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        raw_thinking_blocks: list[dict[str, Any]] = []
         parsed_calls: list[ToolCall] = []
         for block in resp.content:
-            if block.type == "text":
+            if block.type == "thinking":
+                thinking_txt = getattr(block, "thinking", "") or ""
+                if thinking_txt:
+                    reasoning_parts.append(thinking_txt)
+                raw_thinking_blocks.append(
+                    {
+                        "type": "thinking",
+                        "thinking": thinking_txt,
+                        "signature": getattr(block, "signature", ""),
+                    }
+                )
+            elif block.type == "redacted_thinking":
+                raw_thinking_blocks.append(
+                    {
+                        "type": "redacted_thinking",
+                        "data": getattr(block, "data", ""),
+                    }
+                )
+            elif block.type == "text":
                 text_parts.append(block.text)
             elif block.type == "tool_use":
                 parsed_calls.append(
                     ToolCall(id=block.id, name=block.name, arguments=dict(block.input))
                 )
-        return LLMResponse(content="\n".join(text_parts), tool_calls=parsed_calls)
+
+        raw_usage = getattr(resp, "usage", None)
+        usage = (
+            {
+                "input_tokens": int(getattr(raw_usage, "input_tokens", 0) or 0),
+                "output_tokens": int(getattr(raw_usage, "output_tokens", 0) or 0),
+            }
+            if raw_usage is not None
+            else None
+        )
+        return LLMResponse(
+            content="\n".join(text_parts),
+            tool_calls=parsed_calls,
+            reasoning="\n".join(reasoning_parts),
+            usage=usage,
+            raw_thinking_blocks=raw_thinking_blocks,
+        )
 
 
 class MockProvider(LLMProvider):
@@ -273,7 +380,12 @@ def build_provider(
         if not resolved_key:
             raise ValueError("Gemini API key is required (pass api_key or set GEMINI_API_KEY)")
         resolved_base = base_url or "https://generativelanguage.googleapis.com/v1beta/openai/"
-        return OpenAIProvider(api_key=resolved_key, model=model, base_url=resolved_base)
+        return OpenAIProvider(
+            api_key=resolved_key,
+            model=model,
+            base_url=resolved_base,
+            enable_gemini_thoughts=True,
+        )
 
     if name == "anthropic":
         resolved_key = api_key or os.environ.get("ANTHROPIC_API_KEY")

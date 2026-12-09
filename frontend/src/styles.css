@@ -428,6 +428,55 @@ table.data-table tr.row-highlight td {
   font-size: 11px;
 }
 
+.tool-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.reasoning-box {
+  margin-top: 6px;
+  border: 1px dashed var(--border);
+  border-radius: 5px;
+  background: rgba(13, 17, 23, 0.7);
+  padding: 5px 8px;
+}
+
+.reasoning-box summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rationale-text {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-left: 2px solid var(--accent);
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.live-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  font-size: 11px;
+  font-family: var(--mono);
+  color: #93c5fd;
+  margin-bottom: 6px;
+}
+
 .agent-composer {
   border-top: 1px solid var(--border);
   padding: 10px 12px;

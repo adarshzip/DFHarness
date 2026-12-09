@@ -236,10 +236,15 @@ def test_agent_sse_stream_route(seeded_env: Path) -> None:
     mock_provider = MockProvider(
         [
             LLMResponse(
-                content="",
+                content="Checking case partitions and indexed tables first.",
+                reasoning="Start by inspecting available DuckDB tables.",
+                usage={"input_tokens": 120, "output_tokens": 35},
                 tool_calls=[ToolCall(id="tc1", name="get_case_summary", arguments={})],
             ),
-            LLMResponse(content="Case summary checked."),
+            LLMResponse(
+                content="Case summary checked.",
+                usage={"input_tokens": 200, "output_tokens": 20},
+            ),
         ]
     )
     app.state.provider_factory = lambda _req: mock_provider
@@ -255,7 +260,22 @@ def test_agent_sse_stream_route(seeded_env: Path) -> None:
 
     events = [json.loads(line[len("data: ") :]) for line in raw_lines]
     event_types = [e["type"] for e in events]
-    assert event_types == ["tool_call", "tool_result", "assistant_message", "done"]
+    assert event_types == [
+        "step_start",
+        "usage",
+        "reasoning",
+        "rationale",
+        "tool_call",
+        "tool_result",
+        "step_start",
+        "usage",
+        "assistant_message",
+        "done",
+    ]
+    messages = client.get("/api/cases/demo_case/messages").json()["messages"]
+    assert messages[-1]["tool_calls"][0]["step_reasoning"] == "Start by inspecting available DuckDB tables."
+    assert messages[-1]["tool_calls"][0]["step_rationale"] == "Checking case partitions and indexed tables first."
+    assert isinstance(messages[-1]["tool_calls"][0]["duration_ms"], int)
 
 
 def test_export_endpoints_and_filtering(seeded_env: Path) -> None:

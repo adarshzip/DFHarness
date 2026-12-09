@@ -17,11 +17,54 @@ interface AgentPanelProps {
   onOpenSettings: () => void;
 }
 
+type LiveTimelineItem =
+  | { kind: "reasoning"; key: string; step: number; content: string }
+  | { kind: "rationale"; key: string; step: number; content: string }
+  | { kind: "tool"; key: string; entry: ToolTraceEntry };
+
 const QUICK_PROMPTS = [
   "Summarize the case partitions and indexed artifact tables.",
   "Check Prefetch and LNK entries for recent program execution.",
   "Inspect Registry persistence keys in Run and Services.",
 ];
+
+function summarizeToolCall(tc: ToolTraceEntry): string {
+  const args = tc.arguments || {};
+  const res = tc.result || {};
+  let argText = "";
+
+  if (tc.name === "query_artifacts" && typeof args.sql === "string") {
+    argText = args.sql.replace(/\s+/g, " ").trim();
+  } else if (tc.name === "query_registry_key") {
+    argText = `${String(args.hive_rel_path || "")} :: ${String(args.key_path || "")}`;
+  } else if (
+    (tc.name === "list_directory" || tc.name === "get_inode_metadata" || tc.name === "extract_file") &&
+    args.partition_id !== undefined
+  ) {
+    argText = `p${String(args.partition_id)}${args.inode ? ` inode ${String(args.inode)}` : ""}`;
+  } else if (tc.name === "inspect_extracted_file") {
+    argText = `file #${String(args.extracted_file_id)} (${String(args.mode || "text")})`;
+  } else if (tc.name === "create_finding" && typeof args.title === "string") {
+    argText = args.title;
+  }
+
+  let outcome = "";
+  if (res.status === "running") {
+    outcome = "running...";
+  } else if (typeof res.error === "string") {
+    outcome = `error: ${res.error}`;
+  } else if (typeof res.row_count === "number") {
+    outcome = `${res.row_count} row(s)`;
+  } else if (Array.isArray(res.entries)) {
+    outcome = `${res.entries.length} entries`;
+  } else if (Array.isArray(res.rows)) {
+    outcome = `${res.rows.length} row(s)`;
+  } else if (typeof res.bytes_read === "number") {
+    outcome = `${res.bytes_read} B`;
+  }
+
+  return [argText, outcome].filter(Boolean).join(" | ");
+}
 
 export function AgentPanel({
   caseName,
@@ -34,21 +77,30 @@ export function AgentPanel({
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
-  const [liveTrace, setLiveTrace] = useState<ToolTraceEntry[]>([]);
+  const [liveItems, setLiveItems] = useState<LiveTimelineItem[]>([]);
+  const [stepInfo, setStepInfo] = useState<{ step: number; maxSteps: number; phase: string } | null>(
+    null
+  );
+  const [tokenUsage, setTokenUsage] = useState<{ input: number; output: number }>({
+    input: 0,
+    output: 0,
+  });
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setError(null);
-    setLiveTrace([]);
+    setLiveItems([]);
     setPendingUserText(null);
+    setStepInfo(null);
+    setTokenUsage({ input: 0, output: 0 });
   }, [caseName]);
 
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages, liveTrace, pendingUserText]);
+  }, [messages, liveItems, pendingUserText, stepInfo]);
 
   async function sendPrompt(promptText: string) {
     const trimmed = promptText.trim();
@@ -57,26 +109,77 @@ export function AgentPanel({
     setError(null);
     setStreaming(true);
     setPendingUserText(trimmed);
-    setLiveTrace([]);
+    setLiveItems([]);
+    setStepInfo({ step: 1, maxSteps: 12, phase: "starting..." });
+    setTokenUsage({ input: 0, output: 0 });
 
     try {
       await streamChat(caseName, trimmed, modelConfig, (event: StreamEvent) => {
-        if (event.type === "tool_call") {
-          setLiveTrace((prev) => [
+        if (event.type === "step_start") {
+          setStepInfo({
+            step: event.step,
+            maxSteps: event.max_steps,
+            phase: "querying model...",
+          });
+        } else if (event.type === "usage") {
+          setTokenUsage((prev) => ({
+            input: prev.input + event.usage.input_tokens,
+            output: prev.output + event.usage.output_tokens,
+          }));
+        } else if (event.type === "reasoning") {
+          setLiveItems((prev) => [
             ...prev,
             {
-              id: event.id,
-              name: event.name,
-              arguments: event.arguments,
-              audit_id: null,
-              result: { status: "running" },
+              kind: "reasoning",
+              key: `r-${event.step}-${prev.length}`,
+              step: event.step,
+              content: event.content,
+            },
+          ]);
+        } else if (event.type === "rationale") {
+          setLiveItems((prev) => [
+            ...prev,
+            {
+              kind: "rationale",
+              key: `rat-${event.step}-${prev.length}`,
+              step: event.step,
+              content: event.content,
+            },
+          ]);
+        } else if (event.type === "tool_call") {
+          setStepInfo((prev) =>
+            prev
+              ? { ...prev, phase: `running ${event.name}...` }
+              : { step: event.step || 1, maxSteps: 12, phase: `running ${event.name}...` }
+          );
+          setLiveItems((prev) => [
+            ...prev,
+            {
+              kind: "tool",
+              key: `t-${event.id}`,
+              entry: {
+                id: event.id,
+                step: event.step,
+                name: event.name,
+                arguments: event.arguments,
+                audit_id: null,
+                result: { status: "running" },
+              },
             },
           ]);
         } else if (event.type === "tool_result") {
-          setLiveTrace((prev) =>
+          setLiveItems((prev) =>
             prev.map((item) =>
-              item.id === event.id
-                ? { ...item, audit_id: event.audit_id, result: event.result }
+              item.kind === "tool" && item.entry.id === event.id
+                ? {
+                    ...item,
+                    entry: {
+                      ...item.entry,
+                      audit_id: event.audit_id,
+                      duration_ms: event.duration_ms,
+                      result: event.result,
+                    },
+                  }
                 : item
             )
           );
@@ -84,7 +187,8 @@ export function AgentPanel({
           setError(event.detail);
         } else if (event.type === "done") {
           setPendingUserText(null);
-          setLiveTrace([]);
+          setLiveItems([]);
+          setStepInfo(null);
           onTurnComplete();
         }
       });
@@ -100,29 +204,63 @@ export function AgentPanel({
     void sendPrompt(input);
   }
 
-  function renderToolTrace(trace: ToolTraceEntry[]) {
-    if (!trace.length) return null;
-    return trace.map((tc) => (
+  function renderToolCard(tc: ToolTraceEntry) {
+    const preview = summarizeToolCall(tc);
+    return (
       <details key={tc.id} className="tool-card">
         <summary>
-          <span className="mono">{tc.name}</span>
-          {tc.audit_id !== undefined && tc.audit_id !== null && (
-            <button
-              type="button"
-              className="audit-chip"
-              onClick={(e) => {
-                e.preventDefault();
-                onSelectAuditId(tc.audit_id!);
-              }}
-            >
-              audit #{tc.audit_id}
-            </button>
+          <span className="mono" style={{ fontWeight: 600 }}>
+            {tc.name}
+          </span>
+          {preview && (
+            <span className="tool-preview" title={preview}>
+              {preview}
+            </span>
           )}
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {tc.duration_ms !== undefined && (
+              <span className="muted mono" style={{ fontSize: 10 }}>
+                {tc.duration_ms}ms
+              </span>
+            )}
+            {tc.audit_id !== undefined && tc.audit_id !== null && (
+              <button
+                type="button"
+                className="audit-chip"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onSelectAuditId(tc.audit_id!);
+                }}
+              >
+                audit #{tc.audit_id}
+              </button>
+            )}
+          </span>
         </summary>
         <pre className="pre-box" style={{ marginTop: 6, maxHeight: 160 }}>
           {JSON.stringify({ arguments: tc.arguments, result: tc.result }, null, 2)}
         </pre>
       </details>
+    );
+  }
+
+  function renderSavedTrace(trace: ToolTraceEntry[]) {
+    if (!trace.length) return null;
+    return trace.map((tc) => (
+      <div key={tc.id}>
+        {tc.step_reasoning && (
+          <details className="reasoning-box">
+            <summary className="mono">
+              Step {tc.step ?? "?"} Model Reasoning (not forensic evidence)
+            </summary>
+            <pre className="pre-box" style={{ marginTop: 6, maxHeight: 180 }}>
+              {tc.step_reasoning}
+            </pre>
+          </details>
+        )}
+        {tc.step_rationale && <div className="rationale-text">{tc.step_rationale}</div>}
+        {renderToolCard(tc)}
+      </div>
     ));
   }
 
@@ -170,7 +308,7 @@ export function AgentPanel({
               <span className="mono">{msg.timestamp_utc.slice(0, 19)}Z</span>
             </div>
             <div style={{ whiteSpace: "pre-wrap" }}>{msg.content}</div>
-            {renderToolTrace(msg.tool_calls)}
+            {renderSavedTrace(msg.tool_calls)}
           </div>
         ))}
 
@@ -186,11 +324,38 @@ export function AgentPanel({
 
         {streaming && (
           <div className="msg-bubble assistant">
-            <div className="msg-meta">
-              <span className="mono">assistant</span>
-              <span className="mono">running tools...</span>
+            <div className="live-status-bar">
+              <span>
+                {stepInfo ? `Step ${stepInfo.step}/${stepInfo.maxSteps} | ${stepInfo.phase}` : "Running..."}
+              </span>
+              {(tokenUsage.input > 0 || tokenUsage.output > 0) && (
+                <span>
+                  {tokenUsage.input} in / {tokenUsage.output} out
+                </span>
+              )}
             </div>
-            {renderToolTrace(liveTrace)}
+            {liveItems.map((item) => {
+              if (item.kind === "reasoning") {
+                return (
+                  <details key={item.key} className="reasoning-box" open>
+                    <summary className="mono">
+                      Step {item.step} Model Reasoning (not forensic evidence)
+                    </summary>
+                    <pre className="pre-box" style={{ marginTop: 6, maxHeight: 180 }}>
+                      {item.content}
+                    </pre>
+                  </details>
+                );
+              }
+              if (item.kind === "rationale") {
+                return (
+                  <div key={item.key} className="rationale-text">
+                    {item.content}
+                  </div>
+                );
+              }
+              return renderToolCard(item.entry);
+            })}
           </div>
         )}
 

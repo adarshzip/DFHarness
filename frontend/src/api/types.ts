@@ -117,9 +117,13 @@ export interface IstatResult {
 
 export interface ToolTraceEntry {
   id: string;
+  step?: number;
   name: string;
   arguments: Record<string, unknown>;
   audit_id?: number | null;
+  duration_ms?: number;
+  step_reasoning?: string;
+  step_rationale?: string;
   result: Record<string, unknown>;
 }
 
@@ -133,8 +137,20 @@ export interface ChatMessage {
 }
 
 export type StreamEvent =
-  | { type: "tool_call"; id: string; name: string; arguments: Record<string, unknown> }
-  | { type: "tool_result"; id: string; name: string; audit_id?: number | null; result: Record<string, unknown> }
+  | { type: "step_start"; step: number; max_steps: number }
+  | { type: "usage"; step: number; usage: { input_tokens: number; output_tokens: number } }
+  | { type: "reasoning"; step: number; content: string }
+  | { type: "rationale"; step: number; content: string }
+  | { type: "tool_call"; step?: number; id: string; name: string; arguments: Record<string, unknown> }
+  | {
+      type: "tool_result";
+      step?: number;
+      id: string;
+      name: string;
+      audit_id?: number | null;
+      duration_ms?: number;
+      result: Record<string, unknown>;
+    }
   | { type: "assistant_message"; content: string; message_id: number }
   | { type: "done"; steps: number }
   | { type: "error"; detail: string };
