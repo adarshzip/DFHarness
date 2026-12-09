@@ -1,0 +1,123 @@
+"""Audit logging and cryptographic hashing helpers."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import shlex
+import sqlite3
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format with Z suffix."""
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Compute SHA-256 hex digest of raw bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    """Stream-compute SHA-256 hex digest of a file."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Result of an audited subprocess invocation."""
+
+    audit_id: int
+    exit_code: int
+    stdout: bytes
+    stderr: bytes
+    output_sha256: str
+    duration_ms: int
+
+
+class AuditedRunner:
+    """Runs external forensic binaries and records every invocation in audit_log."""
+
+    def __init__(self, conn: sqlite3.Connection, case_id: str, initiator: str = "intake") -> None:
+        self.conn = conn
+        self.case_id = case_id
+        self.initiator = initiator
+
+    def run(
+        self,
+        tool_name: str,
+        cmd: list[str],
+        output_path: Path | None = None,
+        hash_file: Path | None = None,
+        stdout_to_file: Path | None = None,
+    ) -> CommandResult:
+        """Execute a command and append a row to audit_log.
+
+        If stdout_to_file is set, stdout is streamed directly to that path and hashed.
+        If hash_file is provided and exists after execution, output_sha256 hashes that
+        file; otherwise it hashes stdout.
+        """
+        started = time.monotonic()
+        timestamp_utc = utc_now_iso()
+
+        if stdout_to_file is not None:
+            stdout_to_file.parent.mkdir(parents=True, exist_ok=True)
+            with stdout_to_file.open("wb") as out_fh:
+                proc = subprocess.run(cmd, stdout=out_fh, stderr=subprocess.PIPE, check=False)
+            stdout_bytes = b""
+            stderr_bytes = proc.stderr
+            target_hash_path = hash_file or stdout_to_file
+            output_path = output_path or stdout_to_file
+        else:
+            proc = subprocess.run(cmd, capture_output=True, check=False)
+            stdout_bytes = proc.stdout
+            stderr_bytes = proc.stderr
+            target_hash_path = hash_file
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+
+        if target_hash_path is not None and target_hash_path.is_file():
+            output_sha256 = sha256_file(target_hash_path)
+        else:
+            output_sha256 = sha256_bytes(stdout_bytes)
+
+        cur = self.conn.execute(
+            """
+            INSERT INTO audit_log (
+                case_id, timestamp_utc, initiator, tool_name, command_line,
+                args_json, exit_code, output_sha256, output_path, duration_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self.case_id,
+                timestamp_utc,
+                self.initiator,
+                tool_name,
+                shlex.join(cmd),
+                json.dumps(cmd),
+                proc.returncode,
+                output_sha256,
+                str(output_path) if output_path is not None else None,
+                duration_ms,
+            ),
+        )
+        self.conn.commit()
+        audit_id = int(cur.lastrowid)
+
+        return CommandResult(
+            audit_id=audit_id,
+            exit_code=proc.returncode,
+            stdout=stdout_bytes,
+            stderr=stderr_bytes,
+            output_sha256=output_sha256,
+            duration_ms=duration_ms,
+        )

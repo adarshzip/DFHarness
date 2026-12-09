@@ -1,0 +1,487 @@
+"""Baseline deterministic intake pipeline for disk images."""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import re
+import sqlite3
+import uuid
+from pathlib import Path
+
+from dfworker.audit import AuditedRunner, sha256_file, utc_now_iso
+from dfworker.db import ingest_csv_to_duckdb, init_case_db, list_duckdb_tables
+from dfworker.tools import (
+    FlsEntry,
+    PartitionInfo,
+    discover_partitions,
+    extract_inode,
+    list_bodyfile,
+    list_directory,
+    run_amcache_parser,
+    run_evtxecmd,
+    run_lecmd,
+    run_mftecmd,
+    run_pecmd,
+    run_recmd,
+)
+
+SUPPORTED_FS = {"NTFS", "FAT12", "FAT16", "FAT32", "exFAT"}
+CORE_SYSTEM_HIVES = {"SYSTEM", "SOFTWARE", "SAM", "SECURITY"}
+
+
+def _epoch_to_iso(epoch_str: str) -> str:
+    try:
+        val = int(epoch_str)
+    except ValueError:
+        return ""
+    if val <= 0:
+        return ""
+    return dt.datetime.fromtimestamp(val, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def bodyfile_to_csv(bodyfile_path: Path, csv_path: Path, partition_id: int) -> int:
+    """Convert TSK fls bodyfile output into a structured CSV for DuckDB ingestion."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    row_count = 0
+    with (
+        bodyfile_path.open("r", encoding="utf-8", errors="replace") as src,
+        csv_path.open("w", encoding="utf-8", newline="") as dst,
+    ):
+        writer = csv.writer(dst)
+        writer.writerow(
+            [
+                "partition_id",
+                "md5",
+                "name",
+                "inode",
+                "mode",
+                "uid",
+                "gid",
+                "size_bytes",
+                "atime_utc",
+                "mtime_utc",
+                "ctime_utc",
+                "crtime_utc",
+            ]
+        )
+        for line in src:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            parts = line.split("|")
+            if len(parts) < 11:
+                continue
+            # Handle rare '|' inside filenames by slicing from both ends
+            md5 = parts[0]
+            tail = parts[-9:]
+            name = "|".join(parts[1:-9])
+            inode, mode, uid, gid, size_b, atime, mtime, ctime, crtime = tail
+            writer.writerow(
+                [
+                    partition_id,
+                    md5,
+                    name,
+                    inode,
+                    mode,
+                    uid,
+                    gid,
+                    size_b,
+                    _epoch_to_iso(atime),
+                    _epoch_to_iso(mtime),
+                    _epoch_to_iso(ctime),
+                    _epoch_to_iso(crtime),
+                ]
+            )
+            row_count += 1
+    return row_count
+
+
+def _find_entry(entries: list[FlsEntry], name_lower: str, require_dir: bool | None = None) -> FlsEntry | None:
+    for entry in entries:
+        if entry.deleted:
+            continue
+        if entry.name.lower() != name_lower:
+            continue
+        if require_dir is True and not entry.is_dir:
+            continue
+        if require_dir is False and entry.is_dir:
+            continue
+        return entry
+    return None
+
+
+def _resolve_dir_inode(
+    runner: AuditedRunner,
+    image_path: Path,
+    start_sector: int,
+    segments: list[str],
+) -> tuple[str | None, list[FlsEntry]]:
+    """Traverse NTFS directories case-insensitively using fls."""
+    current_inode: str | None = None
+    entries: list[FlsEntry] = []
+    for idx, seg in enumerate(segments):
+        res, entries = list_directory(runner, image_path, start_sector, inode=current_inode)
+        if res.exit_code != 0:
+            return None, []
+        match = _find_entry(entries, seg.lower(), require_dir=True)
+        if match is None:
+            return None, []
+        current_inode = match.inode
+        if idx == len(segments) - 1:
+            res, entries = list_directory(runner, image_path, start_sector, inode=current_inode)
+            if res.exit_code != 0:
+                return current_inode, []
+            return current_inode, entries
+    return current_inode, entries
+
+
+def _safe_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
+
+
+def _record_extracted(
+    conn: sqlite3.Connection,
+    case_id: str,
+    partition_id: int,
+    inode: str,
+    original_path: str,
+    info: dict,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO extracted_files (
+            case_id, partition_id, inode, original_path,
+            local_path, sha256, size_bytes, file_type, audit_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            case_id,
+            partition_id,
+            inode,
+            original_path,
+            info["local_path"],
+            info["sha256"],
+            info["size_bytes"],
+            info["file_type"],
+            info["audit_id"],
+        ),
+    )
+    conn.commit()
+
+
+def _extract_and_record(
+    conn: sqlite3.Connection,
+    runner: AuditedRunner,
+    case_id: str,
+    partition_id: int,
+    image_path: Path,
+    start_sector: int,
+    inode: str,
+    original_path: str,
+    dest_path: Path,
+) -> bool:
+    info = extract_inode(runner, image_path, start_sector, inode, dest_path)
+    if not info.get("ok"):
+        return False
+    _record_extracted(conn, case_id, partition_id, inode, original_path, info)
+    return True
+
+
+def _process_ntfs_partition(
+    conn: sqlite3.Connection,
+    runner: AuditedRunner,
+    case_id: str,
+    partition_id: int,
+    part: PartitionInfo,
+    image_path: Path,
+    case_dir: Path,
+    duckdb_path: Path,
+) -> None:
+    part_extract_dir = case_dir / "extracted" / f"p{partition_id}"
+    parsed_dir = case_dir / "parsed" / f"p{partition_id}"
+    start_sector = part.start_sector
+
+    _, root_entries = list_directory(runner, image_path, start_sector)
+
+    # 1. Extract and parse $MFT
+    mft_entry = _find_entry(root_entries, "$mft", require_dir=False)
+    mft_inode = mft_entry.inode if mft_entry else "0-128-1"
+    mft_dest = part_extract_dir / "ntfs" / "$MFT"
+    if _extract_and_record(
+        conn, runner, case_id, partition_id, image_path, start_sector, mft_inode, "/$MFT", mft_dest
+    ):
+        _, csvs = run_mftecmd(runner, mft_dest, parsed_dir / "mft")
+        ingest_csv_to_duckdb(duckdb_path, "mft_entries", csvs, append=True)
+
+    # 2. Extract and parse $Extend/$UsnJrnl:$J if present
+    _, extend_entries = _resolve_dir_inode(runner, image_path, start_sector, ["$Extend"])
+    usn_j = _find_entry(extend_entries, "$usnjrnl:$j", require_dir=False)
+    if usn_j:
+        usn_dest = part_extract_dir / "ntfs" / "$UsnJrnl_J"
+        if _extract_and_record(
+            conn,
+            runner,
+            case_id,
+            partition_id,
+            image_path,
+            start_sector,
+            usn_j.inode,
+            "/$Extend/$UsnJrnl:$J",
+            usn_dest,
+        ):
+            _, csvs = run_mftecmd(runner, usn_dest, parsed_dir / "usn")
+            ingest_csv_to_duckdb(duckdb_path, "usn_journal", csvs, append=True)
+
+    # 3. Extract system Registry hives
+    hive_dir = part_extract_dir / "registry"
+    _, config_entries = _resolve_dir_inode(
+        runner, image_path, start_sector, ["Windows", "System32", "config"]
+    )
+    for entry in config_entries:
+        if entry.deleted or entry.is_dir:
+            continue
+        if entry.name.upper() in CORE_SYSTEM_HIVES:
+            _extract_and_record(
+                conn,
+                runner,
+                case_id,
+                partition_id,
+                image_path,
+                start_sector,
+                entry.inode,
+                f"/Windows/System32/config/{entry.name}",
+                hive_dir / f"system_{entry.name}",
+            )
+
+    # 4. Extract per-user hives and LNK files
+    lnk_dir = part_extract_dir / "lnk"
+    _, users_entries = _resolve_dir_inode(runner, image_path, start_sector, ["Users"])
+    for user_entry in users_entries:
+        if user_entry.deleted or not user_entry.is_dir:
+            continue
+        if user_entry.name in {".", ".."}:
+            continue
+        username = _safe_filename(user_entry.name)
+        _, user_root = list_directory(runner, image_path, start_sector, inode=user_entry.inode)
+        ntuser = _find_entry(user_root, "ntuser.dat", require_dir=False)
+        if ntuser:
+            _extract_and_record(
+                conn,
+                runner,
+                case_id,
+                partition_id,
+                image_path,
+                start_sector,
+                ntuser.inode,
+                f"/Users/{user_entry.name}/NTUSER.DAT",
+                hive_dir / f"{username}_NTUSER.DAT",
+            )
+
+        _, usrclass_dir = _resolve_dir_inode(
+            runner,
+            image_path,
+            start_sector,
+            ["Users", user_entry.name, "AppData", "Local", "Microsoft", "Windows"],
+        )
+        usrclass = _find_entry(usrclass_dir, "usrclass.dat", require_dir=False)
+        if usrclass:
+            _extract_and_record(
+                conn,
+                runner,
+                case_id,
+                partition_id,
+                image_path,
+                start_sector,
+                usrclass.inode,
+                f"/Users/{user_entry.name}/AppData/Local/Microsoft/Windows/UsrClass.dat",
+                hive_dir / f"{username}_UsrClass.dat",
+            )
+
+        _, recent_dir = _resolve_dir_inode(
+            runner,
+            image_path,
+            start_sector,
+            ["Users", user_entry.name, "AppData", "Roaming", "Microsoft", "Windows", "Recent"],
+        )
+        for lnk in recent_dir:
+            if not lnk.deleted and not lnk.is_dir and lnk.name.lower().endswith(".lnk"):
+                _extract_and_record(
+                    conn,
+                    runner,
+                    case_id,
+                    partition_id,
+                    image_path,
+                    start_sector,
+                    lnk.inode,
+                    f"/Users/{user_entry.name}/AppData/Roaming/Microsoft/Windows/Recent/{lnk.name}",
+                    lnk_dir / f"{username}_{_safe_filename(lnk.name)}",
+                )
+
+    if hive_dir.exists() and any(hive_dir.iterdir()):
+        _, csvs = run_recmd(runner, hive_dir, parsed_dir / "registry")
+        ingest_csv_to_duckdb(duckdb_path, "registry_entries", csvs, append=True)
+
+    if lnk_dir.exists() and any(lnk_dir.iterdir()):
+        _, csvs = run_lecmd(runner, lnk_dir, parsed_dir / "lnk")
+        ingest_csv_to_duckdb(duckdb_path, "lnk_entries", csvs, append=True)
+
+    # 5. Extract Amcache.hve
+    _, appcompat_dir = _resolve_dir_inode(
+        runner, image_path, start_sector, ["Windows", "AppCompat", "Programs"]
+    )
+    amcache = _find_entry(appcompat_dir, "amcache.hve", require_dir=False)
+    if amcache:
+        amcache_dest = part_extract_dir / "amcache" / "Amcache.hve"
+        if _extract_and_record(
+            conn,
+            runner,
+            case_id,
+            partition_id,
+            image_path,
+            start_sector,
+            amcache.inode,
+            "/Windows/AppCompat/Programs/Amcache.hve",
+            amcache_dest,
+        ):
+            _, csvs = run_amcache_parser(runner, amcache_dest, parsed_dir / "amcache")
+            ingest_csv_to_duckdb(duckdb_path, "amcache_entries", csvs, append=True)
+
+    # 6. Extract Windows Event Logs (.evtx)
+    evtx_dir = part_extract_dir / "evtx"
+    _, logs_entries = _resolve_dir_inode(
+        runner, image_path, start_sector, ["Windows", "System32", "winevt", "Logs"]
+    )
+    for entry in logs_entries:
+        if not entry.deleted and not entry.is_dir and entry.name.lower().endswith(".evtx"):
+            _extract_and_record(
+                conn,
+                runner,
+                case_id,
+                partition_id,
+                image_path,
+                start_sector,
+                entry.inode,
+                f"/Windows/System32/winevt/Logs/{entry.name}",
+                evtx_dir / _safe_filename(entry.name),
+            )
+    if evtx_dir.exists() and any(evtx_dir.iterdir()):
+        _, csvs = run_evtxecmd(runner, evtx_dir, parsed_dir / "evtx")
+        ingest_csv_to_duckdb(duckdb_path, "evtx_records", csvs, append=True)
+
+    # 7. Extract Prefetch (.pf)
+    pf_dir = part_extract_dir / "prefetch"
+    _, pf_entries = _resolve_dir_inode(
+        runner, image_path, start_sector, ["Windows", "Prefetch"]
+    )
+    for entry in pf_entries:
+        if not entry.deleted and not entry.is_dir and entry.name.lower().endswith(".pf"):
+            _extract_and_record(
+                conn,
+                runner,
+                case_id,
+                partition_id,
+                image_path,
+                start_sector,
+                entry.inode,
+                f"/Windows/Prefetch/{entry.name}",
+                pf_dir / _safe_filename(entry.name),
+            )
+    if pf_dir.exists() and any(pf_dir.iterdir()):
+        _, csvs = run_pecmd(runner, pf_dir, parsed_dir / "prefetch")
+        ingest_csv_to_duckdb(duckdb_path, "prefetch_entries", csvs, append=True)
+
+
+def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:
+    """Run deterministic baseline extraction and indexing for a disk image."""
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Disk image not found: {image_path}")
+
+    case_dir.mkdir(parents=True, exist_ok=True)
+    sqlite_path = case_dir / "case.sqlite"
+    duckdb_path = case_dir / "artifacts.duckdb"
+
+    conn = init_case_db(sqlite_path)
+    case_id = str(uuid.uuid4())
+    image_sha256 = sha256_file(image_path)
+    image_size = image_path.stat().st_size
+
+    conn.execute(
+        """
+        INSERT INTO cases (id, name, image_path, image_sha256, image_size_bytes, created_at_utc, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (case_id, case_name, str(image_path), image_sha256, image_size, utc_now_iso(), "ingesting"),
+    )
+    conn.commit()
+
+    runner = AuditedRunner(conn, case_id=case_id, initiator="intake")
+    partitions = discover_partitions(runner, image_path)
+
+    partition_records: list[dict] = []
+    for part in partitions:
+        cur = conn.execute(
+            """
+            INSERT INTO partitions (case_id, slot, start_sector, byte_offset, length_sectors, fs_type, description)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                case_id,
+                part.slot,
+                part.start_sector,
+                part.byte_offset,
+                part.length_sectors,
+                part.fs_type,
+                part.description,
+            ),
+        )
+        conn.commit()
+        partition_id = int(cur.lastrowid)
+        partition_records.append(
+            {
+                "id": partition_id,
+                "slot": part.slot,
+                "start_sector": part.start_sector,
+                "byte_offset": part.byte_offset,
+                "fs_type": part.fs_type,
+                "description": part.description,
+            }
+        )
+
+        if part.fs_type in SUPPORTED_FS:
+            bodyfile_path = case_dir / "parsed" / f"p{partition_id}" / "bodyfile.txt"
+            fs_csv_path = case_dir / "parsed" / f"p{partition_id}" / "filesystem_entries.csv"
+            bf_res = list_bodyfile(runner, image_path, part.start_sector, bodyfile_path)
+            if bf_res.exit_code == 0 and bodyfile_path.exists():
+                if bodyfile_to_csv(bodyfile_path, fs_csv_path, partition_id) > 0:
+                    ingest_csv_to_duckdb(
+                        duckdb_path, "filesystem_entries", [fs_csv_path], append=True
+                    )
+
+        if part.fs_type == "NTFS":
+            _process_ntfs_partition(
+                conn, runner, case_id, partition_id, part, image_path, case_dir, duckdb_path
+            )
+
+    conn.execute("UPDATE cases SET status = 'ready' WHERE id = ?", (case_id,))
+    conn.commit()
+
+    audit_count = conn.execute(
+        "SELECT COUNT(*) FROM audit_log WHERE case_id = ?", (case_id,)
+    ).fetchone()[0]
+    extracted_count = conn.execute(
+        "SELECT COUNT(*) FROM extracted_files WHERE case_id = ?", (case_id,)
+    ).fetchone()[0]
+    conn.close()
+
+    return {
+        "case_id": case_id,
+        "case_name": case_name,
+        "image_path": str(image_path),
+        "image_sha256": image_sha256,
+        "image_size_bytes": image_size,
+        "partitions": partition_records,
+        "artifact_tables": list_duckdb_tables(duckdb_path),
+        "extracted_files_count": extracted_count,
+        "audit_log_count": audit_count,
+    }

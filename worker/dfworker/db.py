@@ -1,0 +1,225 @@
+"""SQLite case database and DuckDB artifact storage helpers."""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import decimal
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+_TABLE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+CASE_SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS cases (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    image_path TEXT NOT NULL,
+    image_sha256 TEXT NOT NULL,
+    image_size_bytes INTEGER NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    status TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS partitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    slot TEXT NOT NULL,
+    start_sector INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    length_sectors INTEGER NOT NULL,
+    fs_type TEXT NOT NULL,
+    description TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    timestamp_utc TEXT NOT NULL,
+    initiator TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    command_line TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    exit_code INTEGER NOT NULL,
+    output_sha256 TEXT NOT NULL,
+    output_path TEXT,
+    duration_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS extracted_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    partition_id INTEGER REFERENCES partitions(id),
+    inode TEXT NOT NULL,
+    original_path TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    file_type TEXT NOT NULL,
+    audit_id INTEGER REFERENCES audit_log(id)
+);
+
+CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    title TEXT NOT NULL,
+    observation TEXT NOT NULL,
+    assessment TEXT NOT NULL,
+    status TEXT NOT NULL,
+    artifact_ref_json TEXT NOT NULL,
+    audit_ids_json TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tool_calls_json TEXT,
+    timestamp_utc TEXT NOT NULL
+);
+"""
+
+
+def init_case_db(sqlite_path: Path) -> sqlite3.Connection:
+    """Create or open case.sqlite and ensure all schema tables exist."""
+    sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(sqlite_path))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(CASE_SCHEMA_SQL)
+    conn.commit()
+    return conn
+
+
+def _csv_has_data_rows(csv_path: Path) -> bool:
+    """Return True if a CSV file contains at least one header and one data row."""
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return False
+    with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        first_row = next(reader, None)
+        return header is not None and first_row is not None
+
+
+def _validate_table_name(table_name: str) -> str:
+    if not _TABLE_NAME_RE.match(table_name):
+        raise ValueError(f"Invalid table name: {table_name!r}")
+    return table_name
+
+
+def ingest_csv_to_duckdb(
+    duckdb_path: Path,
+    table_name: str,
+    csv_files: list[Path],
+    append: bool = False,
+) -> int:
+    """Load one or more CSV files into a DuckDB table and return total rows loaded."""
+    safe_table = _validate_table_name(table_name)
+    valid_files = [str(p) for p in csv_files if _csv_has_data_rows(p)]
+    if not valid_files:
+        return 0
+
+    duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = duckdb.connect(str(duckdb_path))
+    try:
+        table_exists = (
+            conn.execute(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+                [safe_table],
+            ).fetchone()[0]
+            > 0
+        )
+
+        read_expr = (
+            "read_csv_auto(?, header=true, union_by_name=true, ignore_errors=true)"
+        )
+        if append and table_exists:
+            before_count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
+            conn.execute(
+                f"INSERT INTO {safe_table} BY NAME SELECT * FROM {read_expr}",
+                [valid_files],
+            )
+            after_count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
+            return after_count - before_count
+
+        conn.execute(
+            f"CREATE OR REPLACE TABLE {safe_table} AS SELECT * FROM {read_expr}",
+            [valid_files],
+        )
+        return conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _serialize_value(val: Any) -> Any:
+    if isinstance(val, (dt.datetime, dt.date, dt.time)):
+        return val.isoformat()
+    if isinstance(val, decimal.Decimal):
+        return float(val)
+    if isinstance(val, (bytes, bytearray)):
+        return val.hex()
+    return val
+
+
+def list_duckdb_tables(duckdb_path: Path) -> dict[str, int]:
+    """Return a mapping of table_name -> row_count from artifacts.duckdb."""
+    if not duckdb_path.exists():
+        return {}
+    conn = duckdb.connect(str(duckdb_path), read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' ORDER BY table_name"
+        ).fetchall()
+        counts: dict[str, int] = {}
+        for (tbl,) in rows:
+            safe_tbl = _validate_table_name(tbl)
+            counts[safe_tbl] = conn.execute(f"SELECT COUNT(*) FROM {safe_tbl}").fetchone()[0]
+        return counts
+    finally:
+        conn.close()
+
+
+def query_duckdb_readonly(duckdb_path: Path, sql: str, limit: int = 100) -> dict[str, Any]:
+    """Execute a read-only SQL query against artifacts.duckdb with a strict row cap."""
+    if not duckdb_path.exists():
+        raise FileNotFoundError(f"DuckDB database not found: {duckdb_path}")
+    if limit < 1 or limit > 1000:
+        raise ValueError("limit must be between 1 and 1000")
+
+    stripped = sql.strip().rstrip(";")
+    if not stripped:
+        raise ValueError("SQL query cannot be empty")
+    if ";" in stripped:
+        raise ValueError("Multiple SQL statements are not allowed")
+
+    first_keyword = stripped.split(None, 1)[0].upper()
+    if first_keyword not in {"SELECT", "WITH", "DESCRIBE", "SHOW", "PRAGMA"}:
+        raise ValueError(f"Read-only queries only; rejected statement starting with {first_keyword}")
+
+    conn = duckdb.connect(str(duckdb_path), read_only=True)
+    try:
+        cursor = conn.execute(stripped)
+        columns = [desc[0] for desc in (cursor.description or [])]
+        fetched = cursor.fetchmany(limit + 1)
+        truncated = len(fetched) > limit
+        rows = [
+            [_serialize_value(cell) for cell in row]
+            for row in fetched[:limit]
+        ]
+        return {
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
+            "truncated": truncated,
+        }
+    finally:
+        conn.close()

@@ -1,0 +1,8 @@
+services:
+  worker:
+    build:
+      context: ./worker
+    image: dfharness-worker:latest
+    network_mode: "none"
+    volumes:
+      - ./cases:/case
