@@ -20,7 +20,7 @@ import duckdb
 from PIL import Image
 
 from app.review import TrackedQueries, coverage, ensure_review
-from app.config import get_case_dir, get_cases_dir
+from app.config import REPO_ROOT, get_case_dir, get_cases_dir
 from app.forensic_queries import (
     run_correlate_time_window,
     run_find_app_artifacts,
@@ -115,9 +115,13 @@ class CaseStore:
     ) -> int:
         eid = self.evidence_id
         if isinstance(args_obj, dict) and "extracted_file_id" in args_obj:
-            eid = conn.execute("""SELECT evidence_id FROM extracted_files f
+            ef_row = conn.execute(
+                """SELECT evidence_id FROM extracted_files f
                 JOIN partitions p ON p.id=f.partition_id WHERE f.id=?""",
-                (args_obj["extracted_file_id"],)).fetchone()[0]
+                (args_obj["extracted_file_id"],),
+            ).fetchone()
+            if ef_row:
+                eid = ef_row[0]
         if not eid and isinstance(args_obj, dict):
             args_obj["case_sources"] = [r[0] for r in conn.execute("SELECT evidence_id FROM evidence ORDER BY rowid")]
         cur = conn.execute(
@@ -143,7 +147,11 @@ class CaseStore:
         )
         if tool_name != "inspect_extracted_image":
             conn.execute("CREATE TABLE IF NOT EXISTS audit_results (audit_id INTEGER PRIMARY KEY, payload TEXT)")
-            payload = json.dumps(rendered_result) if rendered_result is not None else output_bytes.decode()
+            payload = (
+                json.dumps(rendered_result)
+                if rendered_result is not None
+                else output_bytes.decode("utf-8", errors="replace")
+            )
             conn.execute("INSERT INTO audit_results VALUES (?,?)", (cur.lastrowid, payload))
         conn.commit()
         return int(cur.lastrowid)
@@ -169,6 +177,7 @@ class CaseStore:
         cases_root = get_cases_dir()
         if not cases_root.exists():
             return []
+        lab_root = (REPO_ROOT / "lab").resolve()
         items: list[dict] = []
         for entry in sorted(cases_root.iterdir()):
             sqlite_path = entry / "case.sqlite"
@@ -181,6 +190,20 @@ class CaseStore:
                 if row:
                     item = dict(row)
                     item["case_dir_name"] = entry.name
+                    is_practice = entry.name.lower() in {"dfharness_practice", "practice"}
+                    if not is_practice and conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence'"
+                    ).fetchone():
+                        for (host_path,) in conn.execute("SELECT host_path FROM evidence"):
+                            if not host_path:
+                                continue
+                            try:
+                                Path(host_path).resolve().relative_to(lab_root)
+                                is_practice = True
+                                break
+                            except (ValueError, OSError):
+                                continue
+                    item["is_practice"] = is_practice
                     items.append(item)
             finally:
                 conn.close()

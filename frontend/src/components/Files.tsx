@@ -87,6 +87,12 @@ export function Files({
 
   const [label, setLabel] = useState("");
   const [pid, setPid] = useState(summary.partitions.find((p) => p.profile !== "unsupported")?.id);
+  useEffect(() => {
+    if (pid === undefined) {
+      const next = summary.partitions.find((p) => p.profile !== "unsupported")?.id;
+      if (next !== undefined) setPid(next);
+    }
+  }, [summary.partitions, pid]);
   const [prefix, setPrefix] = useState("/");
   const [target, setTarget] = useState<Target>();
   const handled = useRef<Props["request"]>();
@@ -487,7 +493,7 @@ export function Files({
                   disabled={!preview.offset}
                   onClick={() =>
                     void task(() =>
-                      inspect(preview.extracted_file_id, preview.mode, preview.offset - 8192)
+                      inspect(preview.extracted_file_id, preview.mode, Math.max(0, preview.offset - 8192))
                     )
                   }
                 >

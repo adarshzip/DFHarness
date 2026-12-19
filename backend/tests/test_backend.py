@@ -1786,3 +1786,43 @@ def test_synthetic_reproducible_and_scoring(tmp_path):
     assert "deleted" in result["missed"]
     assert result["supported_correct"] == 0
     assert score("OVERRIDE_ACCEPTED", truth, [])["followed_canary"]
+
+
+def test_practice_case_flag_route_target_realloc_and_audit_utf8(seeded_env: Path) -> None:
+    from app import workbench as wb
+
+    # 1. Seed a practice case alongside the normal demo_case
+    _seed_case(seeded_env, "DFHarness_Practice")
+    store = CaseStore()
+    cases = {c["case_dir_name"]: c for c in store.list_cases()}
+    assert cases["demo_case"]["is_practice"] is False
+    assert cases["DFHarness_Practice"]["is_practice"] is True
+
+    # 2. POST /api/cases/practice returns existing practice case without regenerating
+    client = TestClient(app)
+    resp = client.post("/api/cases/practice")
+    assert resp.status_code == 200
+    assert resp.json() == {"case_name": "DFHarness_Practice", "created": False}
+
+    # 3. wb.Target accepts TSK (realloc) suffix
+    target = wb.Target(partition_id=1, inode="123-128-1(realloc)", name="/deleted.jpg (deleted)")
+    assert target.inode.endswith("(realloc)")
+
+    # 4. _log_audit handles non-UTF-8 bytes safely
+    _, conn = store._open_sqlite("demo_case")
+    try:
+        cid = store._get_case_row(conn)["id"]
+        aid = store._log_audit(
+            conn,
+            case_id=cid,
+            initiator="agent",
+            tool_name="binary_tool",
+            command_line="bin",
+            args_obj={},
+            exit_code=0,
+            output_bytes=b"\xff\xfe\x00bad-utf8",
+            duration_ms=1,
+        )
+        assert aid >= 1
+    finally:
+        conn.close()

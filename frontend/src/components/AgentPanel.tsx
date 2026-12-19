@@ -647,6 +647,7 @@ export function AgentPanel({
           className="textarea"
           rows={2}
           value={input}
+          title="Enter to send, Shift+Enter for newline"
           onChange={(e) => setInput(e.target.value)}
           placeholder={
             active ? "Steer the next model step…" : "Ask about this case or type / for presets…"
@@ -663,9 +664,7 @@ export function AgentPanel({
             {verbose ? "Compact" : "Details"}
           </button>
           <span className="muted mono">
-            {tokens
-              ? requests + " req · " + tokens.toLocaleString() + " tokens"
-              : "⇧ Enter newline"}
+            {tokens ? requests + " req · " + tokens.toLocaleString() + " tokens" : ""}
           </span>
           {busy && active && (
             <button

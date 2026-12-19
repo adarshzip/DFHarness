@@ -11,6 +11,8 @@ import {
   RefreshCw,
   ShieldCheck,
   ArrowRight,
+  ArrowUp,
+  CornerLeftUp,
   Clock3,
 } from "lucide-react";
 import { caseRequest, getInodeMetadata, listPartitionDir } from "../api/client";
@@ -109,6 +111,29 @@ export function useEvidence({
       if (!listings[key(target)]) void load(target);
     }
   }
+  function goUp() {
+    if (!loc.pid) return;
+    if (loc.path.length > 0) {
+      navigate({ ...loc, path: loc.path.slice(0, -1) });
+    } else {
+      navigate({ source: loc.source, path: [] });
+    }
+  }
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (!loc.pid || !e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.key !== "ArrowUp") {
+        return;
+      }
+      if (document.querySelector(".modal-backdrop")) return;
+      if ((e.target as HTMLElement | null)?.matches("textarea,input,select,[contenteditable]")) {
+        return;
+      }
+      e.preventDefault();
+      goUp();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [loc]);
   const previousCount = useRef(sources.length);
   useEffect(() => {
     if (sources.length > previousCount.current)
@@ -400,16 +425,24 @@ export function useEvidence({
   const directory = part && (
     <section className="directory">
       <div className="row-between">
-        <div className="crumbs">
-          <button onClick={() => navigate({ source: loc.source, path: [] })}>
-            {loc.source} · {source.label}
-          </button>
-          {[part.fs_type, ...loc.path.map((e) => e.name)].map((name, i) => (
-            <button key={i} onClick={() => navigate({ ...loc, path: loc.path.slice(0, i) })}>
-              <ChevronRight size={14} />
-              {i ? name : "P" + part.id + " · " + name}
+        <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+          <IconButton
+            label={loc.path.length ? "Up to parent folder (Alt+Up)" : "Back to evidence image (Alt+Up)"}
+            onClick={goUp}
+          >
+            <ArrowUp size={15} />
+          </IconButton>
+          <div className="crumbs">
+            <button onClick={() => navigate({ source: loc.source, path: [] })}>
+              {loc.source} · {source.label}
             </button>
-          ))}
+            {[part.fs_type, ...loc.path.map((e) => e.name)].map((name, i) => (
+              <button key={i} onClick={() => navigate({ ...loc, path: loc.path.slice(0, i) })}>
+                <ChevronRight size={14} />
+                {i ? name : "P" + part.id + " · " + name}
+              </button>
+            ))}
+          </div>
         </div>
         <IconButton
           label="Refresh directory"
@@ -437,6 +470,21 @@ export function useEvidence({
                 </tr>
               </thead>
               <tbody>
+                {loc.path.length > 0 && (
+                  <tr>
+                    <td>
+                      <button
+                        className="entry-name"
+                        onClick={goUp}
+                      >
+                        <CornerLeftUp size={15} /> ..
+                      </button>
+                    </td>
+                    <td className="muted">Parent folder</td>
+                    <td className="mono muted"></td>
+                    <td />
+                  </tr>
+                )}
                 {entries.map((e, i) => {
                   const isDir = folder(e),
                     regular = e.entry_type.startsWith("r/r");

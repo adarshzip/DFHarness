@@ -47,6 +47,12 @@ export async function listCases(): Promise<CaseInfo[]> {
   return data.cases;
 }
 
+export async function openPracticeCase(): Promise<{ case_name: string; created: boolean }> {
+  return requestJson<{ case_name: string; created: boolean }>("/cases/practice", {
+    method: "POST",
+  });
+}
+
 export async function runIntake(
   imagePath: string,
   caseName?: string,

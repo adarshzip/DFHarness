@@ -199,6 +199,34 @@ def list_cases(store: CaseStore = Depends(get_store)) -> dict[str, list[dict]]:
     return {"cases": store.list_cases()}
 
 
+@app.post("/api/cases/practice")
+def open_practice_case(
+    manager: IntakeJobManager = Depends(get_intake_manager),
+) -> dict[str, Any]:
+    from app.config import REPO_ROOT, get_case_dir
+    from app.synthetic import generate
+
+    case_name = "DFHarness_Practice"
+    if (get_case_dir(case_name) / "case.sqlite").is_file():
+        return {"case_name": case_name, "created": False}
+
+    lab_root = REPO_ROOT / "lab" / case_name
+    images_dir = lab_root / "images"
+    try:
+        if not all((images_dir / img).is_file() for img in ("office.img", "stick.img")):
+            generate(lab_root)
+        for n, image in enumerate(("office.img", "stick.img")):
+            manager.start_job(
+                str(images_dir / image),
+                case_name,
+                add=bool(n),
+                sync=True,
+            )
+        return {"case_name": case_name, "created": True}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
 @app.post("/api/cases/intake")
 def run_case_intake(
     req: IntakeRequest,
@@ -637,8 +665,9 @@ def manual_extract(
 
     try:
         wb.validate_target(get_case_dir(case_name), req)
+        inode = req.inode.removesuffix("(realloc)")
         return bridge.run_extract(
-            case_name, req.partition_id, req.inode, req.name, initiator="human"
+            case_name, req.partition_id, inode, req.name, initiator="human"
         )
     except Exception as exc:
         raise _handle_error(exc) from exc

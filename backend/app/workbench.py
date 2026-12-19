@@ -34,7 +34,7 @@ class Search(BaseModel):
 
 class Target(BaseModel):
     partition_id: int
-    inode: str = Field(pattern=r"^\d+(-\d+){0,2}$")
+    inode: str = Field(pattern=r"^\d+(-\d+){0,2}(\(realloc\))?$")
     name: str
 
 

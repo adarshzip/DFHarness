@@ -22,6 +22,7 @@ import {
   listExtractedFiles,
   listFindings,
   listMessages,
+  openPracticeCase,
 } from "./api/client";
 import type {
   AuditEntry,
@@ -97,6 +98,7 @@ export function App() {
   const panels = usePanels();
   const [notes, setNotes] = useState<Note[]>([]);
   const [targetCase, setTargetCase] = useState<string>();
+  const [openingPractice, setOpeningPractice] = useState(false);
   const [showIntakeModal, setShowIntakeModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [modelConfig, setModelConfig] = useState<ModelConfig>(loadInitialModelConfig);
@@ -109,7 +111,10 @@ export function App() {
       if (preferredCase) {
         setActiveCaseName(preferredCase);
       } else if (items.length > 0) {
-        setActiveCaseName((curr) => curr || items[0].case_dir_name || items[0].name);
+        const firstReal = items.find((c) => !c.is_practice);
+        if (firstReal) {
+          setActiveCaseName((curr) => curr || firstReal.case_dir_name || firstReal.name);
+        }
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load cases");
@@ -175,6 +180,23 @@ export function App() {
     setTargetCase(undefined);
     setShowIntakeModal(true);
   };
+  async function handleOpenPractice() {
+    const existing = cases.find((c) => c.is_practice);
+    if (existing) {
+      setActiveCaseName(existing.case_dir_name || existing.name);
+      return;
+    }
+    setOpeningPractice(true);
+    setLoadError(null);
+    try {
+      const res = await openPracticeCase();
+      await refreshCases(res.case_name);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to open practice case");
+    } finally {
+      setOpeningPractice(false);
+    }
+  }
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -194,14 +216,18 @@ export function App() {
             {cases.length === 0 ? (
               <option value="">No cases loaded</option>
             ) : (
-              cases.map((c) => {
-                const key = c.case_dir_name || c.name;
-                return (
-                  <option key={c.id} value={key}>
-                    {c.name}
-                  </option>
-                );
-              })
+              <>
+                {!activeCaseName && <option value="">Select case…</option>}
+                {cases.map((c) => {
+                  const key = c.case_dir_name || c.name;
+                  return (
+                    <option key={c.id} value={key}>
+                      {c.name}
+                      {c.is_practice ? " (Practice)" : ""}
+                    </option>
+                  );
+                })}
+              </>
             )}
           </select>
 
@@ -235,9 +261,20 @@ export function App() {
         <div className="empty-workspace">
           <Fingerprint size={36} />
           <h1>{activeCaseName && !loadError ? "Opening case…" : "Start an investigation"}</h1>
-          <button className="btn btn-primary" onClick={newCase}>
-            <Plus size={15} /> New case
-          </button>
+          <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
+            <button className="btn btn-primary" onClick={newCase}>
+              <Plus size={15} /> New case
+            </button>
+            {!activeCaseName && (
+              <button
+                className="btn"
+                disabled={openingPractice}
+                onClick={() => void handleOpenPractice()}
+              >
+                {openingPractice ? "Preparing practice case…" : "Open practice case"}
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <Desk

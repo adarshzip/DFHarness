@@ -4,6 +4,7 @@ export interface CaseInfo {
   case_dir_name?: string;
   created_at_utc: string;
   status: string;
+  is_practice?: boolean;
 }
 
 export interface Evidence {
