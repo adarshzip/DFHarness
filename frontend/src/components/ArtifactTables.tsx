@@ -24,7 +24,9 @@ export function ArtifactTables({
   onAuditRecorded,
 }: ArtifactTablesProps) {
   const tableNames = Object.keys(artifactTables);
-  const [sql, setSql] = useState("");
+  const [sql, setSql] = useState(() =>
+    tableNames.length ? `SELECT * FROM ${tableNames[0]} LIMIT 100` : ""
+  );
   const [limit, setLimit] = useState(100);
   const [result, setResult] = useState<QueryResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -49,18 +51,9 @@ export function ArtifactTables({
   }
 
   useEffect(() => {
-    setResult(null);
-    setError(null);
-    setGlobalFilter("");
-    const firstTable = Object.keys(artifactTables)[0];
-    if (firstTable) {
-      const initialSql = `SELECT * FROM ${firstTable} LIMIT 100`;
-      setSql(initialSql);
-      void executeSql(initialSql, 100);
-    } else {
-      setSql("");
-    }
-  }, [caseName]);
+    // The workspace remounts on case changes. Seed results once without rewriting a draft.
+    if (sql) void executeSql(sql, 100);
+  }, []);
 
   const rowsData = useMemo(() => {
     if (!result) return [];
@@ -109,7 +102,7 @@ export function ArtifactTables({
     <div>
       <div className="panel-card">
         <div className="panel-header">
-          <span className="panel-title">Indexed Artifact Tables (Read-Only DuckDB)</span>
+          <span className="panel-title">Artifact tables</span><span className="scope">Entire case · Read only</span>
         </div>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>

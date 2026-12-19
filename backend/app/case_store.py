@@ -193,6 +193,12 @@ class CaseStore:
             case_id = case_info["id"]
             sources = [dict(r) for r in conn.execute("SELECT * FROM evidence ORDER BY rowid")]
             for source in sources:
+                verification = conn.execute(
+                    """SELECT id, timestamp_utc, exit_code FROM audit_log
+                       WHERE evidence_id=? AND tool_name='verify_image' ORDER BY id DESC LIMIT 1""",
+                    (source["evidence_id"],),
+                ).fetchone()
+                source["verification"] = dict(verification) if verification else None
                 source["intake_errors"] = [
                     dict(r) for r in conn.execute(
                         """SELECT id,tool_name,exit_code FROM audit_log

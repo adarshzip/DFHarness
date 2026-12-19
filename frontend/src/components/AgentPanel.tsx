@@ -301,7 +301,7 @@ export function AgentPanel({
   }
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (document.querySelector(".modal-backdrop")) return;
+      if (document.querySelector(".modal-backdrop, .side.floating:not([hidden])")) return;
       if (e.key === "Escape" && active) {
         e.preventDefault();
         void control("stop");
@@ -453,7 +453,7 @@ export function AgentPanel({
     <section className={"right-pane" + (wide ? " focus-agent" : "")}>
       <div className="agent-header">
         <div>
-          <strong>Investigation</strong>
+          <strong>Investigation</strong> <span className="scope">Entire case</span>
           <div className="mono muted">{modelConfig.model}</div>
         </div>
         <div className="actions">
@@ -508,10 +508,10 @@ export function AgentPanel({
         {!messages.length && !busy && (
           <div className="welcome">
             <h3>What should we investigate?</h3>
-            <p className="muted">Start with a question or choose a read-only check.</p>
+
             {QUICK_PROMPTS.map((q) => (
               <button className="fold" key={q} onClick={() => setInput(q)}>
-                › {q} · {presets[q]}
+                <code>{q}</code> <span>{presets[q]}</span>
               </button>
             ))}
           </div>

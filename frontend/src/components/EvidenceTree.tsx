@@ -1,571 +1,504 @@
-import { useEffect, useState } from "react";
-import { FileText, Folder, HardDrive } from "lucide-react";
-import { getInodeMetadata, inspectExtractedFile, listPartitionDir } from "../api/client";
+import { useEffect, useRef, useState } from "react";
+import {
+  ChevronRight,
+  HardDrive,
+  Layers,
+  Folder,
+  FolderOpen,
+  File,
+  FileSearch,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  ArrowRight,
+  Clock3,
+} from "lucide-react";
+import { caseRequest, getInodeMetadata, listPartitionDir } from "../api/client";
 import type {
   Evidence,
-  ExtractedFile,
-  FlsEntry,
-  InspectMode,
-  InspectResult,
-  IstatResult,
   Partition,
+  FlsEntry,
+  IstatResult,
+  ExtractedFile,
+  ListDirResult,
 } from "../api/types";
+import type { Target } from "./Files";
+import { bytes, CopyValue, Disclosure, IconButton, Status, timestamp } from "./Workspace";
 
-interface EvidenceTreeProps {
+type Props = {
   caseName: string;
-  partitions: Partition[];
-  extractedFiles: ExtractedFile[];
-  focus: (file: import("./Files").Target) => void;
-  onSelectAuditId: (auditId: number) => void;
-  onAuditRecorded: () => void;
-}
-
-interface Crumb {
-  label: string;
-  inode?: string;
-}
-
-export function EvidenceTree({
-  sources,
-  onAdd,
-  ...props
-}: EvidenceTreeProps & {
   sources: Evidence[];
-  onAdd: () => void;
-}) {
-  const [sourceId, setSourceId] = useState(sources.at(-1)?.evidence_id);
-  const source = sources.find((s) => s.evidence_id === sourceId);
-  const volumes = props.partitions.filter((p) => p.evidence_id === sourceId);
-  return (
-    <>
-      <section className="panel-card">
-        <div className="panel-header">
-          <span className="panel-title">Evidence sources</span>
-          <button className="btn btn-primary btn-sm" onClick={onAdd}>
-            + Add evidence
+  partitions: Partition[];
+  files: ExtractedFile[];
+  add: () => void;
+  activate: () => void;
+  focus: (t: Target | number) => void;
+  open: (id: number) => void;
+  refresh: () => void;
+};
+type Location = { source: string; pid?: number; path: FlsEntry[] };
+type Listing = { result?: ListDirResult; error?: string };
+const folder = (entry: FlsEntry) => entry.entry_type.startsWith("d/");
+function key(loc: Location) {
+  return JSON.stringify([loc.source, loc.pid, ...loc.path.map((e) => [e.inode, e.name])]);
+}
+function profile(p: Partition) {
+  return p.profile === "storage"
+    ? "Filesystem"
+    : p.profile === "windows"
+      ? "Windows"
+      : "Unsupported";
+}
+
+export function useEvidence({
+  caseName,
+  sources,
+  partitions,
+  files,
+  add,
+  activate,
+  focus,
+  open,
+  refresh,
+}: Props) {
+  const [loc, setLoc] = useState<Location>({ source: sources[0]?.evidence_id, path: [] });
+  const [expanded, setExpanded] = useState<Set<string>>(
+    () => new Set(sources.slice(0, 5).map((s) => s.evidence_id))
+  );
+  const [listings, setListings] = useState<Record<string, Listing>>({});
+  const [details, setDetails] = useState<{ name: string; data?: IstatResult; error?: string }>();
+  const [checking, setChecking] = useState("");
+  const [error, setError] = useState<{ source: string; message: string }>();
+  const seq = useRef(0);
+  const source = sources.find((s) => s.evidence_id === loc.source) || sources[0];
+  const part = partitions.find((p) => p.id === loc.pid);
+  const listing = listings[key(loc)];
+  const volumes = (id: string) => partitions.filter((p) => p.evidence_id === id);
+  function expand(id: string, yes: boolean) {
+    setExpanded((old) => {
+      const next = new Set(old);
+      if (yes) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+  async function load(target: Location) {
+    const id = key(target);
+    if (!target.pid) return;
+    setListings((old) => ({ ...old, [id]: {} }));
+    try {
+      const result = await listPartitionDir(caseName, target.pid, target.path.at(-1)?.inode);
+      setListings((old) => ({
+        ...old,
+        [id]: { result, error: result.exit_code ? "Directory listing failed" : undefined },
+      }));
+      refresh();
+    } catch (e) {
+      setListings((old) => ({ ...old, [id]: { error: String(e) } }));
+    }
+  }
+  function navigate(target: Location) {
+    activate();
+    setError(undefined);
+    setLoc(target);
+    setDetails(undefined);
+    seq.current++;
+    expand(target.source, true);
+    if (target.pid) {
+      expand(key(target), true);
+      if (!listings[key(target)]) void load(target);
+    }
+  }
+  const previousCount = useRef(sources.length);
+  useEffect(() => {
+    if (sources.length > previousCount.current)
+      navigate({ source: sources.at(-1)!.evidence_id, path: [] });
+    previousCount.current = sources.length;
+  }, [sources.length]);
+  async function inspect(entry: FlsEntry) {
+    const n = ++seq.current;
+    setDetails({ name: entry.name });
+    try {
+      const data = await getInodeMetadata(caseName, loc.pid!, entry.inode);
+      if (seq.current === n) setDetails({ name: entry.name, data });
+      refresh();
+    } catch (e) {
+      if (seq.current === n) setDetails({ name: entry.name, error: String(e) });
+    }
+  }
+  async function verify(id: string) {
+    setChecking(id);
+    setError(undefined);
+    try {
+      await caseRequest(caseName, "sources/" + id + "/verify", "POST");
+      refresh();
+    } catch (e) {
+      setError({ source: id, message: String(e) });
+    } finally {
+      setChecking("");
+    }
+  }
+  function tree(target: Location, p: Partition) {
+    const id = key(target),
+      isOpen = expanded.has(id),
+      active = key(loc) === id;
+    const name = target.path.at(-1)?.name;
+    const children = listings[id]?.result?.entries.filter(
+      (e) => folder(e) && e.name !== "." && e.name !== ".."
+    );
+    const Icon = !name ? Layers : isOpen ? FolderOpen : Folder;
+    const title = name || "P" + p.id + " · " + p.fs_type;
+    return (
+      <div className="branch" key={id}>
+        <div className={"tree-row" + (active ? " selected" : "")}>
+          <IconButton
+            label={(isOpen ? "Collapse " : "Expand ") + title}
+            aria-expanded={isOpen}
+            disabled={p.profile === "unsupported"}
+            onClick={() => {
+              expand(id, !isOpen);
+              if (!isOpen && !listings[id]) void load(target);
+            }}
+          >
+            <ChevronRight size={13} />
+          </IconButton>
+          <button
+            className="tree-name"
+            title={title}
+            disabled={p.profile === "unsupported"}
+            aria-current={active ? "location" : undefined}
+            onClick={() => navigate(target)}
+          >
+            <Icon size={14} />
+            <span>{title}</span>
           </button>
         </div>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
-          {sources.map((s) => (
-            <button
-              key={s.evidence_id}
-              className={"btn btn-sm" + (s === source ? " btn-primary" : "")}
-              aria-pressed={s === source}
-              onClick={() => setSourceId(s.evidence_id)}
-            >
-              <strong>{s.evidence_id}</strong> {s.label} · {s.status}
+        {isOpen &&
+          (!listings[id]?.result && !listings[id]?.error ? (
+            <div className="tree-info">Loading…</div>
+          ) : listings[id]?.error ? (
+            <button className="fold" onClick={() => void load(target)}>
+              Retry listing
             </button>
+          ) : children?.length ? (
+            children.map((e) => tree({ ...target, path: [...target.path, e] }, p))
+          ) : (
+            <div className="tree-info">No subfolders</div>
           ))}
-        </div>
-        {source && (
-          <div style={{ overflowWrap: "anywhere", lineHeight: 1.7 }}>
-            {source.diagnostic && <div className="error-banner">{source.diagnostic}</div>}
-            {volumes.map((p) => (
-              <div key={p.id}>
-                <strong>
-                  p{p.id} · {p.fs_type} · {p.profile}
-                </strong>{" "}
-                — {p.diagnostic}
+      </div>
+    );
+  }
+  const explorer = (
+    <>
+      <div className="rail-heading">
+        <span>Evidence</span>
+        <IconButton label="Add evidence" onClick={add}>
+          <Plus size={17} />
+        </IconButton>
+      </div>
+      <div className="tree">
+        {sources.map((s) => {
+          const id = s.evidence_id,
+            active = loc.source === id,
+            show = expanded.has(id);
+          return (
+            <div className="device" key={id}>
+              <div className={"tree-row" + (active && !loc.pid ? " selected" : "")}>
+                <IconButton
+                  label={(show ? "Collapse " : "Expand ") + id}
+                  aria-expanded={show}
+                  onClick={() => expand(id, !show)}
+                >
+                  <ChevronRight size={14} />
+                </IconButton>
+                <button
+                  className="tree-name"
+                  aria-current={active && !loc.pid ? "location" : undefined}
+                  title={s.label}
+                  onClick={() => navigate({ source: id, path: [] })}
+                >
+                  <HardDrive size={16} />
+                  <small>{id}</small>
+                  <span>{s.label}</span>
+                </button>
+                <span className={"state " + s.status} title={s.status} aria-label={s.status}>
+                  <i />
+                </span>
               </div>
-            ))}
-            {source.intake_errors.length > 0 && (
-              <details>
-                <summary style={{ cursor: "pointer" }}>
-                  Nonzero intake exits ({source.intake_errors.length})
-                </summary>
-                <p className="muted">
-                  An image without a partition table can fail mmls and still open at sector 0.
-                </p>
-                {source.intake_errors.map((err) => (
-                  <button
-                    key={err.id}
-                    className="audit-chip"
-                    onClick={() => props.onSelectAuditId(err.id)}
-                  >
-                    #{err.id} {err.tool_name} · exit {err.exit_code}
-                  </button>
-                ))}
-              </details>
-            )}
-            <details>
-              <summary style={{ cursor: "pointer" }}>
-                Selected file · {source.format} · {source.image_size_bytes.toLocaleString()} bytes ·
-                SHA-256 {source.image_sha256.slice(0, 12)}
-              </summary>
-              <div className="mono muted">
-                {source.host_path}
-                <br />
-                SHA-256 {source.image_sha256 || "unavailable"}
-              </div>
-              Intake {source.created_at_utc}{" "}
-              {source.acquired_at && " · Acquired " + source.acquired_at}
-              <div style={{ whiteSpace: "pre-wrap" }}>{source.notes}</div>
-            </details>
-          </div>
-        )}
-        <small className="muted">
-          Selection filters this browser. Chat and SQL cover the case. Use the evidence ID to narrow
-          a request.
-        </small>
-      </section>
-      <SourceBrowser
-        key={sourceId}
-        {...props}
-        partitions={volumes}
-        extractedFiles={props.extractedFiles.filter((f) => f.evidence_id === sourceId)}
-      />
+              {show && volumes(id).map((p) => tree({ source: id, pid: p.id, path: [] }, p))}
+            </div>
+          );
+        })}
+      </div>
     </>
   );
-}
-
-function SourceBrowser({
-  caseName,
-  partitions,
-  extractedFiles,
-  focus,
-  onSelectAuditId,
-  onAuditRecorded,
-}: EvidenceTreeProps) {
-  const [selectedPartId, setSelectedPartId] = useState<number | null>(
-    partitions.find((p) => p.profile !== "unsupported")?.id ?? null
-  );
-  const [breadcrumbs, setBreadcrumbs] = useState<Crumb[]>([{ label: "/" }]);
-  const [entries, setEntries] = useState<FlsEntry[]>([]);
-  const [dirLoading, setDirLoading] = useState(false);
-  const [dirError, setDirError] = useState<string | null>(null);
-
-  const [istatResult, setIstatResult] = useState<IstatResult | null>(null);
-  const [istatTarget, setIstatTarget] = useState<string | null>(null);
-  const [istatLoading, setIstatLoading] = useState(false);
-
-  const [selectedFileId, setSelectedFileId] = useState<number | null>(null);
-  const [inspectMode, setInspectMode] = useState<InspectMode>("text");
-  const [showImagePreview, setShowImagePreview] = useState(false);
-  const [inspectOffset, setInspectOffset] = useState(0);
-  const [inspectResult, setInspectResult] = useState<InspectResult | null>(null);
-  const [inspectError, setInspectError] = useState<string | null>(null);
-  const [inspectLoading, setInspectLoading] = useState(false);
-
-  const selectedFile = extractedFiles.find((f) => f.id === selectedFileId) ?? null;
-  const isImageFile = Boolean(
-    selectedFile && /\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(selectedFile.original_path)
-  );
-
-  useEffect(() => {
-    if (!selectedPartId) return;
-    const current = breadcrumbs[breadcrumbs.length - 1];
-    let cancelled = false;
-    setEntries([]);
-    setDirLoading(true);
-    setDirError(null);
-    listPartitionDir(caseName, selectedPartId, current?.inode)
-      .then((res) => {
-        if (cancelled) return;
-        if (res.exit_code !== 0)
-          setDirError("Directory listing failed. See audit #" + res.audit_id);
-        else setEntries(res.entries);
-        onAuditRecorded();
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setDirError(err instanceof Error ? err.message : "Failed to list directory");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setDirLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [caseName, selectedPartId, breadcrumbs]);
-
-  async function handleInspectInode(entry: FlsEntry) {
-    if (!selectedPartId) return;
-    setIstatLoading(true);
-    setIstatTarget(`${entry.name} (${entry.inode})`);
-    try {
-      const res = await getInodeMetadata(caseName, selectedPartId, entry.inode);
-      setIstatResult(res);
-      onAuditRecorded();
-    } catch (err) {
-      setDirError(err instanceof Error ? err.message : "istat failed");
-    } finally {
-      setIstatLoading(false);
-    }
+  function chip(id: number) {
+    return (
+      <button className="audit-chip" onClick={() => open(id)}>
+        #{id}
+      </button>
+    );
   }
-
-  async function handleInspectExtracted(fileId: number, mode: InspectMode, offset: number) {
-    setSelectedFileId(fileId);
-    setShowImagePreview(false);
-    setInspectMode(mode);
-    setInspectOffset(offset);
-    setInspectLoading(true);
-    setInspectError(null);
-    try {
-      const res = await inspectExtractedFile(caseName, fileId, mode, offset, 8192);
-      setInspectResult(res);
-      onAuditRecorded();
-    } catch (err) {
-      setInspectError(err instanceof Error ? err.message : "Failed to inspect file");
-    } finally {
-      setInspectLoading(false);
-    }
-  }
-
-  function handleSelectExtractedRow(ef: ExtractedFile) {
-    const looksLikeImage = /\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(ef.original_path);
-    if (looksLikeImage) {
-      setSelectedFileId(ef.id);
-      setShowImagePreview(true);
-      setInspectError(null);
-      setInspectResult(null);
-      return;
-    }
-    void handleInspectExtracted(ef.id, inspectMode, 0);
-  }
-
-  function handleEnterDir(entry: FlsEntry) {
-    if (entry.name === "." || entry.name === "..") return;
-    setBreadcrumbs((prev) => [...prev, { label: entry.name, inode: entry.inode }]);
-  }
-
-  return (
-    <div>
-      <div className="panel-card">
-        <div className="panel-header">
-          <span className="panel-title">
-            <HardDrive size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} />
-            Partitions &amp; Filesystem Browser
-          </span>
+  if (!source) return { explorer, body: <p>No sources registered</p> };
+  const parts = volumes(source.evidence_id);
+  const raw = parts.some((p) => p.start_sector === 0 && p.profile !== "unsupported");
+  const extracted = files.filter((f) => f.evidence_id === source.evidence_id);
+  const verification = source.verification;
+  const properties = (
+    <article className="properties" key={source.evidence_id}>
+      <div className="object-header">
+        <span className="object-icon">
+          <HardDrive size={22} />
+        </span>
+        <div>
+          <small className="eyebrow">{source.evidence_id} / Evidence image</small>
+          <h1>{source.label}</h1>
         </div>
-
-        {partitions.length === 0 ? (
-          <p className="muted">No partitions discovered.</p>
-        ) : (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
-            {partitions.map((part) => (
-              <button
-                key={part.id}
-                disabled={part.profile === "unsupported"}
-                type="button"
-                className={`btn btn-sm ${part.id === selectedPartId ? "btn-primary" : ""}`}
-                onClick={() => {
-                  setSelectedPartId(part.id);
-                  setBreadcrumbs([{ label: "/" }]);
-                  setIstatResult(null);
-                }}
-              >
-                <span className="mono">p{part.id}</span>
-                <span>{part.fs_type}</span>
-                <span className="muted">sector {part.start_sector}</span>
-              </button>
-            ))}
-          </div>
+        <Status state={source.status} />
+      </div>
+      {source.diagnostic && <div className="notice">{source.diagnostic}</div>}
+      <section className="property-block">
+        <h2>Volumes</h2>
+        {!parts.length && <span className="muted">No readable volumes</span>}
+        {parts.map((p) => (
+          <button
+            className="volume"
+            key={p.id}
+            disabled={p.profile === "unsupported"}
+            onClick={() => navigate({ source: source.evidence_id, pid: p.id, path: [] })}
+          >
+            <Layers size={17} />
+            <span>Partition {p.id}</span>
+            <span>{p.fs_type}</span>
+            <span className="muted">{profile(p)}</span>
+            {p.profile !== "unsupported" && <ArrowRight size={15} />}
+          </button>
+        ))}
+      </section>
+      <section className="property-block">
+        <h2>Image details</h2>
+        <dl>
+          <dt>Format</dt>
+          <dd>{source.format}</dd>
+          <dt>File size</dt>
+          <dd>
+            {bytes(source.image_size_bytes)}{" "}
+            <span className="muted">({source.image_size_bytes.toLocaleString("en-US")} bytes)</span>
+          </dd>
+          <dt>Added</dt>
+          <dd title={source.created_at_utc}>{timestamp(source.created_at_utc)}</dd>
+          <dt>Location</dt>
+          <dd>
+            <CopyValue
+              label="image path"
+              value={source.host_path}
+              short={
+                source.host_path.length > 48
+                  ? "…/" + source.host_path.split(/[\\/]/).slice(-2).join("/")
+                  : undefined
+              }
+            />
+          </dd>
+        </dl>
+      </section>
+      <section className="property-block">
+        <div className="row-between">
+          <h2>Integrity</h2>
+          <button
+            className="btn"
+            disabled={!!checking || !source.image_sha256}
+            onClick={() => void verify(source.evidence_id)}
+          >
+            <ShieldCheck size={14} />
+            {checking === source.evidence_id ? "Verifying…" : "Verify file"}
+          </button>
+        </div>
+        <dl>
+          <dt>SHA-256</dt>
+          <dd>
+            {source.image_sha256 ? (
+              <CopyValue
+                label="SHA-256"
+                value={source.image_sha256}
+                short={source.image_sha256.slice(0, 14) + "…" + source.image_sha256.slice(-12)}
+              />
+            ) : (
+              "Unavailable"
+            )}
+          </dd>
+          <dt>Last check</dt>
+          <dd>
+            {verification ? (
+              <>
+                <strong className={verification.exit_code ? "danger" : "success"}>
+                  {verification.exit_code ? "Check failed" : "Match"}
+                </strong>{" "}
+                · {timestamp(verification.timestamp_utc)} {chip(verification.id)}
+              </>
+            ) : (
+              <span className="muted">Not yet verified</span>
+            )}
+          </dd>
+        </dl>
+        {source.format.toUpperCase() === "E01" && (
+          <p className="muted">Verification covers the selected segment only.</p>
         )}
-
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 4,
-            flexWrap: "wrap",
-            marginBottom: 8,
-          }}
-        >
-          {breadcrumbs.map((crumb, idx) => (
-            <button
-              key={`${crumb.label}-${idx}`}
-              type="button"
-              className="btn btn-sm mono"
-              onClick={() => setBreadcrumbs((prev) => prev.slice(0, idx + 1))}
-            >
-              {crumb.label}
+        {error?.source === source.evidence_id && <p className="error-banner">{error.message}</p>}
+      </section>
+      <Disclosure title="Acquisition & notes">
+        <dl>
+          <dt>Acquired</dt>
+          <dd>{source.acquired_at || "Not recorded"}</dd>
+          <dt>Intake time</dt>
+          <dd className="mono">{source.created_at_utc}</dd>
+          <dt>Notes</dt>
+          <dd>{source.notes || "None"}</dd>
+        </dl>
+      </Disclosure>
+      <Disclosure
+        title="Processing log"
+        extra={
+          source.intake_errors.length
+            ? source.intake_errors.length +
+              " diagnostic" +
+              (source.intake_errors.length === 1 ? "" : "s")
+            : ""
+        }
+      >
+        {parts.map((p) => (
+          <div key={p.id}>
+            <strong>
+              P{p.id} · {p.fs_type}
+            </strong>{" "}
+            · sector {p.start_sector} · offset {p.byte_offset} bytes<p>{p.diagnostic}</p>
+          </div>
+        ))}
+        {source.intake_errors.map((e) => (
+          <div className="log-line" key={e.id}>
+            {chip(e.id)}
+            <code>
+              {e.tool_name} · exit {e.exit_code}
+            </code>
+            {raw && e.tool_name === "mmls" && <span>Volume detected at sector 0</span>}
+          </div>
+        ))}
+      </Disclosure>
+      <Disclosure title="Extracted files" extra={extracted.length}>
+        {!extracted.length && "No extractions"}
+        {extracted.map((f) => (
+          <div className="log-line" key={f.id}>
+            <button className="fold" onClick={() => focus(f.id)}>
+              P{f.partition_id} · {f.original_path}
+            </button>
+            {chip(f.audit_id)}
+          </div>
+        ))}
+      </Disclosure>
+    </article>
+  );
+  const entries = listing?.result?.entries.filter((e) => e.name !== "." && e.name !== "..") || [];
+  const directory = part && (
+    <section className="directory">
+      <div className="row-between">
+        <div className="crumbs">
+          <button onClick={() => navigate({ source: loc.source, path: [] })}>
+            {loc.source} · {source.label}
+          </button>
+          {[part.fs_type, ...loc.path.map((e) => e.name)].map((name, i) => (
+            <button key={i} onClick={() => navigate({ ...loc, path: loc.path.slice(0, i) })}>
+              <ChevronRight size={14} />
+              {i ? name : "P" + part.id + " · " + name}
             </button>
           ))}
         </div>
-
-        {dirError && <div className="error-banner">{dirError}</div>}
-
-        <div className="split-grid">
-          <div className="table-wrap" style={{ maxHeight: 300 }}>
+        <IconButton
+          label="Refresh directory"
+          disabled={!listing?.result && !listing?.error}
+          onClick={() => void load(loc)}
+        >
+          <RefreshCw size={15} />
+        </IconButton>
+      </div>
+      {listing?.error && <p className="error-banner">{listing.error}</p>}
+      {listing?.result ? (
+        <>
+          <div className="dir-meta">
+            <Clock3 size={13} /> Directory listing {chip(listing.result.audit_id)} ·{" "}
+            {entries.length} entries
+          </div>
+          <div className="table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
                   <th>Name</th>
                   <th>Type</th>
                   <th>Inode</th>
-                  <th>Actions</th>
+                  <th>Metadata</th>
                 </tr>
               </thead>
               <tbody>
-                {dirLoading ? (
-                  <tr>
-                    <td colSpan={4} className="muted">
-                      Running fls...
-                    </td>
-                  </tr>
-                ) : entries.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="muted">
-                      No directory entries.
-                    </td>
-                  </tr>
-                ) : (
-                  entries.map((entry, idx) => {
-                    const isDir = entry.entry_type.startsWith("d/");
-                    return (
-                      <tr key={`${entry.inode}-${entry.name}-${idx}`}>
-                        <td className="mono">
-                          {isDir ? (
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              style={{ border: "none", background: "transparent", padding: 0 }}
-                              onClick={() => handleEnterDir(entry)}
-                            >
-                              <Folder size={13} color="#60a5fa" />
-                              <span>{entry.name}</span>
-                            </button>
-                          ) : (
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                              <FileText size={13} color="#9aa6b4" />
-                              <span>{entry.name}</span>
-                            </span>
-                          )}
-                          {entry.deleted && (
-                            <span className="badge badge-rejected" style={{ marginLeft: 6 }}>
-                              deleted
-                            </span>
-                          )}
-                        </td>
-                        <td className="mono muted">{entry.entry_type}</td>
-                        <td className="mono">{entry.inode}</td>
-                        <td>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => handleInspectInode(entry)}
-                          >
-                            istat
-                          </button>
-                          {entry.entry_type.startsWith("r/r") && selectedPartId && (
-                            <button
-                              className="btn btn-sm"
-                              onClick={() =>
-                                focus({
-                                  partition_id: selectedPartId,
-                                  inode: entry.inode,
-                                  name:
-                                    "/" +
-                                    [...breadcrumbs.slice(1).map((c) => c.label), entry.name].join(
-                                      "/"
-                                    ) +
-                                    (entry.deleted ? " (deleted)" : ""),
-                                })
-                              }
-                            >
-                              Open file
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="panel-card" style={{ marginBottom: 0 }}>
-            <div className="panel-header">
-              <span className="panel-title">
-                Inode Metadata {istatTarget ? `(${istatTarget})` : ""}
-              </span>
-            </div>
-            {istatLoading ? (
-              <p className="muted">Running istat...</p>
-            ) : istatResult ? (
-              <pre className="pre-box">{istatResult.stdout || istatResult.stderr}</pre>
-            ) : (
-              <p className="muted">
-                Select an entry and click istat to inspect $SI / $FN timestamps and data runs.
-              </p>
-            )}
-          </div>
-        </div>
-      </div>
-
-      <div className="panel-card">
-        <div className="panel-header">
-          <span className="panel-title">Extracted Artifacts ({extractedFiles.length})</span>
-        </div>
-        <div className="split-grid">
-          <div className="table-wrap" style={{ maxHeight: 300 }}>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Original Path</th>
-                  <th>Size</th>
-                  <th>SHA-256</th>
-                  <th>Audit</th>
-                </tr>
-              </thead>
-              <tbody>
-                {extractedFiles.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="muted">
-                      No extracted files recorded for this source.
-                    </td>
-                  </tr>
-                ) : (
-                  extractedFiles.map((ef) => (
-                    <tr key={ef.id} className={ef.id === selectedFileId ? "row-highlight" : ""}>
-                      <td className="mono">
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            padding: 0,
-                            textAlign: "left",
-                          }}
-                          onClick={() => handleSelectExtractedRow(ef)}
-                        >
-                          p{ef.partition_id} · {ef.original_path}
-                        </button>
-                      </td>
-                      <td className="mono">{ef.size_bytes} B</td>
-                      <td className="mono muted" title={ef.sha256}>
-                        {ef.sha256.slice(0, 12)}
-                      </td>
+                {entries.map((e, i) => {
+                  const isDir = folder(e),
+                    regular = e.entry_type.startsWith("r/r");
+                  const path =
+                    "/" +
+                    [...loc.path, e].map((f) => f.name).join("/") +
+                    (e.deleted ? " (deleted)" : "");
+                  return (
+                    <tr key={i}>
                       <td>
                         <button
-                          type="button"
-                          className="audit-chip"
-                          onClick={() => onSelectAuditId(ef.audit_id)}
+                          className="entry-name"
+                          disabled={!isDir && !regular}
+                          onClick={() =>
+                            isDir
+                              ? navigate({ ...loc, path: [...loc.path, e] })
+                              : focus({ name: path, partition_id: part.id, inode: e.inode })
+                          }
                         >
-                          #{ef.audit_id}
+                          {isDir ? <Folder size={15} /> : <File size={15} />} {e.name}
                         </button>
+                        {e.deleted && <span className="danger"> Deleted</span>}
+                      </td>
+                      <td title={e.entry_type}>
+                        {isDir
+                          ? "Folder"
+                          : regular
+                            ? "File"
+                            : e.entry_type.toLowerCase().startsWith("v/")
+                              ? "Virtual"
+                              : e.entry_type}
+                      </td>
+                      <td className="mono">{e.inode}</td>
+                      <td>
+                        <IconButton
+                          label={"Inspect metadata for " + e.name}
+                          onClick={() => void inspect(e)}
+                        >
+                          <FileSearch size={15} />
+                        </IconButton>
                       </td>
                     </tr>
-                  ))
-                )}
+                  );
+                })}
               </tbody>
             </table>
           </div>
-
-          <div className="panel-card" style={{ marginBottom: 0 }}>
-            <div className="panel-header">
-              <span className="panel-title">
-                File Viewer{" "}
-                {selectedFile
-                  ? `(${selectedFile.original_path})`
-                  : inspectResult
-                    ? `(${inspectResult.original_path})`
-                    : ""}
-              </span>
-            </div>
-
-            {selectedFileId !== null && (
-              <div
-                style={{
-                  display: "flex",
-                  gap: 6,
-                  marginBottom: 8,
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                }}
-              >
-                {isImageFile && (
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${showImagePreview ? "btn-primary" : ""}`}
-                    onClick={() => setShowImagePreview(true)}
-                  >
-                    image
-                  </button>
-                )}
-                {(["text", "hex", "strings"] as InspectMode[]).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    className={`btn btn-sm ${!showImagePreview && inspectMode === m ? "btn-primary" : ""}`}
-                    onClick={() => handleInspectExtracted(selectedFileId, m, inspectOffset)}
-                  >
-                    {m}
-                  </button>
-                ))}
-                {!showImagePreview && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={inspectOffset === 0}
-                      onClick={() =>
-                        handleInspectExtracted(
-                          selectedFileId,
-                          inspectMode,
-                          Math.max(0, inspectOffset - 8192)
-                        )
-                      }
-                    >
-                      Prev 8K
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={
-                        !inspectResult ||
-                        inspectOffset + inspectResult.bytes_read >= inspectResult.total_size_bytes
-                      }
-                      onClick={() =>
-                        handleInspectExtracted(selectedFileId, inspectMode, inspectOffset + 8192)
-                      }
-                    >
-                      Next 8K
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
-
-            {inspectError && <div className="error-banner">{inspectError}</div>}
-            {showImagePreview && selectedFile ? (
-              <div>
-                <div className="muted mono" style={{ fontSize: 11, marginBottom: 6 }}>
-                  {selectedFile.size_bytes} bytes | sha256 {selectedFile.sha256.slice(0, 16)}
-                </div>
-                <img
-                  src={`/api/cases/${encodeURIComponent(caseName)}/extracted/${selectedFile.id}/raw`}
-                  alt={selectedFile.original_path}
-                  style={{
-                    maxWidth: "100%",
-                    maxHeight: 300,
-                    borderRadius: 4,
-                    border: "1px solid var(--border)",
-                  }}
-                />
-              </div>
-            ) : inspectLoading ? (
-              <p className="muted">Reading file slice...</p>
-            ) : inspectResult ? (
-              <>
-                <div className="muted mono" style={{ fontSize: 11, marginBottom: 6 }}>
-                  offset {inspectResult.offset} | read {inspectResult.bytes_read} /{" "}
-                  {inspectResult.total_size_bytes} bytes | sha256{" "}
-                  {inspectResult.sha256.slice(0, 16)}
-                </div>
-                <pre className="pre-box">{inspectResult.content || "(empty slice)"}</pre>
-              </>
-            ) : (
-              <p className="muted">
-                Click an extracted file to inspect image, text, hex, or strings.
-              </p>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
+        </>
+      ) : (
+        !listing?.error && <p>Loading directory…</p>
+      )}
+      {details && (
+        <>
+          <h3>
+            {details.name} {details.data && chip(details.data.audit_id)}
+          </h3>
+          <pre className="pre-box">
+            {details.error || details.data?.stdout || details.data?.stderr || "Loading metadata…"}
+          </pre>
+        </>
+      )}
+    </section>
   );
+  return { explorer, body: directory || properties, source: source.evidence_id };
 }

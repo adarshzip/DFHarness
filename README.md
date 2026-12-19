@@ -6,7 +6,7 @@ Auditable, read-only multi-image disk forensics harness for Windows systems and 
 
 - `worker/`: Network-isolated Linux container (`network_mode: none`) containing The Sleuth Kit, `ewf-tools`, .NET runtime, EZ Tools (`MFTECmd`, `RECmd`, `EvtxECmd`, `PECmd`, `LECmd`, `JLECmd`, `AmcacheParser`, `AppCompatCacheParser`), and the `dfworker` Python package.
 - `backend/`: FastAPI server (`app/main.py`) exposing case management, read-only DuckDB queries, audited container bridges (`app/worker_bridge.py`), findings verification, reproducible report exports (`app/export/`), and a bounded forensic agent loop (`app/agent/`) supporting OpenAI, Anthropic, Gemini, and OpenAI-compatible endpoints.
-- `frontend/`: React + TypeScript workbench (`Evidence`, `Artifacts (SQL)`, `Findings`, `Audit Log`, and live streaming `AgentPanel`).
+- `frontend/`: React + TypeScript workbench (`Evidence`, `Files`, `SQL`, `Findings`, `Audit`, `Coverage`, and live streaming `AgentPanel`).
 - Evidence is mounted read-only (`/evidence:ro`) inside the worker.
 - Every tool execution (intake, human query, or agent action) is recorded in an append-only `audit_log` table in `case.sqlite` with UTC timestamps, command lines, exit codes, and SHA-256 hashes.
 - Parsed artifacts are ingested into `artifacts.duckdb` for structured SQL querying.
@@ -251,10 +251,19 @@ or extra keys, missed questions, tool errors, elapsed time and usage alongside
 the raw answer. The canary checks only one exact instruction. Inspect the trace
 for subtler failures. The exercise does not measure general forensic accuracy.
 
+## Workspace controls
+
+Use Ctrl+B (Cmd+B on macOS) to toggle the explorer and Ctrl+J (Cmd+J) to toggle
+the investigation pane outside text fields. Drag a divider or focus it and use
+the arrow keys to resize. Double-click to reset its width. On narrow screens,
+Escape dismisses an open side panel. Switching views within a case preserves
+the directory, filters and SQL draft. Select a shortened path or hash to expand
+it. The copy button always copies the full value.
+
 ## Files and manual verification
 
-Open **Files** to search regular file records across the case, or choose **Open
-file** in the Evidence browser. A citation with a registered extraction opens via
+Open **Files** to search regular file records across the case, or select a file
+in the Evidence browser. A citation with a registered extraction opens via
 **Inspect file**. Query rows containing partition_id, inode and name also link to
 the indexed file. Each search returns up to 100 rows per page. Dates filter the
 indexed modification day, inclusively. Deleted markers are filename annotations

@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useState, useRef } from "react";
-import { Database, FolderSearch, Plus, ScrollText, Settings, ShieldAlert } from "lucide-react";
+import {
+  Database,
+  FolderSearch,
+  Plus,
+  ScrollText,
+  Settings,
+  Fingerprint,
+  HardDrive,
+  Bookmark,
+  ChartNoAxesColumn,
+  ListChecks,
+  History,
+  Search,
+} from "lucide-react";
 import {
   getAuditLog,
+  caseRequest,
   getCaseSummary,
   getProviderStatus,
   listCases,
@@ -23,8 +37,9 @@ import { Review, Coverage } from "./components/Review";
 import { AgentPanel } from "./components/AgentPanel";
 import { ArtifactTables } from "./components/ArtifactTables";
 import { AuditLog } from "./components/AuditLog";
-import { Files, type Target } from "./components/Files";
-import { EvidenceTree } from "./components/EvidenceTree";
+import { Files, type Target, type Note } from "./components/Files";
+import { usePanels, View, Status, Disclosure } from "./components/Workspace";
+import { useEvidence } from "./components/EvidenceTree";
 import { FindingsBoard } from "./components/FindingsBoard";
 import { IntakeModal } from "./components/IntakeModal";
 import { ModelSettingsModal } from "./components/ModelSettingsModal";
@@ -79,18 +94,8 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [fileFocus, setFileFocus] = useState<{
-    caseName: string;
-    target: Target | number;
-    key: number;
-  }>();
-  function focusFile(target: Target | number) {
-    setFileFocus({ caseName: activeCaseName, target, key: Date.now() });
-    setHighlightedAuditId(null);
-    setActiveTab("files");
-  }
-  const [activeTab, setActiveTab] = useState<TabId>("evidence");
-  const [highlightedAuditId, setHighlightedAuditId] = useState<number | null>(null);
+  const panels = usePanels();
+  const [notes, setNotes] = useState<Note[]>([]);
   const [targetCase, setTargetCase] = useState<string>();
   const [showIntakeModal, setShowIntakeModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
@@ -115,15 +120,17 @@ export function App() {
     if (!caseName) return;
     setLoadError(null);
     try {
-      const [sumRes, auditRes, extractedRes, findingsRes, msgsRes] = await Promise.all([
+      const [sumRes, auditRes, extractedRes, findingsRes, msgsRes, saved] = await Promise.all([
         getCaseSummary(caseName),
         getAuditLog(caseName, 500, 0),
         listExtractedFiles(caseName),
         listFindings(caseName),
         listMessages(caseName),
+        caseRequest<Note[]>(caseName, "bookmarks"),
       ]);
       if (currentCase.current !== caseName) return;
       setLoadedCase(caseName);
+      setNotes(saved);
       setSummary(sumRes);
       setAuditEntries(auditRes);
       setExtractedFiles(extractedRes);
@@ -153,7 +160,7 @@ export function App() {
   }, [refreshCases]);
 
   useEffect(() => {
-    setHighlightedAuditId(null);
+    panels.close();
     if (activeCaseName) {
       void refreshActiveCase(activeCaseName);
     }
@@ -164,23 +171,22 @@ export function App() {
     sessionStorage.setItem(MODEL_STORAGE_KEY, JSON.stringify(next));
   }
 
-  function handleJumpToAudit(auditId: number) {
-    setHighlightedAuditId(auditId);
-  }
-
-  const unverifiedCount = findings.filter((f) => f.status === "unverified").length;
-
+  const newCase = () => {
+    setTargetCase(undefined);
+    setShowIntakeModal(true);
+  };
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand">
-            <ShieldAlert size={16} color="#3b82f6" />
+            <Fingerprint size={21} />
             <span>DFHarness</span>
           </div>
 
           <select
-            className="select mono"
+            aria-label="Active case"
+            className="select case-picker"
             value={activeCaseName}
             onChange={(e) => setActiveCaseName(e.target.value)}
             disabled={cases.length === 0}
@@ -192,43 +198,27 @@ export function App() {
                 const key = c.case_dir_name || c.name;
                 return (
                   <option key={c.id} value={key}>
-                    {c.name} ({c.status})
+                    {c.name}
                   </option>
                 );
               })
             )}
           </select>
 
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => {
-              setTargetCase(undefined);
-              setShowIntakeModal(true);
-            }}
-          >
-            <Plus size={13} />
+          <button className="btn btn-sm" onClick={newCase} aria-label="New case">
+            <Plus size={14} />
             <span>New case</span>
           </button>
         </div>
-
         <div className="topbar-right">
-          {summary && (
-            <span className="pill mono">
-              {summary.evidence.length} source{summary.evidence.length === 1 ? "" : "s"}
-            </span>
-          )}
-          <button type="button" className="btn btn-sm" onClick={() => setShowSettingsModal(true)}>
-            <Settings size={13} />
-            <span>{modelConfig.provider}</span>
-            {(modelConfig.apiKey ||
-              (providerStatus &&
-                modelConfig.provider !== "openai_compatible" &&
-                providerStatus.providers[modelConfig.provider])) && (
-              <span className="badge badge-verified" style={{ padding: "0 4px" }}>
-                key
-              </span>
-            )}
+          {summary && panels.controls}
+          <button
+            className="icon-action"
+            title="Model settings"
+            aria-label="Model settings"
+            onClick={() => setShowSettingsModal(true)}
+          >
+            <Settings size={16} />
           </button>
         </div>
       </header>
@@ -242,179 +232,41 @@ export function App() {
       )}
 
       {!activeCaseName || loadedCase !== activeCaseName || !summary ? (
-        <div className="pane-body">
-          <div className="panel-card" style={{ maxWidth: 560, margin: "40px auto" }}>
-            <div className="panel-header">
-              <span className="panel-title">No Forensic Case Selected</span>
-            </div>
-            <p className="muted">
-              Run intake on a disk or removable media image (.dd, .raw, .E01) to compute its SHA-256
-              hash, discover partitions, and populate case.sqlite and artifacts.duckdb.
-            </p>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                setTargetCase(undefined);
-                setShowIntakeModal(true);
-              }}
-            >
-              <Plus size={14} />
-              <span>Run Image Intake</span>
-            </button>
-          </div>
+        <div className="empty-workspace">
+          <Fingerprint size={36} />
+          <h1>{activeCaseName && !loadError ? "Opening case…" : "Start an investigation"}</h1>
+          <button className="btn btn-primary" onClick={newCase}>
+            <Plus size={15} /> New case
+          </button>
         </div>
       ) : (
-        <div className="workspace">
-          <div className="left-pane">
-            <nav className="tabs">
-              <button
-                type="button"
-                className={`tab-btn ${activeTab === "evidence" ? "active" : ""}`}
-                onClick={() => setActiveTab("evidence")}
-              >
-                <FolderSearch size={14} />
-                <span>Evidence</span>
-                <span className="tab-count">{summary.evidence.length}</span>
-              </button>
-
-              <button
-                type="button"
-                className={"tab-btn " + (activeTab === "files" ? "active" : "")}
-                onClick={() => {
-                  setFileFocus(undefined);
-                  setActiveTab("files");
-                }}
-              >
-                Files
-              </button>
-              <button
-                type="button"
-                className={`tab-btn ${activeTab === "artifacts" ? "active" : ""}`}
-                onClick={() => setActiveTab("artifacts")}
-              >
-                <Database size={14} />
-                <span>Artifacts (SQL)</span>
-                <span className="tab-count">{Object.keys(summary.artifact_tables).length}</span>
-              </button>
-
-              <button
-                type="button"
-                className={`tab-btn ${activeTab === "findings" ? "active" : ""}`}
-                onClick={() => setActiveTab("findings")}
-              >
-                <ShieldAlert size={14} />
-                <span>Findings</span>
-                <span className="tab-count">
-                  {unverifiedCount > 0 ? `${unverifiedCount} new` : findings.length}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className={`tab-btn ${activeTab === "audit" ? "active" : ""}`}
-                onClick={() => setActiveTab("audit")}
-              >
-                <ScrollText size={14} />
-                <span>Audit Log</span>
-                <span className="tab-count">
-                  {auditEntries.filter((e) => e.initiator === "agent").length}
-                </span>
-              </button>
-              <button
-                className={"tab-btn " + (activeTab === "coverage" ? "active" : "")}
-                onClick={() => setActiveTab("coverage")}
-              >
-                Coverage
-              </button>
-            </nav>
-
-            <div className="pane-body">
-              {activeTab === "files" && (
-                <Files
-                  key={activeCaseName + fileFocus?.key}
-                  caseName={activeCaseName}
-                  summary={summary}
-                  files={extractedFiles}
-                  initial={fileFocus?.caseName === activeCaseName ? fileFocus.target : undefined}
-                  open={handleJumpToAudit}
-                  refresh={() => void refreshActiveCase(activeCaseName)}
-                />
-              )}
-              {activeTab === "coverage" && (
-                <Coverage report={summary.coverage} open={handleJumpToAudit} />
-              )}
-              {activeTab === "evidence" && (
-                <EvidenceTree
-                  key={summary.case.id + summary.evidence.length}
-                  focus={focusFile}
-                  sources={summary.evidence}
-                  onAdd={() => {
-                    setTargetCase(activeCaseName);
-                    setShowIntakeModal(true);
-                  }}
-                  caseName={activeCaseName}
-                  partitions={summary.partitions}
-                  extractedFiles={extractedFiles}
-                  onSelectAuditId={handleJumpToAudit}
-                  onAuditRecorded={() => {
-                    void getAuditLog(activeCaseName, 500, 0).then((rows) => {
-                      if (currentCase.current === activeCaseName) setAuditEntries(rows);
-                    });
-                  }}
-                />
-              )}
-
-              {activeTab === "artifacts" && (
-                <ArtifactTables
-                  caseName={activeCaseName}
-                  artifactTables={summary.artifact_tables}
-                  onAuditRecorded={() => {
-                    void refreshActiveCase(activeCaseName);
-                  }}
-                />
-              )}
-
-              {activeTab === "findings" && (
-                <FindingsBoard
-                  caseName={activeCaseName}
-                  findings={findings}
-                  onFindingsChanged={() => {
-                    void refreshActiveCase(activeCaseName);
-                  }}
-                  onSelectAuditId={handleJumpToAudit}
-                />
-              )}
-
-              {activeTab === "audit" && (
-                <AuditLog entries={auditEntries} open={handleJumpToAudit} />
-              )}
-            </div>
-          </div>
-
-          {highlightedAuditId !== null && (
-            <Review
-              key={activeCaseName + ":" + highlightedAuditId}
+        <Desk
+          key={summary.case.id}
+          caseName={activeCaseName}
+          summary={summary}
+          audit={auditEntries}
+          files={extractedFiles}
+          notes={notes}
+          setNotes={setNotes}
+          findings={findings}
+          panels={panels}
+          add={() => {
+            setTargetCase(activeCaseName);
+            setShowIntakeModal(true);
+          }}
+          refresh={() => refreshActiveCase(activeCaseName)}
+          agent={(open) => (
+            <AgentPanel
               caseName={activeCaseName}
-              focus={focusFile}
-              id={highlightedAuditId}
-              findings={findings}
-              close={() => setHighlightedAuditId(null)}
-              refresh={() => void refreshActiveCase(activeCaseName)}
-              select={handleJumpToAudit}
+              messages={messages}
+              modelConfig={modelConfig}
+              onTurnComplete={() => refreshActiveCase(activeCaseName)}
+              onSelectAuditId={open}
+              onOpenSettings={() => setShowSettingsModal(true)}
+              onUpdateModelConfig={handleSaveModelConfig}
             />
           )}
-          <AgentPanel
-            key={activeCaseName}
-            caseName={activeCaseName}
-            messages={messages}
-            modelConfig={modelConfig}
-            onTurnComplete={() => refreshActiveCase(activeCaseName)}
-            onSelectAuditId={handleJumpToAudit}
-            onOpenSettings={() => setShowSettingsModal(true)}
-            onUpdateModelConfig={handleSaveModelConfig}
-          />
-        </div>
+        />
       )}
 
       {showIntakeModal && (
@@ -423,7 +275,7 @@ export function App() {
           onClose={() => setShowIntakeModal(false)}
           onSuccess={(newCaseName) => {
             setShowIntakeModal(false);
-            setActiveTab("evidence");
+
             void refreshCases(newCaseName);
             if (newCaseName === activeCaseName) void refreshActiveCase(newCaseName);
           }}
@@ -439,5 +291,187 @@ export function App() {
         />
       )}
     </div>
+  );
+}
+
+type DeskProps = {
+  caseName: string;
+  summary: CaseSummary;
+  files: ExtractedFile[];
+  audit: AuditEntry[];
+  findings: Finding[];
+  notes: Note[];
+  setNotes: (items: Note[]) => void;
+  add: () => void;
+  refresh: () => void;
+  panels: ReturnType<typeof usePanels>;
+  agent: (open: (id: number) => void) => React.ReactNode;
+};
+const tabs = [
+  ["evidence", "Evidence", HardDrive],
+  ["files", "Files", FolderSearch],
+  ["artifacts", "SQL", Database],
+  ["findings", "Findings", ListChecks],
+  ["audit", "Audit", ScrollText],
+  ["coverage", "Coverage", ChartNoAxesColumn],
+] as const;
+
+function Desk({
+  caseName,
+  summary,
+  files,
+  audit,
+  findings,
+  notes,
+  setNotes,
+  refresh,
+  add,
+  panels,
+  agent,
+}: DeskProps) {
+  const [tab, setTab] = useState<TabId>("evidence");
+  const [citation, setCitation] = useState<number>();
+  const [request, setRequest] = useState<{ target: Target | number | Note }>();
+  function go(id: TabId) {
+    setTab(id);
+    panels.close();
+  }
+  function focus(target: Target | number | Note) {
+    setRequest({ target });
+    setCitation(undefined);
+    go("files");
+  }
+  const { explorer, body, source } = useEvidence({
+    caseName,
+    sources: summary.evidence,
+    partitions: summary.partitions,
+    files,
+    add,
+    activate: () => go("evidence"),
+    focus,
+    open: setCitation,
+    refresh,
+  });
+  function group(saved: boolean) {
+    const items = notes.filter((n) => (n.kind === "search") === saved);
+    const Icon = saved ? Search : Bookmark;
+    return (
+      <Disclosure title={saved ? "Saved searches" : "Bookmarks"} extra={items.length}>
+        {items.length === 0 ? (
+          <span className="muted">{saved ? "No saved searches" : "No bookmarks"}</span>
+        ) : (
+          items.map((n) => (
+            <button
+              className="rail-note"
+              key={n.id}
+              title={n.label}
+              onClick={() =>
+                n.kind === "audit" ? setCitation(n.audit_id) : focus(saved ? n : n.file)
+              }
+            >
+              <Icon size={14} />
+              <span>{n.label}</span>
+            </button>
+          ))
+        )}
+      </Disclosure>
+    );
+  }
+  return (
+    <>
+      <div className="workspace">
+        {panels.shade}
+        {panels.pane(
+          "left",
+          <aside className="explorer" aria-label="Evidence explorer">
+            {explorer}
+            <div className="saved">
+              {group(false)}
+              {group(true)}
+            </div>
+          </aside>
+        )}
+        <main className="left-pane">
+          <nav className="tabs" aria-label="Case views">
+            {tabs.map(([id, label, Icon]) => (
+              <button
+                key={id}
+                className={"tab-btn" + (id === tab ? " active" : "")}
+                aria-current={tab === id ? "page" : undefined}
+                onClick={() => go(id)}
+              >
+                <Icon size={15} />
+                {label}
+                {id === "findings" && findings.length > 0 && (
+                  <span className="tab-count">{findings.length}</span>
+                )}
+              </button>
+            ))}
+          </nav>
+          <View active={tab === "evidence"}>{body}</View>
+          <View active={tab === "files"}>
+            <Files
+              caseName={caseName}
+              summary={summary}
+              files={files}
+              request={request}
+              notes={notes}
+              setNotes={setNotes}
+              open={setCitation}
+              refresh={refresh}
+            />
+          </View>
+          <View active={tab === "artifacts"}>
+            <ArtifactTables
+              caseName={caseName}
+              artifactTables={summary.artifact_tables}
+              onAuditRecorded={refresh}
+            />
+          </View>
+          <View active={tab === "findings"}>
+            <FindingsBoard
+              caseName={caseName}
+              findings={findings}
+              onFindingsChanged={refresh}
+              onSelectAuditId={setCitation}
+            />
+          </View>
+          <View active={tab === "audit"}>
+            <AuditLog entries={audit} open={setCitation} />
+          </View>
+          <View active={tab === "coverage"}>
+            <Coverage report={summary.coverage} open={setCitation} />
+          </View>
+        </main>
+        {panels.pane("right", agent(setCitation))}
+        {citation != null && (
+          <Review
+            key={citation}
+            caseName={caseName}
+            id={citation}
+            findings={findings}
+            focus={focus}
+            close={() => setCitation(undefined)}
+            refresh={refresh}
+            select={setCitation}
+          />
+        )}
+      </div>
+      <footer className="statusbar">
+        <Status state={summary.case.status} />
+        <span>
+          {summary.evidence.length} {summary.evidence.length === 1 ? "source" : "sources"}
+        </span>
+        <span>
+          {(summary.artifact_tables.filesystem_entries || 0).toLocaleString()} indexed records
+        </span>
+        <span>{findings.length} findings</span>
+        <button onClick={() => go("audit")}>
+          <History size={13} />
+          {summary.audit_log_count.toLocaleString()} audit records
+        </button>
+        <span>{tab === "evidence" ? source : ""} &nbsp; UTC</span>
+      </footer>
+    </>
   );
 }

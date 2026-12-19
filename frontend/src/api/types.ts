@@ -13,6 +13,7 @@ export interface Evidence {
   acquired_at: string;
   host_path: string;
   format: string;
+  verification: { id: number; timestamp_utc: string; exit_code: number } | null;
   intake_errors: { id: number; tool_name: string; exit_code: number }[];
   diagnostic: string;
   image_path: string;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { caseRequest, inspectExtractedFile } from "../api/client";
 import type { CaseSummary, ExtractedFile, InspectMode, InspectResult } from "../api/types";
 
@@ -39,7 +39,7 @@ function query(f: Filters, offset = 0) {
     offset,
   };
 }
-type Note = {
+export type Note = {
   id: number;
   label: string;
   kind: string;
@@ -64,22 +64,34 @@ type Props = {
   caseName: string;
   summary: CaseSummary;
   files: ExtractedFile[];
-  initial?: Target | number;
+  request?: { target: Target | number | Note };
+  notes: Note[];
+  setNotes: (notes: Note[]) => void;
   open: (id: number) => void;
   refresh: () => void;
 };
-export function Files({ caseName, summary, files, initial, open, refresh }: Props) {
+export function Files({
+  caseName,
+  summary,
+  files,
+  request,
+  notes,
+  setNotes,
+  open,
+  refresh,
+}: Props) {
   const [filters, setFilters] = useState(empty);
   const [applied, setApplied] = useState(empty);
   const [page, setPage] = useState(0);
   const [results, setResults] = useState<Results>();
-  const [notes, setNotes] = useState<Note[]>([]);
+
   const [label, setLabel] = useState("");
   const [pid, setPid] = useState(summary.partitions.find((p) => p.profile !== "unsupported")?.id);
   const [prefix, setPrefix] = useState("/");
-  const [target, setTarget] = useState<Target | undefined>(
-    typeof initial === "object" ? initial : undefined
-  );
+  const [target, setTarget] = useState<Target>();
+  const handled = useRef<Props["request"]>();
+  const initialized = useRef(false);
+  const section = useRef<HTMLDivElement>(null);
   const [image, setImage] = useState<{
     audit_id: number;
     image_base64: string;
@@ -128,12 +140,24 @@ export function Files({ caseName, summary, files, initial, open, refresh }: Prop
     setPreview(await inspectExtractedFile(caseName, id, mode, offset, 8192));
   }
   useEffect(() => {
+    if (busy || (initialized.current && request === handled.current)) return;
+    const first = !initialized.current;
+    initialized.current = true;
+    handled.current = request;
+    const item = request?.target;
     void task(async () => {
-      setNotes(await caseRequest<Note[]>(caseName, "bookmarks"));
-      if (typeof initial === "number") await inspect(initial);
-      if (summary.artifact_tables.filesystem_entries) await search();
+      if (item && typeof item === "object" && "filters" in item) {
+        setTarget(undefined);
+        setPreview(undefined);
+        await search(item.filters);
+      } else {
+        if (typeof item === "number") await inspect(item);
+        else if (item) select(item);
+        if (first && summary.artifact_tables.filesystem_entries) await search();
+      }
+      if (request) requestAnimationFrame(() => section.current?.scrollIntoView({ block: "start" }));
     });
-  }, []);
+  }, [request, busy]);
   async function bookmark(file?: Target) {
     setNotes(
       await caseRequest<Note[]>(
@@ -409,6 +433,7 @@ export function Files({ caseName, summary, files, initial, open, refresh }: Prop
         {busy && <p role="status">Working…</p>}
         {error && <div className="error-banner">{error}</div>}
       </section>
+      <div ref={section} />
       {(target || preview) && (
         <section className="panel-card">
           {target && (

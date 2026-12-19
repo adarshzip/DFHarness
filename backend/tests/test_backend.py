@@ -1703,9 +1703,13 @@ def test_integrity_and_export_fail_closed(seeded_env):
     client = TestClient(app)
     root = "/api/cases/demo_case/"
     assert client.post(root + "sources/E001/verify").json()["matches"]
+    assert client.get(root + "summary").json()["evidence"][0]["verification"]["exit_code"] == 0
     image.write_bytes(b"xyz")
     failed = client.post(root + "sources/E001/verify").json()
     assert not failed["matches"]
+    latest = client.get(root + "summary").json()["evidence"][0]["verification"]
+    assert latest["id"] == failed["audit_id"]
+    assert latest["exit_code"] == 1
     assert (
         client.get(root + "audit/" + str(failed["audit_id"])).json()["entry"][
             "exit_code"
