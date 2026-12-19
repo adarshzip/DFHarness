@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
-from app.config import WORKER_IMAGE, get_case_dir, validate_case_name
+from app.config import WORKER_IMAGE, get_case_dir
 
 
 class WorkerError(RuntimeError):
@@ -28,61 +30,51 @@ class WorkerBridge:
         cmd = ["docker", "run", "--rm", "--network", "none"]
         if evidence_dir is not None:
             cmd.extend(["-v", f"{evidence_dir}:/evidence:ro"])
-        cmd.extend(["-v", f"{case_dir}:/case", self.worker_image, "python3", "-m", "dfworker.cli"])
+        cmd.extend(
+            [
+                "-v",
+                f"{case_dir}:/case",
+                self.worker_image,
+                "python3",
+                "-m",
+                "dfworker.cli",
+            ]
+        )
         cmd.extend(cli_args)
 
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+            detail = (
+                proc.stderr.strip()
+                or proc.stdout.strip()
+                or f"exit code {proc.returncode}"
+            )
             raise WorkerError(f"Worker command failed: {detail}")
         try:
             return json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
             raise WorkerError(f"Invalid JSON from worker: {proc.stdout[:500]}") from exc
 
-    def _load_evidence_dir(self, case_dir: Path) -> Path:
-        meta_path = case_dir / "case_meta.json"
-        if not meta_path.is_file():
-            raise FileNotFoundError(
-                f"case_meta.json not found in {case_dir}; cannot locate host disk image"
-            )
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        host_image = Path(meta["host_image_path"]).resolve()
-        if not host_image.is_file():
-            raise FileNotFoundError(f"Host disk image not found: {host_image}")
-        return host_image.parent
-
-    def run_intake(self, image_path: Path, case_name: str) -> dict:
-        """Initialize a case directory, record host image path, and run baseline intake."""
-        safe_name = validate_case_name(case_name)
-        abs_image = image_path.resolve()
-        if not abs_image.is_file():
-            raise FileNotFoundError(f"Disk image not found: {abs_image}")
-
-        case_dir = get_case_dir(safe_name)
-        case_dir.mkdir(parents=True, exist_ok=True)
-        meta_path = case_dir / "case_meta.json"
-        meta_path.write_text(
-            json.dumps(
-                {"host_image_path": str(abs_image), "case_name": safe_name},
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-        return self._run_docker(
-            case_dir=case_dir,
-            evidence_dir=abs_image.parent,
-            cli_args=[
-                "intake",
-                "--image",
-                f"/evidence/{abs_image.name}",
-                "--case-dir",
-                "/case",
-                "--case-name",
-                safe_name,
-            ],
-        )
+    def _load_evidence_dir(self, case_dir: Path, partition_id: int) -> Path:
+        db = case_dir / "case.sqlite"
+        if not db.is_file():
+            raise FileNotFoundError("Case not found")
+        with closing(sqlite3.connect(db)) as conn:
+            source = conn.execute(
+                """SELECT host_path,image_path,image_size_bytes
+                FROM evidence JOIN partitions USING(evidence_id) WHERE partitions.id=?""",
+                (partition_id,),
+            ).fetchone()
+        if source is None:
+            raise ValueError("Unknown partition")
+        host = Path(source[0])
+        if (
+            not host.is_file()
+            or host.name != Path(source[1]).name
+            or host.stat().st_size != source[2]
+        ):
+            raise FileNotFoundError(f"Source unavailable or changed: {host}")
+        return host.parent
 
     def run_list_dir(
         self,
@@ -93,7 +85,7 @@ class WorkerBridge:
     ) -> dict:
         """List directory entries via TSK fls inside the worker container."""
         case_dir = get_case_dir(case_name)
-        evidence_dir = self._load_evidence_dir(case_dir)
+        evidence_dir = self._load_evidence_dir(case_dir, partition_id)
         args = [
             "list-dir",
             "--case-dir",
@@ -105,7 +97,9 @@ class WorkerBridge:
         ]
         if inode:
             args.extend(["--inode", inode])
-        return self._run_docker(case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args)
+        return self._run_docker(
+            case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args
+        )
 
     def run_istat(
         self,
@@ -116,7 +110,7 @@ class WorkerBridge:
     ) -> dict:
         """Inspect inode metadata via TSK istat inside the worker container."""
         case_dir = get_case_dir(case_name)
-        evidence_dir = self._load_evidence_dir(case_dir)
+        evidence_dir = self._load_evidence_dir(case_dir, partition_id)
         args = [
             "istat",
             "--case-dir",
@@ -128,7 +122,9 @@ class WorkerBridge:
             "--initiator",
             initiator,
         ]
-        return self._run_docker(case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args)
+        return self._run_docker(
+            case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args
+        )
 
     def run_extract(
         self,
@@ -140,7 +136,7 @@ class WorkerBridge:
     ) -> dict:
         """Extract an inode via TSK icat inside the worker container."""
         case_dir = get_case_dir(case_name)
-        evidence_dir = self._load_evidence_dir(case_dir)
+        evidence_dir = self._load_evidence_dir(case_dir, partition_id)
         args = [
             "extract",
             "--case-dir",
@@ -154,7 +150,9 @@ class WorkerBridge:
         ]
         if original_path:
             args.extend(["--original-path", original_path])
-        return self._run_docker(case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args)
+        return self._run_docker(
+            case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args
+        )
 
     def run_recmd_key(
         self,
@@ -188,7 +186,7 @@ class WorkerBridge:
     ) -> dict:
         """Stream, hash (MD5/SHA-1/SHA-256), and check magic bytes for all files under a path prefix."""
         case_dir = get_case_dir(case_name)
-        evidence_dir = self._load_evidence_dir(case_dir)
+        evidence_dir = self._load_evidence_dir(case_dir, partition_id)
         args = [
             "hash-dir",
             "--case-dir",
@@ -202,7 +200,9 @@ class WorkerBridge:
             "--initiator",
             initiator,
         ]
-        return self._run_docker(case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args)
+        return self._run_docker(
+            case_dir=case_dir, evidence_dir=evidence_dir, cli_args=args
+        )
 
     def run_inspect_archive(
         self,

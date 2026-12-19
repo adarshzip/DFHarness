@@ -30,8 +30,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
-      const body = (await resp.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
+      const body = (await resp.json()) as { detail?: string | { msg: string }[] };
+      if (body.detail)
+        detail =
+          typeof body.detail === "string" ? body.detail : body.detail.map((d) => d.msg).join(", ");
     } catch {
       // Ignore parse failures on non-JSON error responses
     }
@@ -55,10 +57,14 @@ export async function runIntake(
   });
 }
 
-export async function startIntakeJob(imagePath: string, caseName?: string): Promise<IntakeJob> {
+export async function startIntakeJob(
+  imagePath: string,
+  caseName: string | undefined,
+  metadata: { add: boolean; label: string; notes: string; acquired_at: string },
+): Promise<IntakeJob> {
   return requestJson<IntakeJob>("/cases/intake/start", {
     method: "POST",
-    body: JSON.stringify({ image_path: imagePath, case_name: caseName || null }),
+    body: JSON.stringify({ ...metadata, image_path: imagePath, case_name: caseName || null }),
   });
 }
 
@@ -262,8 +268,10 @@ export async function streamChat(
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
-      const body = (await resp.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
+      const body = (await resp.json()) as { detail?: string | { msg: string }[] };
+      if (body.detail)
+        detail =
+          typeof body.detail === "string" ? body.detail : body.detail.map((d) => d.msg).join(", ");
     } catch {
       // Ignore parse failures
     }
@@ -296,6 +304,9 @@ export async function streamChat(
   }
 }
 
-export function caseRequest<T>(caseName: string, path: string, method = "GET") {
-  return requestJson<T>(`/cases/${encodeURIComponent(caseName)}/${path}`, { method });
+export function caseRequest<T>(caseName: string, path: string, method = "GET", data?: unknown) {
+  return requestJson<T>(`/cases/${encodeURIComponent(caseName)}/${path}`, {
+    method,
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
 }

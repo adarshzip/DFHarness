@@ -113,10 +113,10 @@ def detect_fs_type(fsstat_stdout: str) -> tuple[str, int]:
         sector_size = int(sec_match.group(1))
 
     fs_match = _FS_TYPE_RE.search(fsstat_stdout)
-    if not fs_match:
+    # -t prints a single token and avoids expensive full FAT chain enumeration.
+    raw_type = fs_match.group(1).strip() if fs_match else fsstat_stdout.strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_+-]+", raw_type):
         return "UNKNOWN", sector_size
-
-    raw_type = fs_match.group(1).strip()
     upper = raw_type.upper()
     if "NTFS" in upper:
         return "NTFS", sector_size
@@ -164,16 +164,14 @@ def discover_partitions(runner: AuditedRunner, image_path: Path) -> list[Partiti
         for part in raw_parts:
             fs_res = runner.run(
                 "fsstat",
-                ["fsstat", "-o", str(part["start_sector"]), str(image_path)],
+                ["fsstat", "-t", "-o", str(part["start_sector"]), str(image_path)],
             )
             fs_type = "UNKNOWN"
             sector_size = mmls_sector_size
             if fs_res.exit_code == 0:
-                fs_type, detected_sector = detect_fs_type(
+                fs_type, _ = detect_fs_type(
                     fs_res.stdout.decode("utf-8", errors="replace")
                 )
-                if detected_sector > 0:
-                    sector_size = detected_sector
             discovered.append(
                 PartitionInfo(
                     slot=part["slot"],
@@ -188,7 +186,7 @@ def discover_partitions(runner: AuditedRunner, image_path: Path) -> list[Partiti
             return discovered
 
     # Unpartitioned volume fallback
-    fs_res = runner.run("fsstat", ["fsstat", "-o", "0", str(image_path)])
+    fs_res = runner.run("fsstat", ["fsstat", "-t", "-o", "0", str(image_path)])
     if fs_res.exit_code == 0:
         fs_type, sector_size = detect_fs_type(fs_res.stdout.decode("utf-8", errors="replace"))
         length_sectors = image_path.stat().st_size // max(sector_size, 1)
@@ -440,38 +438,20 @@ def hash_and_identify_directory(
     started = time.monotonic()
     d_conn = duckdb.connect(str(duckdb_path), read_only=True)
     try:
-        tables = {
-            r[0]
-            for r in d_conn.execute(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
-            ).fetchall()
-        }
-        if "mft_entries" not in tables:
-            raise RuntimeError("mft_entries table is not present in artifacts.duckdb")
-
-        mft_cols = {r[0] for r in d_conn.execute("DESCRIBE mft_entries").fetchall()}
-        ads_cond = "AND COALESCE(IsAds, false) = false" if "IsAds" in mft_cols else ""
-        size_col = "FileSize" if "FileSize" in mft_cols else "NULL"
-        where_sql = (
-            "(LOWER(ParentPath) = LOWER(?) OR STARTS_WITH(LOWER(ParentPath), LOWER(?))) "
-            f"AND COALESCE(IsDirectory, false) = false {ads_cond}"
-        )
-        params = [norm_prefix, f"{norm_prefix}\\"]
-        total_matching = int(
-            d_conn.execute(
-                f"SELECT COUNT(*) FROM mft_entries WHERE {where_sql}",
-                params,
-            ).fetchone()[0]
-            or 0
-        )
+        prefix = "/" if norm_prefix == "." else norm_prefix[1:].replace("\\", "/") + "/"
+        where_sql = """partition_id=? AND starts_with(lower(name),lower(?))
+            AND mode LIKE 'r/r%' AND NOT ends_with(name, ' (deleted)')
+            AND NOT ends_with(name, ' ($FILE_NAME)')
+            AND name NOT IN ('/$ALLOC_BITMAP','/$UPCASE_TABLE')
+            AND NOT (starts_with(name, '/$') AND inode LIKE '%-%'
+                     AND try_cast(split_part(inode, '-', 1) AS BIGINT) < 16)"""
+        params = [partition_id, prefix]
+        total_matching = d_conn.execute(
+            f"SELECT COUNT(*) FROM filesystem_entries WHERE {where_sql}", params
+        ).fetchone()[0]
         rows = d_conn.execute(
-            f"""
-            SELECT EntryNumber, ParentPath, FileName, {size_col} AS FileSize
-            FROM mft_entries
-            WHERE {where_sql}
-            ORDER BY ParentPath ASC, FileName ASC
-            LIMIT ?
-            """,
+            f"""SELECT inode, name, size_bytes FROM filesystem_entries
+                WHERE {where_sql} ORDER BY name, inode LIMIT ?""",
             [*params, max_files],
         ).fetchall()
     finally:
@@ -482,8 +462,8 @@ def hash_and_identify_directory(
     by_detected_mime: dict[str, int] = {}
     errors: list[dict] = []
 
-    for entry_number, parent_path, file_name, mft_size in rows:
-        full_path = f"{parent_path}\\{file_name}" if parent_path != "." else f".\\{file_name}"
+    for entry_number, full_path, mft_size in rows:
+        file_name = Path(full_path).name
         ext = Path(file_name).suffix.lower()
         proc = subprocess.Popen(
             ["icat", "-o", str(start_sector), str(image_path), str(entry_number)],
@@ -511,7 +491,7 @@ def hash_and_identify_directory(
         if proc.returncode != 0:
             errors.append(
                 {
-                    "entry_number": int(entry_number),
+                    "entry_number": str(entry_number),
                     "full_path": full_path,
                     "exit_code": proc.returncode,
                     "stderr": stderr_bytes.decode("utf-8", errors="replace").strip(),
@@ -522,12 +502,12 @@ def hash_and_identify_directory(
         detected_mime = detect_mime_from_header(bytes(header))
         mismatch = is_extension_mismatch(file_name, detected_mime)
         rec = {
-            "entry_number": int(entry_number),
+            "entry_number": str(entry_number),
             "full_path": full_path,
             "file_name": file_name,
             "extension": ext,
             "size_bytes": total_read,
-            "mft_size_bytes": int(mft_size) if mft_size is not None else None,
+            "indexed_size_bytes": int(mft_size) if mft_size is not None else None,
             "md5": md5_h.hexdigest(),
             "sha1": sha1_h.hexdigest(),
             "sha256": sha256_h.hexdigest(),
@@ -554,6 +534,7 @@ def hash_and_identify_directory(
     duration_ms = int((time.monotonic() - started) * 1000)
     payload = {
         "partition_id": partition_id,
+        "evidence_id": runner.evidence_id,
         "normalized_prefix": norm_prefix,
         "total_matching_files": total_matching,
         "total_files_scanned": len(files),
@@ -577,6 +558,16 @@ def hash_and_identify_directory(
         output_bytes=json.dumps(payload).encode("utf-8"),
         duration_ms=duration_ms,
     )
+    # Preserve the exact hashed payload for human and agent scans alike.
+    runner.conn.execute("CREATE TABLE IF NOT EXISTS audit_results (audit_id INTEGER PRIMARY KEY, payload TEXT)")
+    runner.conn.execute("INSERT INTO audit_results VALUES (?,?)", (audit_id, json.dumps(payload)))
+    runner.conn.execute("""CREATE TABLE IF NOT EXISTS file_signatures (
+        partition_id INTEGER, inode TEXT, name TEXT, sha256 TEXT, detected_mime TEXT,
+        mismatch INTEGER, audit_id INTEGER, PRIMARY KEY(partition_id,inode,name))""")
+    runner.conn.executemany("INSERT OR REPLACE INTO file_signatures VALUES (?,?,?,?,?,?,?)",
+        [(partition_id,f["entry_number"],f["full_path"],f["sha256"],f["detected_mime"],
+          f["extension_mismatch"],audit_id) for f in files])
+    runner.conn.commit()
     payload["audit_id"] = audit_id
     return payload
 

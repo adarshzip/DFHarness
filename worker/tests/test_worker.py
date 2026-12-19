@@ -51,7 +51,7 @@ def test_audited_runner_logs_execution_and_hashes(tmp_path: Path) -> None:
     sqlite_path = tmp_path / "case.sqlite"
     conn = init_case_db(sqlite_path)
     conn.execute(
-        "INSERT INTO cases VALUES ('c1', 'test', '/img', 'abc', 10, '2026-01-01T00:00:00Z', 'ingesting')"
+        "INSERT INTO cases VALUES ('c1', 'test', '2026-01-01T00:00:00Z', 'ingesting')"
     )
     conn.commit()
 
@@ -75,7 +75,7 @@ def test_audited_runner_stdout_to_file(tmp_path: Path) -> None:
     sqlite_path = tmp_path / "case.sqlite"
     conn = init_case_db(sqlite_path)
     conn.execute(
-        "INSERT INTO cases VALUES ('c2', 'test', '/img', 'abc', 10, '2026-01-01T00:00:00Z', 'ingesting')"
+        "INSERT INTO cases VALUES ('c2', 'test', '2026-01-01T00:00:00Z', 'ingesting')"
     )
     conn.commit()
 
@@ -292,11 +292,14 @@ def test_multihash_magic_bytes_and_archive_inspection(tmp_path: Path) -> None:
 
     conn = init_case_db(case_dir / "case.sqlite")
     conn.execute(
-        "INSERT INTO cases VALUES ('c3', 'case3', '/evidence/disk.E01', 'abc', 100, '2026-01-01T00:00:00Z', 'ready')"
+        "INSERT INTO cases VALUES ('c3', 'case3', '2026-01-01T00:00:00Z', 'ready')"
     )
+    conn.execute("""INSERT INTO evidence
+        (evidence_id,case_id,label,host_path,format,image_path,image_sha256,image_size_bytes,created_at_utc,status)
+        VALUES ('E001','c3','Disk','/tmp/img','raw','/img','abc',100,'now','ready')""")
     part_cur = conn.execute(
-        "INSERT INTO partitions (case_id, slot, start_sector, byte_offset, length_sectors, fs_type, description) "
-        "VALUES ('c3', '000:000', 2048, 1048576, 204800, 'NTFS', 'Basic data')"
+        "INSERT INTO partitions (case_id, evidence_id, slot, start_sector, byte_offset, length_sectors, fs_type, description) "
+        "VALUES ('c3', 'E001', '000:000', 2048, 1048576, 204800, 'NTFS', 'Basic data')"
     )
     part_id = int(part_cur.lastrowid)
     conn.execute(
@@ -335,3 +338,67 @@ def test_multihash_magic_bytes_and_archive_inspection(tmp_path: Path) -> None:
     assert ext_row is not None
     assert Path(ext_row["local_path"]).is_file()
     conn.close()
+
+
+def test_multi_image_storage_intake(tmp_path, monkeypatch):
+    from dfworker import intake
+    from dfworker.tools import PartitionInfo
+
+    def discover(runner, image):
+        assert runner.evidence_id
+        fs = {"a": "exFAT", "b": "NTFS", "c": "UNKNOWN"}[image.parent.name]
+        return [PartitionInfo("0", 0, 0, 4096, fs, "raw")]
+
+    def listing(runner, image, start, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"0|/{image.parent.name}.txt|3|r/rrwx|0|0|1|0|0|0|0\n")
+        return type("Result", (), {"exit_code": 0})()
+
+    monkeypatch.setattr(intake, "discover_partitions", discover)
+    monkeypatch.setattr(intake, "list_bodyfile", listing)
+    monkeypatch.setattr(intake, "_resolve_dir_inode", lambda *args: (None, []))
+    monkeypatch.setattr(intake, "_process_ntfs_partition", lambda *args: pytest.fail("Not Windows"))
+    case = tmp_path / "test"
+    for index, name in enumerate("abc", 1):
+        image = tmp_path / name / "disk.img"
+        image.parent.mkdir()
+        image.write_text(name)
+        result = intake.run_intake(image, case, "test", add=index > 1)
+        assert result["evidence_id"] == f"E00{index}"
+        assert result["image_sha256"] == sha256_file(image)
+        assert result["partitions"][0]["id"] == index
+        assert result["status"] == ("partial" if name == "c" else "ready")
+        assert result["partitions"][0]["profile"] == ("unsupported" if name == "c" else "storage")
+    with pytest.raises(ValueError, match="already registered"):
+        intake.run_intake(image, case, "test", add=True)
+    with pytest.raises(ValueError, match="Add evidence"):
+        intake.run_intake(image, case, "test")
+    assert query_duckdb_readonly(case / "artifacts.duckdb",
+        "SELECT evidence_id, partition_id, name, inode FROM filesystem_entries ORDER BY 1"
+    )["rows"] == [["E001", 1, "/a.txt", "3"], ["E002", 2, "/b.txt", "3"]]
+
+
+def test_windows_profile_requires_live_hives(monkeypatch):
+    from dfworker import intake
+    from dfworker.tools import FlsEntry, PartitionInfo
+
+    entries = [FlsEntry("r/r", False, "10", "SYSTEM"), FlsEntry("r/r", True, "11", "Software")]
+    monkeypatch.setattr(intake, "_resolve_dir_inode", lambda *args: ("5", entries))
+    part = PartitionInfo("0", 0, 0, 100, "NTFS", "Data")
+    assert intake._profile(None, None, part)[0] == "storage"
+    entries.append(FlsEntry("r/r", False, "12", "software"))
+    assert intake._profile(None, None, part)[0] == "windows"
+
+
+def test_quick_probe_and_partition_provenance(tmp_path):
+    assert detect_fs_type("exfat\n")[0] == "exFAT"
+    assert detect_fs_type("fat32\n")[0] == "FAT32"
+    db = tmp_path / "artifacts.duckdb"
+    csv = tmp_path / "prefetch.csv"
+    csv.write_text("ExecutableName,RunCount\nA.EXE,3\n")
+    for i in (1, 2):
+        ingest_csv_to_duckdb(db, "prefetch_entries", [csv], append=True,
+                             evidence_id=f"E00{i}", partition_id=i)
+    assert query_duckdb_readonly(db,
+        "SELECT evidence_id,partition_id FROM prefetch_entries ORDER BY 1"
+    )["rows"] == [["E001", 1], ["E002", 2]]

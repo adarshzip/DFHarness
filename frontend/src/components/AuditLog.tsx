@@ -18,6 +18,7 @@ export function AuditLog({ entries, open }: AuditLogProps) {
       }
       if (!q) return true;
       return (
+        (entry.evidence_id || "case").toLowerCase().includes(q) ||
         entry.tool_name.toLowerCase().includes(q) ||
         entry.command_line.toLowerCase().includes(q) ||
         String(entry.id) === q
@@ -101,7 +102,7 @@ export function AuditLog({ entries, open }: AuditLogProps) {
                 <tr key={entry.id}>
                   <td className="mono">
                     <button className="audit-chip" onClick={() => open(entry.id)}>
-                      #{entry.id}
+                      #{entry.id} · {entry.evidence_id || "Case"}
                     </button>
                   </td>
                   <td className="mono muted">{entry.timestamp_utc}</td>

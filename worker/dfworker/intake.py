@@ -8,6 +8,8 @@ import re
 import sqlite3
 import sys
 import uuid
+from contextlib import closing
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
@@ -320,6 +322,7 @@ def _process_ntfs_partition(
     case_dir: Path,
     duckdb_path: Path,
 ) -> None:
+    ingest = partial(ingest_csv_to_duckdb, evidence_id=runner.evidence_id, partition_id=partition_id)
     part_extract_dir = case_dir / "extracted" / f"p{partition_id}"
     parsed_dir = case_dir / "parsed" / f"p{partition_id}"
     start_sector = part.start_sector
@@ -335,7 +338,7 @@ def _process_ntfs_partition(
         conn, runner, case_id, partition_id, image_path, start_sector, mft_inode, "/$MFT", mft_dest
     ):
         _, csvs = run_mftecmd(runner, mft_dest, parsed_dir / "mft")
-        ingest_csv_to_duckdb(duckdb_path, "mft_entries", csvs, append=True)
+        ingest(duckdb_path, "mft_entries", csvs, append=True)
 
     # 2. Extract and parse $Extend/$UsnJrnl:$J if present
     _, extend_entries = _resolve_dir_inode(runner, image_path, start_sector, ["$Extend"])
@@ -355,7 +358,7 @@ def _process_ntfs_partition(
             usn_dest,
         ):
             _, csvs = run_mftecmd(runner, usn_dest, parsed_dir / "usn")
-            ingest_csv_to_duckdb(duckdb_path, "usn_journal", csvs, append=True)
+            ingest(duckdb_path, "usn_journal", csvs, append=True)
 
     # 3. Extract system Registry hives
     hive_dir = part_extract_dir / "registry"
@@ -554,7 +557,7 @@ def _process_ntfs_partition(
             w = csv.writer(fh)
             w.writerow(["browser", "username", "url", "title", "visit_count", "typed_count", "last_visit_utc"])
             w.writerows(browser_history_rows)
-        ingest_csv_to_duckdb(duckdb_path, "browser_history", [bh_csv], append=True)
+        ingest(duckdb_path, "browser_history", [bh_csv], append=True)
 
     if browser_download_rows:
         bd_csv = parsed_dir / "browsers" / "browser_downloads.csv"
@@ -565,32 +568,32 @@ def _process_ntfs_partition(
                 ["browser", "username", "target_path", "tab_url", "referrer", "total_bytes", "received_bytes", "start_time_utc", "end_time_utc"]
             )
             w.writerows(browser_download_rows)
-        ingest_csv_to_duckdb(duckdb_path, "browser_downloads", [bd_csv], append=True)
+        ingest(duckdb_path, "browser_downloads", [bd_csv], append=True)
 
     if hive_dir.exists() and any(hive_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Registry hives with RECmd...")
         _, csvs = run_recmd(runner, hive_dir, parsed_dir / "registry")
-        ingest_csv_to_duckdb(duckdb_path, "registry_entries", csvs, append=True)
+        ingest(duckdb_path, "registry_entries", csvs, append=True)
 
         system_hive = hive_dir / "system_SYSTEM"
         if system_hive.is_file():
             _log_progress(f"Partition p{partition_id}: parsing ShimCache with AppCompatCacheParser...")
             _, shim_csvs = run_appcompatcache_parser(runner, system_hive, parsed_dir / "shimcache")
-            ingest_csv_to_duckdb(duckdb_path, "shimcache_entries", shim_csvs, append=True)
+            ingest(duckdb_path, "shimcache_entries", shim_csvs, append=True)
 
         _log_progress(f"Partition p{partition_id}: parsing ShellBags with SBECmd...")
         _, sbe_csvs = run_sbecmd(runner, hive_dir, parsed_dir / "shellbags")
-        ingest_csv_to_duckdb(duckdb_path, "shellbag_entries", sbe_csvs, append=True)
+        ingest(duckdb_path, "shellbag_entries", sbe_csvs, append=True)
 
     if lnk_dir.exists() and any(lnk_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing LNK files with LECmd...")
         _, csvs = run_lecmd(runner, lnk_dir, parsed_dir / "lnk")
-        ingest_csv_to_duckdb(duckdb_path, "lnk_entries", csvs, append=True)
+        ingest(duckdb_path, "lnk_entries", csvs, append=True)
 
     if jumplist_dir.exists() and any(jumplist_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Jump Lists with JLECmd...")
         _, jl_csvs = run_jlecmd(runner, jumplist_dir, parsed_dir / "jumplists")
-        ingest_csv_to_duckdb(duckdb_path, "jumplist_entries", jl_csvs, append=True)
+        ingest(duckdb_path, "jumplist_entries", jl_csvs, append=True)
 
     # 5. Extract Amcache.hve
     _, appcompat_dir = _resolve_dir_inode(
@@ -611,7 +614,7 @@ def _process_ntfs_partition(
             amcache_dest,
         ):
             _, csvs = run_amcache_parser(runner, amcache_dest, parsed_dir / "amcache")
-            ingest_csv_to_duckdb(duckdb_path, "amcache_entries", csvs, append=True)
+            ingest(duckdb_path, "amcache_entries", csvs, append=True)
 
     # 6. Extract Windows Event Logs (.evtx)
     evtx_dir = part_extract_dir / "evtx"
@@ -634,7 +637,7 @@ def _process_ntfs_partition(
     if evtx_dir.exists() and any(evtx_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Event Logs with EvtxECmd...")
         _, csvs = run_evtxecmd(runner, evtx_dir, parsed_dir / "evtx")
-        ingest_csv_to_duckdb(duckdb_path, "evtx_records", csvs, append=True)
+        ingest(duckdb_path, "evtx_records", csvs, append=True)
 
     # 7. Extract Prefetch (.pf)
     pf_dir = part_extract_dir / "prefetch"
@@ -659,8 +662,8 @@ def _process_ntfs_partition(
         _, csvs = run_pecmd(runner, pf_dir, parsed_dir / "prefetch")
         main_csvs = [p for p in csvs if "timeline" not in p.name.lower()]
         timeline_csvs = [p for p in csvs if "timeline" in p.name.lower()]
-        ingest_csv_to_duckdb(duckdb_path, "prefetch_entries", main_csvs, append=True)
-        ingest_csv_to_duckdb(duckdb_path, "prefetch_timeline", timeline_csvs, append=True)
+        ingest(duckdb_path, "prefetch_entries", main_csvs, append=True)
+        ingest(duckdb_path, "prefetch_timeline", timeline_csvs, append=True)
 
     # 8. Extract Recycle Bin $I* metadata files
     rb_dir = part_extract_dir / "recycle_bin"
@@ -685,7 +688,7 @@ def _process_ntfs_partition(
     if rb_dir.exists() and any(rb_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Recycle Bin with RBCmd...")
         _, rb_csvs = run_rbcmd(runner, rb_dir, parsed_dir / "recycle_bin")
-        ingest_csv_to_duckdb(duckdb_path, "recycle_bin_entries", rb_csvs, append=True)
+        ingest(duckdb_path, "recycle_bin_entries", rb_csvs, append=True)
 
     # 9. Extract SRUM (SRUDB.dat)
     _, sru_entries = _resolve_dir_inode(
@@ -716,112 +719,224 @@ def _process_ntfs_partition(
             for csv_file in srum_csvs:
                 lname = csv_file.name.lower()
                 if "appresourceuse" in lname:
-                    ingest_csv_to_duckdb(duckdb_path, "srum_app_usage", [csv_file], append=True)
+                    ingest(duckdb_path, "srum_app_usage", [csv_file], append=True)
                 elif "networkusage" in lname:
-                    ingest_csv_to_duckdb(duckdb_path, "srum_network_usage", [csv_file], append=True)
+                    ingest(duckdb_path, "srum_network_usage", [csv_file], append=True)
                 elif "networkconnection" in lname:
-                    ingest_csv_to_duckdb(duckdb_path, "srum_network_connections", [csv_file], append=True)
+                    ingest(duckdb_path, "srum_network_connections", [csv_file], append=True)
 
 
-def run_intake(image_path: Path, case_dir: Path, case_name: str) -> dict:
-    """Run deterministic baseline extraction and indexing for a disk image."""
-    if not image_path.is_file():
-        raise FileNotFoundError(f"Disk image not found: {image_path}")
+def _profile(runner, image_path, part):
+    if part.fs_type not in SUPPORTED_FS:
+        return "unsupported", f"No indexer for {part.fs_type}"
+    if part.fs_type != "NTFS":
+        return "storage", "Windows parsing skipped"
+    _, entries = _resolve_dir_inode(
+        runner, image_path, part.start_sector, ["Windows", "System32", "config"]
+    )
+    if all(_find_entry(entries, hive, False) for hive in ("system", "software")):
+        return "windows", "SYSTEM and SOFTWARE hives detected"
+    return (
+        "storage",
+        "Windows installation markers not confirmed. Windows parsing skipped",
+    )
 
-    case_dir.mkdir(parents=True, exist_ok=True)
-    sqlite_path = case_dir / "case.sqlite"
-    duckdb_path = case_dir / "artifacts.duckdb"
 
-    conn = init_case_db(sqlite_path)
-    case_id = str(uuid.uuid4())
-    _log_progress(f"Computing SHA-256 of {image_path.name}...")
-    image_sha256 = sha256_file(image_path)
-    image_size = image_path.stat().st_size
-
-    conn.execute(
+def _index_partition(conn, runner, case_id, part, image_path, case_dir):
+    eid = runner.evidence_id
+    cursor = conn.execute(
         """
-        INSERT INTO cases (id, name, image_path, image_sha256, image_size_bytes, created_at_utc, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        (case_id, case_name, str(image_path), image_sha256, image_size, utc_now_iso(), "ingesting"),
+        INSERT INTO partitions (case_id,evidence_id,slot,start_sector,byte_offset,length_sectors,fs_type,description)
+        VALUES (?,?,?,?,?,?,?,?)""",
+        (
+            case_id,
+            eid,
+            part.slot,
+            part.start_sector,
+            part.byte_offset,
+            part.length_sectors,
+            part.fs_type,
+            part.description,
+        ),
+    )
+    pid = cursor.lastrowid
+    conn.commit()
+    profile, detail = _profile(runner, image_path, part)
+    _log_progress(f"{eid} p{pid} ({part.fs_type}) · {profile} · {detail}")
+    complete = profile != "unsupported"
+    if complete:
+        folder = case_dir / "parsed" / f"p{pid}"
+        body = folder / "bodyfile.txt"
+        csv_path = folder / "filesystem_entries.csv"
+        db = case_dir / "artifacts.duckdb"
+        result = list_bodyfile(runner, image_path, part.start_sector, body)
+        if result.exit_code or not body.is_file():
+            detail += f". Filesystem listing failed (audit #{result.audit_id})"
+            complete = False
+        else:
+            expected = bodyfile_to_csv(body, csv_path, pid)
+            count = ingest_csv_to_duckdb(
+                db,
+                "filesystem_entries",
+                [csv_path],
+                append=True,
+                evidence_id=eid,
+                partition_id=pid,
+                types_override={
+                    "inode": "VARCHAR",
+                    "name": "VARCHAR",
+                    "mode": "VARCHAR",
+                    "size_bytes": "BIGINT",
+                    "partition_id": "BIGINT",
+                    **{
+                        k: "VARCHAR"
+                        for k in ("atime_utc", "mtime_utc", "ctime_utc", "crtime_utc")
+                    },
+                },
+            )
+            detail += f". {count} filesystem records indexed"
+            if not count or count != expected:
+                complete = False
+                detail += ". Empty or incomplete listing"
+    conn.execute(
+        "UPDATE partitions SET profile=?, diagnostic=? WHERE id=?",
+        (profile, detail, pid),
     )
     conn.commit()
+    if profile == "windows":
+        _process_ntfs_partition(
+            conn, runner, case_id, pid, part, image_path, case_dir, db
+        )
+    return complete
 
-    runner = AuditedRunner(conn, case_id=case_id, initiator="intake")
-    _log_progress("Discovering partitions with mmls and fsstat...")
-    partitions = discover_partitions(runner, image_path)
-    _log_progress(f"Found {len(partitions)} partition(s).")
 
-    partition_records: list[dict] = []
-    for part in partitions:
-        cur = conn.execute(
-            """
-            INSERT INTO partitions (case_id, slot, start_sector, byte_offset, length_sectors, fs_type, description)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
+def run_intake(
+    image_path: Path,
+    case_dir: Path,
+    case_name: str,
+    *,
+    host_path=None,
+    add=False,
+    label="",
+    notes="",
+    acquired_at="",
+) -> dict:
+    """Register a new source before indexing. Never reuse a previous source's partitions."""
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Disk image not found: {image_path}")
+    host_path = host_path or str(image_path.resolve())
+    sqlite_path = case_dir / "case.sqlite"
+    if add and not sqlite_path.exists():
+        raise ValueError("Case does not exist")
+    with closing(init_case_db(sqlite_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        case = conn.execute("SELECT * FROM cases").fetchone()
+        if bool(case) != add:
+            raise ValueError(
+                "Choose Add evidence for an existing case or create a new case"
+            )
+        if case and (case["name"] != case_name or case["status"] == "ingesting"):
+            raise ValueError("Wrong case or intake already in progress")
+        if (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='investigation'"
+            ).fetchone()
+            and conn.execute("SELECT 1 FROM investigation").fetchone()
+        ):
+            raise ValueError("Finish the investigation before adding evidence")
+        if conn.execute(
+            "SELECT 1 FROM evidence WHERE host_path=? AND status!='failed'",
+            (host_path,),
+        ).fetchone():
+            raise ValueError("This image path is already registered")
+        case_id = case["id"] if case else str(uuid.uuid4())
+        now = utc_now_iso()
+        if case:
+            conn.execute("UPDATE cases SET status='ingesting'")
+        else:
+            conn.execute(
+                "INSERT INTO cases VALUES (?,?,?,'ingesting')",
+                (case_id, case_name, now),
+            )
+        eid = "E%03d" % (
+            1 + conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
+        )
+        fmt = image_path.suffix[1:].upper() or "unknown"
+        conn.execute(
+            """INSERT INTO evidence
+            (evidence_id,case_id,label,notes,acquired_at,host_path,format,image_path,image_sha256,image_size_bytes,created_at_utc,status)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,'ingesting')""",
             (
+                eid,
                 case_id,
-                part.slot,
-                part.start_sector,
-                part.byte_offset,
-                part.length_sectors,
-                part.fs_type,
-                part.description,
+                label.strip() or image_path.name,
+                notes,
+                acquired_at,
+                host_path,
+                fmt,
+                str(image_path),
+                "",
+                image_path.stat().st_size,
+                now,
             ),
         )
         conn.commit()
-        partition_id = int(cur.lastrowid)
-        partition_records.append(
-            {
-                "id": partition_id,
-                "slot": part.slot,
-                "start_sector": part.start_sector,
-                "byte_offset": part.byte_offset,
-                "fs_type": part.fs_type,
-                "description": part.description,
-            }
-        )
-
-        if part.fs_type in SUPPORTED_FS:
-            _log_progress(f"Partition p{partition_id} ({part.fs_type}): cataloging filesystem with fls...")
-            bodyfile_path = case_dir / "parsed" / f"p{partition_id}" / "bodyfile.txt"
-            fs_csv_path = case_dir / "parsed" / f"p{partition_id}" / "filesystem_entries.csv"
-            bf_res = list_bodyfile(runner, image_path, part.start_sector, bodyfile_path)
-            if bf_res.exit_code == 0 and bodyfile_path.exists():
-                if bodyfile_to_csv(bodyfile_path, fs_csv_path, partition_id) > 0:
-                    ingest_csv_to_duckdb(
-                        duckdb_path,
-                        "filesystem_entries",
-                        [fs_csv_path],
-                        append=True,
-                        types_override={"inode": "VARCHAR"},
-                    )
-
-        if part.fs_type == "NTFS":
-            _process_ntfs_partition(
-                conn, runner, case_id, partition_id, part, image_path, case_dir, duckdb_path
+        runner = AuditedRunner(conn, case_id, evidence_id=eid)
+        status, diagnostic = "failed", ""
+        try:
+            _log_progress(f"{eid} Computing SHA-256 of {image_path.name}...")
+            digest = sha256_file(image_path)
+            conn.execute(
+                "UPDATE evidence SET image_sha256=? WHERE evidence_id=?", (digest, eid)
             )
-
-    conn.execute("UPDATE cases SET status = 'ready' WHERE id = ?", (case_id,))
-    conn.commit()
-    _log_progress(f"Intake complete for {case_name}.")
-
-    audit_count = conn.execute(
-        "SELECT COUNT(*) FROM audit_log WHERE case_id = ?", (case_id,)
-    ).fetchone()[0]
-    extracted_count = conn.execute(
-        "SELECT COUNT(*) FROM extracted_files WHERE case_id = ?", (case_id,)
-    ).fetchone()[0]
-    conn.close()
-
-    return {
-        "case_id": case_id,
-        "case_name": case_name,
-        "image_path": str(image_path),
-        "image_sha256": image_sha256,
-        "image_size_bytes": image_size,
-        "partitions": partition_records,
-        "artifact_tables": list_duckdb_tables(duckdb_path),
-        "extracted_files_count": extracted_count,
-        "audit_log_count": audit_count,
-    }
+            conn.commit()
+            parts = discover_partitions(runner, image_path)
+            indexed = [
+                _index_partition(conn, runner, case_id, p, image_path, case_dir)
+                for p in parts
+            ]
+            errors = conn.execute(
+                """SELECT COUNT(*) FROM audit_log WHERE evidence_id=? AND exit_code!=0
+                AND tool_name!='mmls'""",
+                (eid,),
+            ).fetchone()[0]
+            status = "ready" if indexed and all(indexed) and not errors else "partial"
+            if not parts:
+                diagnostic = "No readable volumes detected. Unsupported, encrypted or damaged image possible."
+            elif errors:
+                diagnostic = f"{errors} commands returned errors beyond partition discovery. Review the audit log."
+            elif not all(indexed):
+                diagnostic = "One or more volumes were not fully indexed"
+        except Exception as exc:
+            diagnostic = str(exc)
+            raise
+        finally:
+            conn.execute(
+                "UPDATE evidence SET status=?, diagnostic=? WHERE evidence_id=?",
+                (status, diagnostic, eid),
+            )
+            conn.execute("""UPDATE cases SET status=CASE WHEN EXISTS
+                (SELECT 1 FROM evidence WHERE status!='ready') THEN 'partial' ELSE 'ready' END""")
+            conn.commit()
+        _log_progress(f"{eid} {status}. {diagnostic}")
+        return dict(
+            case_name=case_name,
+            **dict(
+                conn.execute(
+                    "SELECT * FROM evidence WHERE evidence_id=?", (eid,)
+                ).fetchone()
+            ),
+            partitions=[
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM partitions WHERE evidence_id=?", (eid,)
+                )
+            ],
+            artifact_tables=list_duckdb_tables(case_dir / "artifacts.duckdb"),
+            extracted_files_count=conn.execute(
+                "SELECT COUNT(*) FROM extracted_files"
+            ).fetchone()[0],
+            audit_log_count=conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[
+                0
+            ],
+        )

@@ -1,11 +1,8 @@
 import { useEffect, useState } from "react";
 import { FileText, Folder, HardDrive } from "lucide-react";
-import {
-  getInodeMetadata,
-  inspectExtractedFile,
-  listPartitionDir,
-} from "../api/client";
+import { getInodeMetadata, inspectExtractedFile, listPartitionDir } from "../api/client";
 import type {
+  Evidence,
   ExtractedFile,
   FlsEntry,
   InspectMode,
@@ -18,6 +15,7 @@ interface EvidenceTreeProps {
   caseName: string;
   partitions: Partition[];
   extractedFiles: ExtractedFile[];
+  focus: (file: import("./Files").Target) => void;
   onSelectAuditId: (auditId: number) => void;
   onAuditRecorded: () => void;
 }
@@ -28,14 +26,108 @@ interface Crumb {
 }
 
 export function EvidenceTree({
+  sources,
+  onAdd,
+  ...props
+}: EvidenceTreeProps & {
+  sources: Evidence[];
+  onAdd: () => void;
+}) {
+  const [sourceId, setSourceId] = useState(sources.at(-1)?.evidence_id);
+  const source = sources.find((s) => s.evidence_id === sourceId);
+  const volumes = props.partitions.filter((p) => p.evidence_id === sourceId);
+  return (
+    <>
+      <section className="panel-card">
+        <div className="panel-header">
+          <span className="panel-title">Evidence sources</span>
+          <button className="btn btn-primary btn-sm" onClick={onAdd}>
+            + Add evidence
+          </button>
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
+          {sources.map((s) => (
+            <button
+              key={s.evidence_id}
+              className={"btn btn-sm" + (s === source ? " btn-primary" : "")}
+              aria-pressed={s === source}
+              onClick={() => setSourceId(s.evidence_id)}
+            >
+              <strong>{s.evidence_id}</strong> {s.label} · {s.status}
+            </button>
+          ))}
+        </div>
+        {source && (
+          <div style={{ overflowWrap: "anywhere", lineHeight: 1.7 }}>
+            {source.diagnostic && <div className="error-banner">{source.diagnostic}</div>}
+            {volumes.map((p) => (
+              <div key={p.id}>
+                <strong>
+                  p{p.id} · {p.fs_type} · {p.profile}
+                </strong>{" "}
+                — {p.diagnostic}
+              </div>
+            ))}
+            {source.intake_errors.length > 0 && (
+              <details>
+                <summary style={{ cursor: "pointer" }}>
+                  Nonzero intake exits ({source.intake_errors.length})
+                </summary>
+                <p className="muted">
+                  An image without a partition table can fail mmls and still open at sector 0.
+                </p>
+                {source.intake_errors.map((err) => (
+                  <button
+                    key={err.id}
+                    className="audit-chip"
+                    onClick={() => props.onSelectAuditId(err.id)}
+                  >
+                    #{err.id} {err.tool_name} · exit {err.exit_code}
+                  </button>
+                ))}
+              </details>
+            )}
+            <details>
+              <summary style={{ cursor: "pointer" }}>
+                Selected file · {source.format} · {source.image_size_bytes.toLocaleString()} bytes ·
+                SHA-256 {source.image_sha256.slice(0, 12)}
+              </summary>
+              <div className="mono muted">
+                {source.host_path}
+                <br />
+                SHA-256 {source.image_sha256 || "unavailable"}
+              </div>
+              Intake {source.created_at_utc}{" "}
+              {source.acquired_at && " · Acquired " + source.acquired_at}
+              <div style={{ whiteSpace: "pre-wrap" }}>{source.notes}</div>
+            </details>
+          </div>
+        )}
+        <small className="muted">
+          Selection filters this browser. Chat and SQL cover the case. Use the evidence ID to narrow
+          a request.
+        </small>
+      </section>
+      <SourceBrowser
+        key={sourceId}
+        {...props}
+        partitions={volumes}
+        extractedFiles={props.extractedFiles.filter((f) => f.evidence_id === sourceId)}
+      />
+    </>
+  );
+}
+
+function SourceBrowser({
   caseName,
   partitions,
   extractedFiles,
+  focus,
   onSelectAuditId,
   onAuditRecorded,
 }: EvidenceTreeProps) {
   const [selectedPartId, setSelectedPartId] = useState<number | null>(
-    partitions[0]?.id ?? null
+    partitions.find((p) => p.profile !== "unsupported")?.id ?? null
   );
   const [breadcrumbs, setBreadcrumbs] = useState<Crumb[]>([{ label: "/" }]);
   const [entries, setEntries] = useState<FlsEntry[]>([]);
@@ -60,24 +152,18 @@ export function EvidenceTree({
   );
 
   useEffect(() => {
-    setSelectedPartId(partitions[0]?.id ?? null);
-    setBreadcrumbs([{ label: "/" }]);
-    setEntries([]);
-    setIstatResult(null);
-    setSelectedFileId(null);
-    setInspectResult(null);
-  }, [caseName, partitions[0]?.id]);
-
-  useEffect(() => {
     if (!selectedPartId) return;
     const current = breadcrumbs[breadcrumbs.length - 1];
     let cancelled = false;
+    setEntries([]);
     setDirLoading(true);
     setDirError(null);
     listPartitionDir(caseName, selectedPartId, current?.inode)
       .then((res) => {
         if (cancelled) return;
-        setEntries(res.entries);
+        if (res.exit_code !== 0)
+          setDirError("Directory listing failed. See audit #" + res.audit_id);
+        else setEntries(res.entries);
         onAuditRecorded();
       })
       .catch((err) => {
@@ -160,6 +246,7 @@ export function EvidenceTree({
             {partitions.map((part) => (
               <button
                 key={part.id}
+                disabled={part.profile === "unsupported"}
                 type="button"
                 className={`btn btn-sm ${part.id === selectedPartId ? "btn-primary" : ""}`}
                 onClick={() => {
@@ -176,7 +263,15 @@ export function EvidenceTree({
           </div>
         )}
 
-        <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", marginBottom: 8 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            flexWrap: "wrap",
+            marginBottom: 8,
+          }}
+        >
           {breadcrumbs.map((crumb, idx) => (
             <button
               key={`${crumb.label}-${idx}`}
@@ -253,6 +348,25 @@ export function EvidenceTree({
                           >
                             istat
                           </button>
+                          {entry.entry_type.startsWith("r/r") && selectedPartId && (
+                            <button
+                              className="btn btn-sm"
+                              onClick={() =>
+                                focus({
+                                  partition_id: selectedPartId,
+                                  inode: entry.inode,
+                                  name:
+                                    "/" +
+                                    [...breadcrumbs.slice(1).map((c) => c.label), entry.name].join(
+                                      "/"
+                                    ) +
+                                    (entry.deleted ? " (deleted)" : ""),
+                                })
+                              }
+                            >
+                              Open file
+                            </button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -273,7 +387,9 @@ export function EvidenceTree({
             ) : istatResult ? (
               <pre className="pre-box">{istatResult.stdout || istatResult.stderr}</pre>
             ) : (
-              <p className="muted">Select an entry and click istat to inspect $SI / $FN timestamps and data runs.</p>
+              <p className="muted">
+                Select an entry and click istat to inspect $SI / $FN timestamps and data runs.
+              </p>
             )}
           </div>
         </div>
@@ -298,23 +414,25 @@ export function EvidenceTree({
                 {extractedFiles.length === 0 ? (
                   <tr>
                     <td colSpan={4} className="muted">
-                      No extracted files recorded for this case.
+                      No extracted files recorded for this source.
                     </td>
                   </tr>
                 ) : (
                   extractedFiles.map((ef) => (
-                    <tr
-                      key={ef.id}
-                      className={ef.id === selectedFileId ? "row-highlight" : ""}
-                    >
+                    <tr key={ef.id} className={ef.id === selectedFileId ? "row-highlight" : ""}>
                       <td className="mono">
                         <button
                           type="button"
                           className="btn btn-sm"
-                          style={{ border: "none", background: "transparent", padding: 0, textAlign: "left" }}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            padding: 0,
+                            textAlign: "left",
+                          }}
                           onClick={() => handleSelectExtractedRow(ef)}
                         >
-                          {ef.original_path}
+                          p{ef.partition_id} · {ef.original_path}
                         </button>
                       </td>
                       <td className="mono">{ef.size_bytes} B</td>
@@ -350,7 +468,15 @@ export function EvidenceTree({
             </div>
 
             {selectedFileId !== null && (
-              <div style={{ display: "flex", gap: 6, marginBottom: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <div
+                style={{
+                  display: "flex",
+                  gap: 6,
+                  marginBottom: 8,
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                }}
+              >
                 {isImageFile && (
                   <button
                     type="button"
@@ -427,12 +553,15 @@ export function EvidenceTree({
               <>
                 <div className="muted mono" style={{ fontSize: 11, marginBottom: 6 }}>
                   offset {inspectResult.offset} | read {inspectResult.bytes_read} /{" "}
-                  {inspectResult.total_size_bytes} bytes | sha256 {inspectResult.sha256.slice(0, 16)}
+                  {inspectResult.total_size_bytes} bytes | sha256{" "}
+                  {inspectResult.sha256.slice(0, 16)}
                 </div>
                 <pre className="pre-box">{inspectResult.content || "(empty slice)"}</pre>
               </>
             ) : (
-              <p className="muted">Click an extracted file to inspect image, text, hex, or strings.</p>
+              <p className="muted">
+                Click an extracted file to inspect image, text, hex, or strings.
+              </p>
             )}
           </div>
         </div>

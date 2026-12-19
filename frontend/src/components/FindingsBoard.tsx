@@ -120,7 +120,7 @@ export function FindingsBoard({
             <div className="panel-header">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span className="mono muted">#{finding.id}</span>
-                <span className="panel-title">{finding.title}</span>
+                <span className="panel-title">{finding.sources?.join(" + ")} · {finding.title}</span>
                 <span className={`badge badge-${finding.status}`}>{finding.status}</span>
               </div>
               <div style={{ display: "flex", gap: 6 }}>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import shlex
 from typing import Any
 
 from app.case_store import CaseStore
@@ -24,7 +25,9 @@ def build_export_bundle(
     all_audit = store.get_audit_log(case_name, limit=100000, offset=0, order="asc")
     extracted_files = store.list_extracted_files(case_name)
 
-    allowed_statuses = {"verified", "unverified"} if include_unverified else {"verified"}
+    allowed_statuses = (
+        {"verified", "unverified"} if include_unverified else {"verified"}
+    )
     selected_findings = [f for f in all_findings if f["status"] in allowed_statuses]
 
     audit_by_id = {int(entry["id"]): entry for entry in all_audit}
@@ -40,6 +43,7 @@ def build_export_bundle(
                 citations.append(
                     {
                         "id": entry["id"],
+                        "evidence_id": entry["evidence_id"],
                         "timestamp_utc": entry["timestamp_utc"],
                         "initiator": entry["initiator"],
                         "tool_name": entry["tool_name"],
@@ -54,6 +58,7 @@ def build_export_bundle(
     command_manifest = [
         {
             "id": entry["id"],
+            "evidence_id": entry["evidence_id"],
             "timestamp_utc": entry["timestamp_utc"],
             "initiator": entry["initiator"],
             "tool_name": entry["tool_name"],
@@ -71,6 +76,7 @@ def build_export_bundle(
         "exported_at_utc": _utc_now_iso(),
         "include_unverified": include_unverified,
         "case": summary["case"],
+        "evidence": summary["evidence"],
         "partitions": summary["partitions"],
         "coverage": summary["coverage"],
         "artifact_tables": summary["artifact_tables"],
@@ -94,14 +100,23 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
         "",
         "## Case Metadata",
         f"- **Case ID:** `{case['id']}`",
-        f"- **Image Path:** `{case['image_path']}`",
-        f"- **Image SHA-256:** `{case['image_sha256']}`",
-        f"- **Image Size (bytes):** `{case['image_size_bytes']}`",
         f"- **Intake Created (UTC):** `{case['created_at_utc']}`",
         f"- **Report Exported (UTC):** `{bundle['exported_at_utc']}`",
         "",
-        "## Partition Layout",
+        "## Evidence",
     ]
+    for source in bundle["evidence"]:
+        lines.extend(
+            [
+                f"### {source['evidence_id']} · {source['label']} ({source['status']})",
+                f"- Image: {source['host_path']} ({source['image_size_bytes']} bytes)",
+                f"- SHA-256: {source['image_sha256']}",
+                f"- Acquired: {source.get('acquired_at') or 'Unspecified'}",
+                f"- Notes: {source.get('notes', '')}",
+                source["diagnostic"],
+            ]
+        )
+    lines.extend(["", "## Partition Layout"])
 
     if not partitions:
         lines.append("No partitions recorded.")
@@ -114,8 +129,8 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
         )
         for p in partitions:
             lines.append(
-                f"| {p['id']} | `{p['slot']}` | {p['start_sector']} | {p['byte_offset']} | "
-                f"{p['length_sectors']} | `{p['fs_type']}` | {p['description']} |"
+                f"| {p['evidence_id']} p{p['id']} | `{p['slot']}` | {p['start_sector']} | {p['byte_offset']} | "
+                f"{p['length_sectors']} | `{p['fs_type']}` | {p['description']} · {p.get('profile', '')} · {p.get('diagnostic', '')} |"
             )
 
     lines.extend(["", "## Indexed Artifact Tables"])
@@ -127,17 +142,28 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
             lines.append(f"| `{tbl}` | {count} |")
 
     report = bundle["coverage"]
-    lines.extend(["", "## Artifact coverage",
-                  "Query references indicate activity only. Missing indexes do not establish absence.",
-                  "", "| Source | Rows | Latest tracked query |", "| --- | ---: | --- |"])
+    lines.extend(
+        [
+            "",
+            "## Artifact coverage",
+            "Query references indicate activity only. Missing indexes do not establish absence.",
+            "",
+            "| Source | Rows | Latest tracked query |",
+            "| --- | ---: | --- |",
+        ]
+    )
     for source in report["sources"]:
         rows = source["rows"] if source["rows"] is not None else "Not indexed"
         ref = source["last_query"]
         lines.append(f"| {source['table']} | {rows} | {ref or 'Untracked'} |")
-    lines.append(f"\nIntake commands with nonzero exit status: {len(report['intake_errors'])}")
+    lines.append(
+        f"\nIntake commands with nonzero exit status: {len(report['intake_errors'])}"
+    )
     lines.extend(["", "## Findings"])
     if not findings:
-        scope_note = "verified or unverified" if bundle["include_unverified"] else "verified"
+        scope_note = (
+            "verified or unverified" if bundle["include_unverified"] else "verified"
+        )
         lines.append(f"No {scope_note} findings recorded.")
     else:
         for f in findings:
@@ -153,7 +179,7 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
             )
             for rec in f.get("cited_audit_records", []):
                 lines.append(
-                    f"  - `audit #{rec['id']}` (`{rec['tool_name']}`): "
+                    f"  - `audit #{rec['id']}` ({rec['evidence_id'] or 'Case'} · `{rec['tool_name']}`): "
                     f"`{rec['command_line']}` (SHA-256 `{rec['output_sha256']}`)"
                 )
             lines.append("")
@@ -170,7 +196,7 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
         )
         for ef in extracted:
             lines.append(
-                f"| {ef['id']} | {ef['partition_id']} | `{ef['inode']}` | "
+                f"| {ef['id']} | {ef['evidence_id']} p{ef['partition_id']} | `{ef['inode']}` | "
                 f"`{ef['original_path']}` | {ef['size_bytes']} | `{ef['sha256']}` | #{ef['audit_id']} |"
             )
 
@@ -187,7 +213,7 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
         for cmd in manifest:
             cmd_text = str(cmd["command_line"]).replace("|", "\\|")
             lines.append(
-                f"| #{cmd['id']} | `{cmd['timestamp_utc']}` | `{cmd['initiator']}` | "
+                f"| #{cmd['id']} {cmd['evidence_id'] or 'Case'} | `{cmd['timestamp_utc']}` | `{cmd['initiator']}` | "
                 f"`{cmd['tool_name']}` | `{cmd_text}` | {cmd['exit_code']} | `{cmd['output_sha256']}` |"
             )
 
@@ -204,32 +230,61 @@ def render_reproduce_script(bundle: dict[str, Any]) -> str:
         "#!/usr/bin/env bash",
         "# Standalone forensic reproduction manifest",
         f"# Case: {case['name']} ({case['id']})",
-        f"# Image Path: {case['image_path']}",
-        f"# Image SHA-256: {case['image_sha256']}",
+        *[
+            f"# {e['evidence_id']} {ascii(e['host_path'])} SHA-256 {e['image_sha256']}"
+            for e in bundle["evidence"]
+        ],
         f"# Exported (UTC): {bundle['exported_at_utc']}",
         "set -euo pipefail",
         "",
     ]
 
+    multiple = len(bundle["evidence"]) > 1
+    if multiple:
+        lines.extend(
+            [
+                "# Run separately for each read-only mount with DFHARNESS_SOURCE=E001 etc.",
+                "# Use DFHARNESS_SOURCE=Case to run only case-wide SQL.",
+                'case "${DFHARNESS_SOURCE:-}" in',
+                "  "
+                + "|".join(e["evidence_id"] for e in bundle["evidence"])
+                + "|Case) ;;",
+                '  *) echo "Set DFHARNESS_SOURCE to the mounted evidence ID or Case" >&2; exit 2 ;;',
+                "esac",
+            ]
+        )
     for entry in manifest:
         audit_id = entry["id"]
         sha = entry["output_sha256"]
         tool = entry["tool_name"]
         cmd_line = str(entry["command_line"])
+        if entry["evidence_id"]:
+            lines.append(
+                f"# Mount the parent directory for {entry['evidence_id']} read-only at /evidence"
+            )
         lines.append(f"# audit_id={audit_id} tool={tool} expected_sha256={sha}")
 
+        if multiple:
+            lines.append(
+                f"""if [[ "$DFHARNESS_SOURCE" == "{entry["evidence_id"] or "Case"}" ]]; then"""
+            )
+            lines.append(":")
         if tool == "query_artifacts":
             try:
                 args_obj = json.loads(entry["args_json"])
                 sql = str(args_obj.get("sql", ""))
             except Exception:
                 sql = cmd_line
-            escaped_sql = sql.replace('"', '\\"')
-            lines.append(f'duckdb artifacts.duckdb -readonly -c "{escaped_sql}"')
-        elif tool == "inspect_extracted_file":
-            lines.append(f"# Internal inspection record: {cmd_line}")
+            lines.append(f"duckdb artifacts.duckdb -readonly -c {shlex.quote(sql)}")
+        elif isinstance(json.loads(entry["args_json"]), list):
+            if entry["exit_code"]:
+                lines.extend(["code=0", f"{cmd_line} || code=$?", f'test "$code" -eq {int(entry["exit_code"])}'])
+            else:
+                lines.append(cmd_line)
         else:
-            lines.append(cmd_line)
+            lines.append(f"# Internal operation: {ascii(cmd_line)}")
+        if multiple:
+            lines.append("fi")
         lines.append("")
 
     return "\n".join(lines)

@@ -68,6 +68,21 @@ def _format_hex_dump(data: bytes, base_offset: int) -> str:
 class CaseStore:
     """Reads case metadata, runs audited DuckDB queries, and manages findings."""
 
+    def __init__(self, evidence_id: str | None = None):
+        self.evidence_id = evidence_id
+
+    def scoped(self, case_name, evidence_id):
+        _, conn = self._open_sqlite(case_name)
+        try:
+            ids = [r[0] for r in conn.execute("SELECT evidence_id FROM evidence")]
+            if evidence_id is None and len(ids) == 1:
+                evidence_id = ids[0]
+            if evidence_id not in ids:
+                raise ValueError(f"Select one evidence_id from {ids} for this preset")
+            return CaseStore(evidence_id)
+        finally:
+            conn.close()
+
     def _open_sqlite(self, case_name: str) -> tuple[Path, sqlite3.Connection]:
         case_dir = get_case_dir(case_name)
         sqlite_path = case_dir / "case.sqlite"
@@ -98,15 +113,23 @@ class CaseStore:
         output_path: str | None = None,
         rendered_result: dict | None = None,
     ) -> int:
+        eid = self.evidence_id
+        if isinstance(args_obj, dict) and "extracted_file_id" in args_obj:
+            eid = conn.execute("""SELECT evidence_id FROM extracted_files f
+                JOIN partitions p ON p.id=f.partition_id WHERE f.id=?""",
+                (args_obj["extracted_file_id"],)).fetchone()[0]
+        if not eid and isinstance(args_obj, dict):
+            args_obj["case_sources"] = [r[0] for r in conn.execute("SELECT evidence_id FROM evidence ORDER BY rowid")]
         cur = conn.execute(
             """
             INSERT INTO audit_log (
-                case_id, timestamp_utc, initiator, tool_name, command_line,
+                case_id, evidence_id, timestamp_utc, initiator, tool_name, command_line,
                 args_json, exit_code, output_sha256, output_path, duration_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 case_id,
+                eid,
                 _utc_now_iso(),
                 initiator,
                 tool_name,
@@ -168,6 +191,15 @@ class CaseStore:
         try:
             case_info = self._get_case_row(conn)
             case_id = case_info["id"]
+            sources = [dict(r) for r in conn.execute("SELECT * FROM evidence ORDER BY rowid")]
+            for source in sources:
+                source["intake_errors"] = [
+                    dict(r) for r in conn.execute(
+                        """SELECT id,tool_name,exit_code FROM audit_log
+                           WHERE evidence_id=? AND initiator='intake' AND exit_code!=0 ORDER BY id""",
+                        (source["evidence_id"],),
+                    )
+                ]
             partitions = [
                 dict(r)
                 for r in conn.execute(
@@ -180,7 +212,8 @@ class CaseStore:
             extracted_count = conn.execute(
                 "SELECT COUNT(*) FROM extracted_files WHERE case_id = ?", (case_id,)
             ).fetchone()[0]
-            tables = self._duckdb_table_counts(case_dir / "artifacts.duckdb")
+            tables = ({} if case_info["status"] == "ingesting"
+                      else self._duckdb_table_counts(case_dir / "artifacts.duckdb"))
             report = coverage(conn, case_id, tables)
             findings_count = conn.execute(
                 "SELECT COUNT(*) FROM findings WHERE case_id = ?", (case_id,)
@@ -190,6 +223,7 @@ class CaseStore:
 
         return {
             "case": case_info,
+            "evidence": sources,
             "partitions": partitions,
             "artifact_tables": tables,
             "coverage": report,
@@ -229,6 +263,8 @@ class CaseStore:
         limit: int = 100,
         initiator: str = "human",
     ) -> dict:
+        if self.evidence_id:
+            raise ValueError("Free-form SQL is case-wide. Include evidence_id in the query.")
         if limit < 1 or limit > 1000:
             raise ValueError("limit must be between 1 and 1000")
         stripped = sql.strip().rstrip(";")
@@ -249,7 +285,7 @@ class CaseStore:
         started = time.monotonic()
         try:
             case_info = self._get_case_row(s_conn)
-            d_conn = TrackedQueries(duckdb_path)
+            d_conn = TrackedQueries(duckdb_path, self.evidence_id)
             try:
                 cursor = d_conn.execute(stripped)
                 columns = [desc[0] for desc in (cursor.description or [])]
@@ -287,7 +323,7 @@ class CaseStore:
         try:
             case_info = self._get_case_row(conn)
             rows = conn.execute(
-                "SELECT * FROM extracted_files WHERE case_id = ? ORDER BY id",
+                "SELECT f.*,p.evidence_id FROM extracted_files f JOIN partitions p ON p.id=f.partition_id WHERE f.case_id = ? ORDER BY f.id",
                 (case_info["id"],),
             ).fetchall()
             items: list[dict] = []
@@ -530,7 +566,7 @@ class CaseStore:
         started = time.monotonic()
         try:
             case_info = self._get_case_row(s_conn)
-            d_conn = TrackedQueries(duckdb_path)
+            d_conn = TrackedQueries(duckdb_path, self.evidence_id)
             try:
                 tables = {
                     r[0]
@@ -632,7 +668,7 @@ class CaseStore:
         started = time.monotonic()
         try:
             case_info = self._get_case_row(s_conn)
-            d_conn = TrackedQueries(duckdb_path)
+            d_conn = TrackedQueries(duckdb_path, self.evidence_id)
             try:
                 payload = fn(d_conn)
             finally:
@@ -805,6 +841,7 @@ class CaseStore:
 
             raw_bytes = host_path.read_bytes()
             with Image.open(io.BytesIO(raw_bytes)) as img:
+                exif = img.getexif()
                 orig_format = img.format or "UNKNOWN"
                 orig_width, orig_height = img.size
                 converted = img.convert("RGB")
@@ -833,6 +870,8 @@ class CaseStore:
                 "original_path": row["original_path"],
                 "sha256": row["sha256"],
                 "original_format": orig_format,
+                "exif_make": str(exif.get(271, ""))[:256],
+                "exif_datetime": str(exif.get(306, ""))[:64],
                 "original_dimensions": f"{orig_width}x{orig_height}",
                 "sent_dimensions": f"{out_width}x{out_height}",
                 "mime_type": "image/jpeg",
@@ -860,7 +899,7 @@ class CaseStore:
                 "recent_lnk_files": [],
             }
             if duckdb_path.is_file():
-                d_conn = TrackedQueries(duckdb_path)
+                d_conn = TrackedQueries(duckdb_path, self.evidence_id)
                 try:
                     tables = {
                         r[0]
@@ -868,6 +907,13 @@ class CaseStore:
                             "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
                         ).fetchall()
                     }
+                    if "filesystem_entries" in tables:
+                        overview["volumes"] = [
+                            dict(partition_id=p, evidence_id=e, entries=n, regular_files=f)
+                            for p,e,n,f in d_conn.execute("""
+                                SELECT partition_id, evidence_id, count(*), count(*) FILTER (WHERE mode LIKE 'r/r%')
+                                FROM filesystem_entries GROUP BY 1,2 ORDER BY 1""").fetchall()
+                        ]
                     if "mft_entries" in tables:
                         overview["root_directories"] = [
                             [_serialize_value(v) for v in row]
@@ -1085,6 +1131,9 @@ class CaseStore:
                 item["reviews"] = reviews.get(item["id"], [])
                 item["artifact_ref"] = json.loads(item.pop("artifact_ref_json"))
                 item["audit_ids"] = json.loads(item.pop("audit_ids_json"))
+                item["sources"] = [r[0] for r in conn.execute(
+                    """SELECT DISTINCT coalesce(evidence_id,'Case') FROM audit_log
+                       WHERE id IN (SELECT value FROM json_each(?)) ORDER BY 1""", (r["audit_ids_json"],))]
                 out.append(item)
             return out
         finally:
@@ -1107,6 +1156,15 @@ class CaseStore:
             case_info = self._get_case_row(conn)
             case_id = case_info["id"]
             placeholders = ",".join("?" for _ in audit_ids)
+            if "partition_id" in artifact_ref:
+                part = conn.execute("SELECT evidence_id FROM partitions WHERE id=?", (artifact_ref["partition_id"],)).fetchone()
+                if not part or artifact_ref.get("evidence_id", part[0]) != part[0]:
+                    raise ValueError("Unknown partition or evidence ID mismatch")
+                artifact_ref = {**artifact_ref, "evidence_id": part[0]}
+            if "evidence_id" in artifact_ref and not conn.execute(
+                "SELECT 1 FROM evidence WHERE evidence_id=?", (artifact_ref["evidence_id"],)
+            ).fetchone():
+                raise ValueError("Unknown evidence ID")
             found_rows = conn.execute(
                 f"SELECT id FROM audit_log WHERE case_id = ? AND id IN ({placeholders})",
                 [case_id, *audit_ids],

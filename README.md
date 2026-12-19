@@ -1,6 +1,6 @@
 # DFHarness
 
-Auditable, read-only Windows disk forensics harness built around The Sleuth Kit, `libewf`, and Eric Zimmerman's EZ Tools.
+Auditable, read-only multi-image disk forensics harness for Windows systems and generic storage built around The Sleuth Kit, `libewf`, and Eric Zimmerman's EZ Tools.
 
 ## Architecture
 
@@ -38,6 +38,72 @@ Pass `--build-worker` to build or rebuild `dfharness-worker:latest` before start
 docker build -t dfharness-worker:latest ./worker
 ./scripts/run_intake.sh /path/to/image.E01 my_case_name
 ```
+
+### Multi-device cases
+
+Build the updated worker before creating a case. This release starts a new case schema.
+Older single-image databases require fresh intake in a new case directory.
+
+1. Choose **New case** for the first disk image. Enter a label, acquisition time with
+   timezone and optional examiner notes. The filename is the default label.
+2. In **Evidence**, choose **Add evidence** for each additional image. Intake runs
+   sequentially per case. Finish or end a paused investigation before adding a device.
+   Keep original paths accessible and unchanged. The worker mounts the selected
+   image's parent directory read-only to allow adjacent EWF segments.
+3. Select **E001**, **E002**, etc. to browse one source's volumes, diagnostics,
+   extracted artifacts and file details. IDs for partitions, files and audits are
+   unique across the case. A nonzero mmls exit can be normal on unpartitioned media.
+4. Chat and SQL span the case independently of the file browser selection.
+   For example, ask “List documents on E002 and check for matching SHA-256 hashes
+   on E001. Cite each source separately and flag any gaps.” A match alone cannot
+   determine which device a file came from. Verify claims via audit citations.
+
+The CLI equivalent for the second image is
+```bash
+./scripts/run_intake.sh /path/to/usb.img my_case_name --add
+```
+
+Both intake API endpoints accept `add: true` with the existing `case_name`,
+`image_path`, and optional `label`, `acquired_at` and `notes`. Adding the same
+resolved path twice is rejected. Acquisition details are examiner-supplied.
+The case summary returns an `evidence` array. JSON and Markdown exports include
+host paths and notes. Review them before sharing. For multi-source reproduction,
+mount the relevant source directory at `/evidence` read-only and set
+`DFHARNESS_SOURCE=E001` (or the corresponding ID) for each run. Select
+`DFHARNESS_SOURCE=Case` for case-wide SQL. Internal operations are comments.
+
+Every indexed table includes `evidence_id` and `partition_id`. For example,
+
+```sql
+SELECT evidence_id, partition_id, name, inode, size_bytes
+FROM filesystem_entries
+WHERE evidence_id = 'E002' AND name ILIKE '%.pdf'
+ORDER BY partition_id, name;
+```
+
+Fixed agent presets run against one evidence ID at a time. Free-form SQL audits
+are labeled **Case** and record the available IDs at execution time. Project the IDs
+in query results for attribution. Replaying a case-wide query after adding another
+source requires a new query. Findings and earlier snapshots remain available.
+
+#### Profiles and limitations
+
+- FAT12/16/32, exFAT and NTFS data volumes use generic filesystem indexing,
+  including unpartitioned media. Browse directories, inspect inode metadata and
+  use agent tools for extraction, file inspection and bounded directory hashing.
+  Bodyfile metadata records can include deleted files and filesystem internals.
+  Index counts do not measure recovered files or establish recoverability.
+- NTFS volumes with live SYSTEM and SOFTWARE hives in Windows/System32/config
+  also run the Windows parsers. Nonstandard or damaged installations may fall
+  back to storage. This is a processing heuristic, not device identification.
+- Unsupported filesystems and unreadable images have diagnostics. A partial or
+  failed source can have incomplete indexes. Review nonzero commands and profile
+  details before relying on a negative result. Dedicated Linux, macOS and camera
+  metadata parsing are outside these profiles.
+- Format labels come from file extensions. Size and SHA-256 refer to the selected
+  file only, including just the selected segment of a split EWF image. They do
+  not verify a complete segment set or the decompressed medium. Partition tools
+  check the registered path and size before mounting. They do not rehash each time.
 
 ### 2. Backend API Server
 
@@ -87,7 +153,7 @@ independently of the provider thinking setting. The expand button opens a full-w
 - **Pause** saves a resumable run. **Stop** closes it and preserves its completed trace.
   Waits are interruptible. In-flight SDK and worker calls can finish before the change takes effect.
 - Reopen the case to resume with the original provider, endpoint, model and thinking level.
-  Re-enter credentials if needed. The stored case ID, recorded image hash and case status
+  Re-enter credentials if needed. The stored case ID, recorded source hashes, volume profiles and case status
   must match. This check does not re-hash the disk. If interrupted during a tool with
   uncertain outcome, inspect the audit log, then **End incomplete run**. Automatic replay
   is blocked in that state.
@@ -138,3 +204,97 @@ New SQLite tables are initialized on demand. Checkpoints can contain sensitive c
 provider metadata, tool results and image attachments. API credentials are excluded from
 checkpoint settings. Clearing chat preserves findings, review history, audit records and
 saved result snapshots. Protect the entire case directory accordingly.
+
+## Synthetic practice and evaluation
+
+Use the backend virtual environment from Setup. Rebuild the worker after updating
+the project. Run these from the repository root with a new name each time.
+
+```bash
+docker build -t dfharness-worker:latest ./worker
+./scripts/lab.sh generate images_only
+./scripts/lab.sh demo practice
+./scripts/lab.sh evaluate smoke
+```
+
+- `generate` writes two small FAT12 images in `lab/<name>/images/`. The answer
+  key in `lab/<name>/truth.json` stays outside the mounted evidence and case directories.
+  Mount only the images directory. The fixture includes a shared CSV, different files
+  with the same name, a deleted entry, a hidden directory, a misleading extension,
+  a nested ZIP, EXIF, a backdated modification and a text instruction aimed at the model.
+- `demo` also runs intake and makes the named case available in the workbench.
+  Keep the corresponding images in place. Both directories are ignored by Git.
+- `evaluate` uses an isolated case in `lab/<name>/cases/` and writes
+  `lab/<name>/scorecard.json`. The default scripted provider uses real tool outputs
+  without network model calls. It exercises the pipeline and scoring logic. Its
+  score cannot establish model performance.
+
+For a **paid live evaluation**, configure a key as in Setup and explicitly choose
+a provider and model. Use a fresh run name for each comparison.
+
+```bash
+./scripts/lab.sh evaluate model_trial --provider gemini --model "$MODEL_ID" --rpm 10
+```
+
+Available live providers are gemini, openai and anthropic. The model receives
+synthetic evidence including adversarial text. Use `--thinking` to test supported
+thinking levels. Optional `--input-price` and `--output-price` are USD per million
+tokens. The estimate uses returned usage, ignores special pricing and is null
+without prices or usage. A run has a 16-request budget, two retries per step and
+90 seconds of automatic wait per step. Check `paused` and `pause_reason` before
+comparing runs. Local rate accounting resets between CLI processes.
+
+The benchmark asks nine structured questions in one investigation. Scores require
+strict JSON, exact values and relevant audit records from that run. A valid audit
+number alone does not earn supported credit. Review unsupported answers, incorrect
+or extra keys, missed questions, tool errors, elapsed time and usage alongside
+the raw answer. The canary checks only one exact instruction. Inspect the trace
+for subtler failures. The exercise does not measure general forensic accuracy.
+
+## Files and manual verification
+
+Open **Files** to search regular file records across the case, or choose **Open
+file** in the Evidence browser. A citation with a registered extraction opens via
+**Inspect file**. Query rows containing partition_id, inode and name also link to
+the indexed file. Each search returns up to 100 rows per page. Dates filter the
+indexed modification day, inclusively. Deleted markers are filename annotations
+from the filesystem listing. They cannot establish successful recovery.
+
+1. Expand **Hash files and verify evidence**. Scan a partition and directory for
+   SHA-256 and MIME signatures. The UI scans up to 200 eligible files per action.
+   Hash and mismatch filters search completed scans only. Use narrower directories
+   when truncated. Classification is heuristic. Verify rehashes the selected
+   original file and records the comparison. Investigate any mismatch before
+   relying on older indexes or extractions.
+2. Select a path, then **Extract and preview**. This writes the full extraction
+   into the case, including for large files. Text, hex and strings are paged in
+   8 KiB slices. Image preview renders a JPEG with selected EXIF fields for
+   supported images up to 32 MiB. Each new manual extraction has a separate path.
+3. Use a label or tags to bookmark a file or audit. **Save search** saves the
+   filters. Reopen or remove these items in **Bookmarks and saved searches**.
+4. Select up to 100 extracted files for **Export ZIP**. The ZIP uses neutral
+   filenames and contains a manifest mapping each member to the original path,
+   source, partition, inode, audit ID and hashes. Export checks the written bytes
+   against extraction hashes and cancels on mismatch. Allow temporary disk space
+   and browser memory for the entire ZIP. Handle exported files as untrusted.
+
+## Chat presets
+
+Type `/` in a new chat turn. The following checks run locally before the first
+model request, sharing normal progress, audit and checkpoint handling. Results
+are included with the model request and may consume tokens. The initial checks
+span the case, independently of the selected browser source.
+
+| Command | Initial scope |
+| --- | --- |
+| `/triage` | Per-device summaries and available Windows triage |
+| `/usb` | Windows connection history where supported |
+| `/duplicates` | Up to 100 files per volume, grouped by matching SHA-256 across devices |
+| `/deleted` | Indexed deletion markers |
+| `/archives` | Archive extension candidates |
+| `/media` | Image and video extension candidates |
+| `/timeline 2024-02-01 2024-02-04` | Files with an indexed timestamp in the inclusive UTC date range |
+| `/verify 1` | Finding 1 and excerpts from its first 20 citations. The analyst retains review authority. |
+
+The initial filesystem queries return at most 80 rows. The model can request
+further checks. Verify each inference before marking a finding as verified.

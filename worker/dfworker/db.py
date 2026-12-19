@@ -20,6 +20,19 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS cases (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    status TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS evidence (
+    evidence_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    label TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    acquired_at TEXT NOT NULL DEFAULT '',
+    host_path TEXT NOT NULL,
+    format TEXT NOT NULL,
+    diagnostic TEXT NOT NULL DEFAULT '',
     image_path TEXT NOT NULL,
     image_sha256 TEXT NOT NULL,
     image_size_bytes INTEGER NOT NULL,
@@ -30,6 +43,9 @@ CREATE TABLE IF NOT EXISTS cases (
 CREATE TABLE IF NOT EXISTS partitions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id TEXT NOT NULL REFERENCES cases(id),
+    evidence_id TEXT NOT NULL REFERENCES evidence(evidence_id),
+    profile TEXT NOT NULL DEFAULT 'unsupported',
+    diagnostic TEXT NOT NULL DEFAULT '',
     slot TEXT NOT NULL,
     start_sector INTEGER NOT NULL,
     byte_offset INTEGER NOT NULL,
@@ -41,6 +57,7 @@ CREATE TABLE IF NOT EXISTS partitions (
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id TEXT NOT NULL REFERENCES cases(id),
+    evidence_id TEXT REFERENCES evidence(evidence_id),
     timestamp_utc TEXT NOT NULL,
     initiator TEXT NOT NULL,
     tool_name TEXT NOT NULL,
@@ -124,6 +141,8 @@ def ingest_csv_to_duckdb(
     table_name: str,
     csv_files: list[Path],
     append: bool = False,
+    evidence_id: str | None = None,
+    partition_id: int | None = None,
     types_override: dict[str, str] | None = None,
 ) -> int:
     """Load one or more CSV files into a DuckDB table and return total rows loaded."""
@@ -154,20 +173,30 @@ def ingest_csv_to_duckdb(
             > 0
         )
 
-        read_expr = (
-            f"read_csv_auto(?, header=true, union_by_name=true, ignore_errors=true{types_clause})"
-        )
+        read_expr = f"read_csv_auto(?, header=true, union_by_name=true, ignore_errors=true{types_clause})"
+        projection = "*"
+        if evidence_id:
+            if not re.fullmatch(r"E[0-9]+", evidence_id):
+                raise ValueError("Invalid evidence id")
+            projection = f"'{evidence_id}' AS evidence_id, "
+            if safe_table != "filesystem_entries":
+                projection += f"{int(partition_id)} AS partition_id, "
+            projection += "*"
         if append and table_exists:
-            before_count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
+            before_count = conn.execute(
+                f"SELECT COUNT(*) FROM {safe_table}"
+            ).fetchone()[0]
             conn.execute(
-                f"INSERT INTO {safe_table} BY NAME SELECT * FROM {read_expr}",
+                f"INSERT INTO {safe_table} BY NAME SELECT {projection} FROM {read_expr}",
                 [valid_files],
             )
-            after_count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
+            after_count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[
+                0
+            ]
             return after_count - before_count
 
         conn.execute(
-            f"CREATE OR REPLACE TABLE {safe_table} AS SELECT * FROM {read_expr}",
+            f"CREATE OR REPLACE TABLE {safe_table} AS SELECT {projection} FROM {read_expr}",
             [valid_files],
         )
         return conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
@@ -197,13 +226,17 @@ def list_duckdb_tables(duckdb_path: Path) -> dict[str, int]:
         counts: dict[str, int] = {}
         for (tbl,) in rows:
             safe_tbl = _validate_table_name(tbl)
-            counts[safe_tbl] = conn.execute(f"SELECT COUNT(*) FROM {safe_tbl}").fetchone()[0]
+            counts[safe_tbl] = conn.execute(
+                f"SELECT COUNT(*) FROM {safe_tbl}"
+            ).fetchone()[0]
         return counts
     finally:
         conn.close()
 
 
-def query_duckdb_readonly(duckdb_path: Path, sql: str, limit: int = 100) -> dict[str, Any]:
+def query_duckdb_readonly(
+    duckdb_path: Path, sql: str, limit: int = 100
+) -> dict[str, Any]:
     """Execute a read-only SQL query against artifacts.duckdb with a strict row cap."""
     if not duckdb_path.exists():
         raise FileNotFoundError(f"DuckDB database not found: {duckdb_path}")
@@ -218,7 +251,9 @@ def query_duckdb_readonly(duckdb_path: Path, sql: str, limit: int = 100) -> dict
 
     first_keyword = stripped.split(None, 1)[0].upper()
     if first_keyword not in {"SELECT", "WITH", "DESCRIBE", "SHOW", "PRAGMA"}:
-        raise ValueError(f"Read-only queries only; rejected statement starting with {first_keyword}")
+        raise ValueError(
+            f"Read-only queries only; rejected statement starting with {first_keyword}"
+        )
 
     conn = duckdb.connect(str(duckdb_path), read_only=True)
     try:
@@ -226,10 +261,7 @@ def query_duckdb_readonly(duckdb_path: Path, sql: str, limit: int = 100) -> dict
         columns = [desc[0] for desc in (cursor.description or [])]
         fetched = cursor.fetchmany(limit + 1)
         truncated = len(fetched) > limit
-        rows = [
-            [_serialize_value(cell) for cell in row]
-            for row in fetched[:limit]
-        ]
+        rows = [[_serialize_value(cell) for cell in row] for row in fetched[:limit]]
         return {
             "columns": columns,
             "rows": rows,

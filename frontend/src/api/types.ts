@@ -2,6 +2,19 @@ export interface CaseInfo {
   id: string;
   name: string;
   case_dir_name?: string;
+  created_at_utc: string;
+  status: string;
+}
+
+export interface Evidence {
+  evidence_id: string;
+  label: string;
+  notes: string;
+  acquired_at: string;
+  host_path: string;
+  format: string;
+  intake_errors: { id: number; tool_name: string; exit_code: number }[];
+  diagnostic: string;
   image_path: string;
   image_sha256: string;
   image_size_bytes: number;
@@ -10,6 +23,9 @@ export interface CaseInfo {
 }
 
 export interface Partition {
+  evidence_id: string;
+  profile: string;
+  diagnostic: string;
   id: number;
   case_id: string;
   slot: string;
@@ -22,6 +38,7 @@ export interface Partition {
 
 export interface CaseSummary {
   case: CaseInfo;
+  evidence: Evidence[];
   partitions: Partition[];
   coverage: {
     sources: { table: string; rows: number | null; last_query: number | null }[];
@@ -34,6 +51,7 @@ export interface CaseSummary {
 }
 
 export interface AuditEntry {
+  evidence_id: string | null;
   id: number;
   case_id: string;
   timestamp_utc: string;
@@ -48,6 +66,7 @@ export interface AuditEntry {
 }
 
 export interface ExtractedFile {
+  evidence_id: string;
   id: number;
   case_id: string;
   partition_id: number;
@@ -78,6 +97,7 @@ export interface InspectResult {
 export type FindingStatus = "unverified" | "verified" | "rejected";
 
 export interface Finding {
+  sources?: string[];
   id: number;
   case_id: string;
   title: string;

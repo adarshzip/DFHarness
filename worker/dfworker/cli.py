@@ -23,7 +23,9 @@ from dfworker.tools import (
 )
 
 
-def _load_case_context(case_dir: Path) -> tuple[sqlite3.Connection, dict, dict[int, dict]]:
+def _load_case_context(
+    case_dir: Path,
+) -> tuple[sqlite3.Connection, dict, dict[int, dict]]:
     sqlite_path = case_dir / "case.sqlite"
     if not sqlite_path.exists():
         raise FileNotFoundError(f"case.sqlite not found in {case_dir}")
@@ -34,7 +36,10 @@ def _load_case_context(case_dir: Path) -> tuple[sqlite3.Connection, dict, dict[i
     if case_row is None:
         raise RuntimeError("No case record found in case.sqlite")
 
-    part_rows = conn.execute("SELECT * FROM partitions WHERE case_id = ?", (case_row["id"],)).fetchall()
+    part_rows = conn.execute(
+        "SELECT p.*, e.image_path FROM partitions p JOIN evidence e USING(evidence_id) WHERE p.case_id = ?",
+        (case_row["id"],),
+    ).fetchall()
     parts = {int(r["id"]): dict(r) for r in part_rows}
     return conn, dict(case_row), parts
 
@@ -44,6 +49,11 @@ def cmd_intake(args: argparse.Namespace) -> None:
         image_path=Path(args.image),
         case_dir=Path(args.case_dir),
         case_name=args.case_name,
+        host_path=args.host_path,
+        add=args.add,
+        label=args.label,
+        notes=args.notes,
+        acquired_at=args.acquired_at,
     )
     print(json.dumps(result, indent=2))
 
@@ -51,6 +61,7 @@ def cmd_intake(args: argparse.Namespace) -> None:
 def cmd_summary(args: argparse.Namespace) -> None:
     case_dir = Path(args.case_dir)
     conn, case_info, parts = _load_case_context(case_dir)
+    evidence = [dict(r) for r in conn.execute("SELECT * FROM evidence ORDER BY rowid")]
     audit_count = conn.execute(
         "SELECT COUNT(*) FROM audit_log WHERE case_id = ?", (case_info["id"],)
     ).fetchone()[0]
@@ -61,6 +72,7 @@ def cmd_summary(args: argparse.Namespace) -> None:
 
     out = {
         "case": case_info,
+        "evidence": evidence,
         "partitions": list(parts.values()),
         "artifact_tables": list_duckdb_tables(case_dir / "artifacts.duckdb"),
         "extracted_files_count": extracted_count,
@@ -83,10 +95,15 @@ def cmd_list_dir(args: argparse.Namespace) -> None:
         conn.close()
         raise ValueError(f"Unknown partition_id: {args.partition_id}")
 
-    runner = AuditedRunner(conn, case_id=case_info["id"], initiator=args.initiator)
+    runner = AuditedRunner(
+        conn,
+        case_id=case_info["id"],
+        initiator=args.initiator,
+        evidence_id=part["evidence_id"],
+    )
     res, entries = list_directory(
         runner,
-        Path(case_info["image_path"]),
+        Path(part["image_path"]),
         int(part["start_sector"]),
         inode=args.inode,
     )
@@ -94,6 +111,7 @@ def cmd_list_dir(args: argparse.Namespace) -> None:
     print(
         json.dumps(
             {
+                "evidence_id": part["evidence_id"],
                 "audit_id": res.audit_id,
                 "exit_code": res.exit_code,
                 "entries": [
@@ -119,10 +137,15 @@ def cmd_istat(args: argparse.Namespace) -> None:
         conn.close()
         raise ValueError(f"Unknown partition_id: {args.partition_id}")
 
-    runner = AuditedRunner(conn, case_id=case_info["id"], initiator=args.initiator)
+    runner = AuditedRunner(
+        conn,
+        case_id=case_info["id"],
+        initiator=args.initiator,
+        evidence_id=part["evidence_id"],
+    )
     res = get_inode_metadata(
         runner,
-        Path(case_info["image_path"]),
+        Path(part["image_path"]),
         int(part["start_sector"]),
         args.inode,
     )
@@ -130,6 +153,7 @@ def cmd_istat(args: argparse.Namespace) -> None:
     print(
         json.dumps(
             {
+                "evidence_id": part["evidence_id"],
                 "audit_id": res.audit_id,
                 "exit_code": res.exit_code,
                 "output_sha256": res.output_sha256,
@@ -153,12 +177,24 @@ def cmd_extract(args: argparse.Namespace) -> None:
     raw_name = Path(original_path).name or "artifact"
     safe_inode = re.sub(r"[^A-Za-z0-9._-]", "_", args.inode)
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
-    dest_path = case_dir / "extracted" / f"p{args.partition_id}" / "adhoc" / f"{safe_inode}_{safe_name}"
+    dest_path = (
+        case_dir
+        / "extracted"
+        / f"p{args.partition_id}"
+        / "adhoc"
+        / str(uuid.uuid4())
+        / f"{safe_inode}_{safe_name[:160]}"
+    )
 
-    runner = AuditedRunner(conn, case_id=case_info["id"], initiator=args.initiator)
+    runner = AuditedRunner(
+        conn,
+        case_id=case_info["id"],
+        initiator=args.initiator,
+        evidence_id=part["evidence_id"],
+    )
     info = extract_inode(
         runner,
-        Path(case_info["image_path"]),
+        Path(part["image_path"]),
         int(part["start_sector"]),
         args.inode,
         dest_path,
@@ -195,6 +231,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "extracted_file_id": extracted_file_id,
+                "evidence_id": part["evidence_id"],
                 "audit_id": info["audit_id"],
                 "local_path": info["local_path"],
                 "md5": info["md5"],
@@ -216,12 +253,17 @@ def cmd_hash_dir(args: argparse.Namespace) -> None:
         conn.close()
         raise ValueError(f"Unknown partition_id: {args.partition_id}")
 
-    runner = AuditedRunner(conn, case_id=case_info["id"], initiator=args.initiator)
+    runner = AuditedRunner(
+        conn,
+        case_id=case_info["id"],
+        initiator=args.initiator,
+        evidence_id=part["evidence_id"],
+    )
     try:
         result = hash_and_identify_directory(
             runner=runner,
             case_dir=case_dir,
-            image_path=Path(case_info["image_path"]),
+            image_path=Path(part["image_path"]),
             partition_id=args.partition_id,
             start_sector=int(part["start_sector"]),
             path_prefix=args.path_prefix,
@@ -235,7 +277,18 @@ def cmd_hash_dir(args: argparse.Namespace) -> None:
 def cmd_inspect_archive(args: argparse.Namespace) -> None:
     case_dir = Path(args.case_dir)
     conn, case_info, _ = _load_case_context(case_dir)
-    runner = AuditedRunner(conn, case_id=case_info["id"], initiator=args.initiator)
+    part = conn.execute(
+        "SELECT evidence_id FROM extracted_files f JOIN partitions p ON p.id=f.partition_id WHERE f.id=?",
+        (args.extracted_file_id,),
+    ).fetchone()
+    if not part:
+        raise ValueError("Unknown extracted file")
+    runner = AuditedRunner(
+        conn,
+        case_id=case_info["id"],
+        initiator=args.initiator,
+        evidence_id=part["evidence_id"],
+    )
     try:
         result = inspect_archive_file(
             runner=runner,
@@ -266,8 +319,19 @@ def cmd_recmd_key(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"Hive file not found: {args.hive_path}")
 
     conn, case_info, _ = _load_case_context(case_dir)
+    part = conn.execute(
+        "SELECT evidence_id FROM extracted_files f JOIN partitions p ON p.id=f.partition_id WHERE f.local_path=?",
+        (str(hive_full),),
+    ).fetchone()
+    if not part:
+        raise ValueError("Hive is not a registered extraction")
     out_dir = case_dir / "parsed" / "adhoc_recmd" / str(uuid.uuid4())
-    runner = AuditedRunner(conn, case_id=case_info["id"], initiator=args.initiator)
+    runner = AuditedRunner(
+        conn,
+        case_id=case_info["id"],
+        initiator=args.initiator,
+        evidence_id=part["evidence_id"],
+    )
     res, csvs = run_recmd(runner, hive_full, out_dir, key_path=args.key_path)
     conn.close()
 
@@ -276,7 +340,9 @@ def cmd_recmd_key(args: argparse.Namespace) -> None:
     truncated = False
     max_rows = 200
     for csv_file in csvs:
-        with csv_file.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        with csv_file.open(
+            "r", encoding="utf-8-sig", errors="replace", newline=""
+        ) as fh:
             reader = csv.reader(fh)
             header = next(reader, None)
             if not header:
@@ -294,6 +360,7 @@ def cmd_recmd_key(args: argparse.Namespace) -> None:
     print(
         json.dumps(
             {
+                "evidence_id": part["evidence_id"],
                 "audit_id": res.audit_id,
                 "exit_code": res.exit_code,
                 "columns": columns,
@@ -306,16 +373,29 @@ def cmd_recmd_key(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="dfworker", description="Read-only forensic worker CLI")
+    parser = argparse.ArgumentParser(
+        prog="dfworker", description="Read-only forensic worker CLI"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_intake = sub.add_parser("intake", help="Run baseline extraction and indexing on a disk image")
-    p_intake.add_argument("--image", required=True, help="Path to disk image (.dd, .raw, .E01)")
+    p_intake = sub.add_parser(
+        "intake", help="Run baseline extraction and indexing on a disk image"
+    )
+    p_intake.add_argument("--host-path")
+    p_intake.add_argument("--add", action="store_true")
+    p_intake.add_argument("--label", default="")
+    p_intake.add_argument("--notes", default="")
+    p_intake.add_argument("--acquired-at", default="")
+    p_intake.add_argument(
+        "--image", required=True, help="Path to disk image (.dd, .raw, .E01)"
+    )
     p_intake.add_argument("--case-dir", required=True, help="Case output directory")
     p_intake.add_argument("--case-name", required=True, help="Human-readable case name")
     p_intake.set_defaults(func=cmd_intake)
 
-    p_summary = sub.add_parser("summary", help="Print case metadata and artifact table counts")
+    p_summary = sub.add_parser(
+        "summary", help="Print case metadata and artifact table counts"
+    )
     p_summary.add_argument("--case-dir", required=True)
     p_summary.set_defaults(func=cmd_summary)
 
@@ -339,7 +419,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_istat.add_argument("--initiator", choices=["human", "agent"], default="human")
     p_istat.set_defaults(func=cmd_istat)
 
-    p_extract = sub.add_parser("extract", help="Extract an inode to case extracted/ directory")
+    p_extract = sub.add_parser(
+        "extract", help="Extract an inode to case extracted/ directory"
+    )
     p_extract.add_argument("--case-dir", required=True)
     p_extract.add_argument("--partition-id", type=int, required=True)
     p_extract.add_argument("--inode", required=True)
@@ -347,14 +429,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_extract.add_argument("--initiator", choices=["human", "agent"], default="human")
     p_extract.set_defaults(func=cmd_extract)
 
-    p_recmd = sub.add_parser("recmd-key", help="Query a specific Registry key from an extracted hive")
+    p_recmd = sub.add_parser(
+        "recmd-key", help="Query a specific Registry key from an extracted hive"
+    )
     p_recmd.add_argument("--case-dir", required=True)
-    p_recmd.add_argument("--hive-path", required=True, help="Relative path under extracted/")
+    p_recmd.add_argument(
+        "--hive-path", required=True, help="Relative path under extracted/"
+    )
     p_recmd.add_argument("--key-path", required=True)
     p_recmd.add_argument("--initiator", choices=["human", "agent"], default="human")
     p_recmd.set_defaults(func=cmd_recmd_key)
 
-    p_hash_dir = sub.add_parser("hash-dir", help="Hash and magic-byte identify all files under a path prefix")
+    p_hash_dir = sub.add_parser(
+        "hash-dir", help="Hash and magic-byte identify all files under a path prefix"
+    )
     p_hash_dir.add_argument("--case-dir", required=True)
     p_hash_dir.add_argument("--partition-id", type=int, required=True)
     p_hash_dir.add_argument("--path-prefix", required=True)
@@ -362,7 +450,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_hash_dir.add_argument("--initiator", choices=["human", "agent"], default="agent")
     p_hash_dir.set_defaults(func=cmd_hash_dir)
 
-    p_archive = sub.add_parser("inspect-archive", help="Inspect archive members, hashes, and signatures")
+    p_archive = sub.add_parser(
+        "inspect-archive", help="Inspect archive members, hashes, and signatures"
+    )
     p_archive.add_argument("--case-dir", required=True)
     p_archive.add_argument("--extracted-file-id", type=int, required=True)
     p_archive.add_argument("--extract-member", action="append", default=[])

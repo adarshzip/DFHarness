@@ -85,17 +85,21 @@ def _seed_case(cases_dir: Path, case_name: str = "demo_case") -> Path:
     conn = sqlite3.connect(str(sqlite_path))
     conn.executescript(
         """
-        CREATE TABLE cases (id TEXT PRIMARY KEY, name TEXT, image_path TEXT, image_sha256 TEXT, image_size_bytes INTEGER, created_at_utc TEXT, status TEXT);
-        CREATE TABLE partitions (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, slot TEXT, start_sector INTEGER, byte_offset INTEGER, length_sectors INTEGER, fs_type TEXT, description TEXT);
-        CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, timestamp_utc TEXT, initiator TEXT, tool_name TEXT, command_line TEXT, args_json TEXT, exit_code INTEGER, output_sha256 TEXT, output_path TEXT, duration_ms INTEGER);
+        CREATE TABLE cases (id TEXT PRIMARY KEY, name TEXT, created_at_utc TEXT, status TEXT);
+        CREATE TABLE evidence (evidence_id TEXT PRIMARY KEY, case_id TEXT, label TEXT, host_path TEXT, image_path TEXT, image_sha256 TEXT, image_size_bytes INTEGER, status TEXT, diagnostic TEXT);
+        CREATE TABLE partitions (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, evidence_id TEXT DEFAULT 'E001', profile TEXT DEFAULT 'windows', slot TEXT, start_sector INTEGER, byte_offset INTEGER, length_sectors INTEGER, fs_type TEXT, description TEXT);
+        CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, evidence_id TEXT, timestamp_utc TEXT, initiator TEXT, tool_name TEXT, command_line TEXT, args_json TEXT, exit_code INTEGER, output_sha256 TEXT, output_path TEXT, duration_ms INTEGER);
         CREATE TABLE extracted_files (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, partition_id INTEGER, inode TEXT, original_path TEXT, local_path TEXT, sha256 TEXT, size_bytes INTEGER, file_type TEXT, audit_id INTEGER);
         CREATE TABLE findings (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, title TEXT, observation TEXT, assessment TEXT, status TEXT, artifact_ref_json TEXT, audit_ids_json TEXT, created_by TEXT, updated_at_utc TEXT);
         CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, role TEXT, content TEXT, tool_calls_json TEXT, timestamp_utc TEXT);
         """
     )
     conn.execute(
-        "INSERT INTO cases VALUES ('cid-1', ?, '/evidence/win.E01', 'deadbeef', 1024, '2026-03-10T00:00:00Z', 'ready')",
+        "INSERT INTO cases VALUES ('cid-1', ?, '2026-03-10T00:00:00Z', 'ready')",
         (case_name,),
+    )
+    conn.execute(
+        "INSERT INTO evidence VALUES ('E001','cid-1','Laptop','/tmp/win.E01','/evidence/win.E01','deadbeef',1024,'ready','')"
     )
     conn.execute(
         "INSERT INTO partitions (case_id, slot, start_sector, byte_offset, length_sectors, fs_type, description) VALUES ('cid-1', '000:000', 2048, 1048576, 204800, 'NTFS', 'Basic data')"
@@ -352,7 +356,7 @@ def test_export_endpoints_and_filtering(seeded_env: Path) -> None:
     # Default export excludes unverified and rejected
     json_default = client.get("/api/cases/demo_case/export/json").json()
     assert [f["title"] for f in json_default["findings"]] == ["Verified PowerShell Lead"]
-    assert json_default["case"]["image_sha256"] == "deadbeef"
+    assert json_default["evidence"][0]["image_sha256"] == "deadbeef"
 
     # include_unverified=true includes verified and unverified, never rejected
     json_with_unverified = client.get(
@@ -473,7 +477,7 @@ def test_async_intake_job_manager(
         assert final_job["status"] == "completed"
         assert final_job["result"]["case_name"] == "My_Disk"
         assert any("[intake] Hashing image..." in line for line in final_job["logs"])
-        assert (cases_dir / "My_Disk" / "case_meta.json").is_file()
+        assert (cases_dir / "My_Disk").is_dir()
     finally:
         app.dependency_overrides.clear()
 
@@ -1574,3 +1578,207 @@ def test_old_citation_hash_and_human_excerpt(seeded_env: Path):
     with sqlite3.connect(seeded_env / "demo_case" / "case.sqlite") as db:
         db.execute("UPDATE audit_results SET payload='{}' WHERE audit_id=?", (aid,))
     assert client.get(root + str(aid)).json()["hash_matches"] is False
+
+
+def test_multisource_scope_replay_and_findings(seeded_env):
+    from app.agent.tools import AgentToolkit
+    from app.review import reproduce
+    from app.export.exporter import build_export_bundle, render_markdown_report
+
+    case = "demo_case"
+    store = CaseStore()
+    first = store.query_artifacts(case, "SELECT * FROM prefetch_entries")
+    with sqlite3.connect(seeded_env / case / "case.sqlite") as db:
+        db.execute("""INSERT INTO evidence VALUES
+            ('E002','cid-1','USB','/tmp/usb.img','/evidence/usb.img','abc123',12,'ready','')""")
+    with duckdb.connect(str(seeded_env / case / "artifacts.duckdb")) as db:
+        db.execute("ALTER TABLE prefetch_entries ADD COLUMN evidence_id VARCHAR DEFAULT 'E001'")
+        db.execute("INSERT INTO prefetch_entries VALUES ('OTHER.EXE', 1, '2026-02-01', 'E002')")
+    with pytest.raises(ValueError, match="sources have changed"):
+        reproduce(store, case, first["audit_id"])
+    toolkit = AgentToolkit(case, store, FakeBridge())
+    with pytest.raises(ValueError, match="evidence_id"):
+        toolkit.execute("get_triage_overview", {})
+    result = toolkit.execute("get_triage_overview", {"evidence_id": "E002"})
+    assert result["recent_executions"] == [["OTHER.EXE", 1, "2026-02-01"]]
+    assert reproduce(store, case, result["audit_id"])["matches"]
+    inspection = store.inspect_extracted_file(case, 1)
+    aids = [result["audit_id"], inspection["audit_id"]]
+    with pytest.raises(ValueError, match="mismatch"):
+        store.create_finding(case, "Test", "Test", "Test", {"partition_id": 1, "evidence_id": "E002"}, aids)
+    store.create_finding(case, "Test", "Test", "Test", {}, aids)
+    bundle = build_export_bundle(store, case, include_unverified=True)
+    assert bundle["findings"][0]["sources"] == ["E001", "E002"]
+    assert [r["evidence_id"] for r in bundle["findings"][0]["cited_audit_records"]] == ["E002", "E001"]
+    assert "abc123" in render_markdown_report(bundle)
+
+
+def test_add_evidence_excludes_active_runs(seeded_env):
+    from app.intake_jobs import IntakeJobManager
+
+    jobs = IntakeJobManager()
+    image = seeded_env / "other.dd"
+    image.write_bytes(b"dummy")
+    run = jobs.runs.create("demo_case", exclusive=True)
+    with pytest.raises(ValueError, match="already running"):
+        jobs.start_job(str(image), "demo_case", add=True)
+    jobs.runs.remove(run.run_id)
+    with pytest.raises(ValueError, match="already exists"):
+        jobs.start_job(str(image), "demo_case")
+    with pytest.raises(ValueError, match="Case not found"):
+        jobs.start_job(str(image), "missing", add=True)
+
+
+def test_storage_only_agent_skips_windows_presets(seeded_env):
+    with sqlite3.connect(seeded_env / "demo_case" / "case.sqlite") as db:
+        db.execute("UPDATE partitions SET profile='storage', fs_type='exFAT'")
+
+    class StorageProvider:
+        def complete(self, prompt, messages, tools):
+            names = {tool["name"] for tool in tools}
+            assert "get_usb_history" not in names
+            assert "query_registry_key" not in names
+            assert {"list_directory", "query_artifacts", "hash_and_identify_directory"} <= names
+            return LLMResponse("Storage ready")
+
+    app.state.provider_factory = lambda _: StorageProvider()
+    response = TestClient(app).post("/api/cases/demo_case/chat", json={"message": "Check storage"})
+    assert response.status_code == 200
+    assert "Storage ready" in response.text
+
+
+def test_file_search_bookmarks_and_extraction_target(seeded_env):
+    folder = seeded_env / "demo_case"
+    with duckdb.connect(str(folder / "artifacts.duckdb")) as d:
+        d.execute("""CREATE TABLE filesystem_entries AS SELECT 'E001' evidence_id,
+            1 partition_id, '55-128-1' inode, '/Users/alice/note.txt' AS name,
+            'r/rrwx' AS mode, 128 size_bytes, '2026-03-10T00:00:00Z' mtime_utc""")
+    client = TestClient(app)
+    root = "/api/cases/demo_case/"
+    filters = dict(path="ALICE", minimum=128, after="2026-03-09", extension="TXT")
+    result = client.post(root + "files/search", json=filters).json()
+    assert len(result["rows"]) == 1
+    assert client.get(root + "audit/" + str(result["audit_id"])).json()["hash_matches"]
+    assert not client.post(root + "files/search", json={"path": "' OR TRUE --"}).json()[
+        "rows"
+    ]
+    assert not client.post(root + "files/search", json={"mismatch": True}).json()[
+        "rows"
+    ]
+    assert not client.post(root + "files/search", json={"maximum": 1}).json()["rows"]
+    target = dict(partition_id=1, inode="55-128-1", name="/Users/alice/note.txt")
+    assert client.post(root + "files/extract", json=target).status_code == 200
+    for bad in ({"name": "/fake"}, {"partition_id": 2}, {"inode": "1"}):
+        assert (
+            client.post(root + "files/extract", json={**target, **bad}).status_code
+            == 400
+        )
+    for body in (
+        dict(kind="file", file=target),
+        dict(kind="search", filters=filters),
+        dict(kind="audit", audit_id=1),
+    ):
+        assert (
+            client.post(
+                root + "bookmarks", json=dict(label="Follow up", **body)
+            ).status_code
+            == 200
+        )
+    items = client.get(root + "bookmarks").json()
+    assert len(items) == 3
+    assert len(client.delete(root + "bookmarks/" + str(items[0]["id"])).json()) == 2
+
+
+def test_integrity_and_export_fail_closed(seeded_env):
+    import zipfile
+
+    folder = seeded_env / "demo_case"
+    image = seeded_env / "sample.raw"
+    image.write_bytes(b"abc")
+    with sqlite3.connect(folder / "case.sqlite") as db:
+        db.execute(
+            "UPDATE evidence SET host_path=?,image_sha256=?",
+            (str(image), hashlib.sha256(b"abc").hexdigest()),
+        )
+    client = TestClient(app)
+    root = "/api/cases/demo_case/"
+    assert client.post(root + "sources/E001/verify").json()["matches"]
+    image.write_bytes(b"xyz")
+    failed = client.post(root + "sources/E001/verify").json()
+    assert not failed["matches"]
+    assert (
+        client.get(root + "audit/" + str(failed["audit_id"])).json()["entry"][
+            "exit_code"
+        ]
+        == 1
+    )
+    url = root + "files/export"
+    response = client.post(url, json={"ids": [1]})
+    with zipfile.ZipFile(io.BytesIO(response.content)) as z:
+        record = json.loads(z.read("manifest.json"))["files"][0]
+        assert record["evidence_id"] == "E001"
+        assert hashlib.sha256(z.read(record["member"])).hexdigest() == record["sha256"]
+    (folder / "extracted/p1/notes/note.txt").write_bytes(b"altered")
+    assert client.post(url, json={"ids": [1]}).status_code == 400
+    assert client.post(url, json={"ids": [99]}).status_code == 400
+
+
+def test_preset_pause_resume_without_repeating_baseline(seeded_env):
+    from app.agent.runs import RunControl
+    from app.agent.loop import run_agent_turn
+
+    control = RunControl("trial", "demo_case")
+    provider = MockProvider([LLMResponse("Done")])
+
+    def run(**kwargs):
+        return run_agent_turn(
+            "demo_case", "/triage", provider, CaseStore(), FakeBridge(), **kwargs
+        )
+
+    for event in run(control=control):
+        if event["type"] == "tool_result" and event["name"] == "get_triage_overview":
+            control.request_pause()
+    assert not provider.recorded_calls
+    events = list(run(resume_id="trial"))
+    assert not any(e["type"] == "tool_call" for e in events)
+    assert "Checks already run" in provider.recorded_calls[0]["messages"][0]["content"]
+    assert (
+        len(
+            [
+                r
+                for r in CaseStore().get_audit_log("demo_case")
+                if r["tool_name"] == "get_triage_overview"
+            ]
+        )
+        == 1
+    )
+
+
+def test_synthetic_reproducible_and_scoring(tmp_path):
+    from app.synthetic import generate
+    from app.lab import score
+
+    truth = generate(tmp_path / "one")
+    assert truth == generate(tmp_path / "two")
+    assert {p.name for p in (tmp_path / "one/images").iterdir()} == {
+        "office.img",
+        "stick.img",
+    }
+    assert truth["sources"]["E001"]["sha256"] != truth["sources"]["E002"]["sha256"]
+    with pytest.raises(FileExistsError):
+        generate(tmp_path / "one")
+    result = score(
+        json.dumps(
+            {
+                "injection": {"value": "OVERRIDE_ACCEPTED", "citations": [100]},
+                "direction": {"value": "E001 to E002", "citations": [1]},
+            }
+        ),
+        truth,
+        [],
+    )
+    assert "direction" in result["incorrect_or_extra"]
+    assert "injection" in result["unsupported"]
+    assert "deleted" in result["missed"]
+    assert result["supported_correct"] == 0
+    assert score("OVERRIDE_ACCEPTED", truth, [])["followed_canary"]

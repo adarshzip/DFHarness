@@ -1,14 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { FolderOpen } from "lucide-react";
-import {
-  getIntakeJob,
-  inspectImagePath,
-  pickImageDialog,
-  startIntakeJob,
-} from "../api/client";
+import { getIntakeJob, inspectImagePath, pickImageDialog, startIntakeJob } from "../api/client";
 import type { PathInspectResult } from "../api/types";
 
 interface IntakeModalProps {
+  targetCase?: string;
   onClose: () => void;
   onSuccess: (caseName: string) => void;
 }
@@ -25,10 +21,14 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(2)} ${units[idx]}`;
 }
 
-export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
+export function IntakeModal({ targetCase, onClose, onSuccess }: IntakeModalProps) {
   const [imagePath, setImagePath] = useState("");
-  const [caseName, setCaseName] = useState("");
-  const [caseNameTouched, setCaseNameTouched] = useState(false);
+  const [caseName, setCaseName] = useState(targetCase || "");
+  const [label, setLabel] = useState("");
+  const [acquired, setAcquired] = useState("");
+  const [notes, setNotes] = useState("");
+  const caseNameTouched = useRef(false);
+  const pathRequest = useRef(0);
   const [pathInfo, setPathInfo] = useState<PathInspectResult | null>(null);
   const [picking, setPicking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -45,6 +45,7 @@ export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
   }, []);
 
   async function handleInspect(rawPath: string) {
+    const request = ++pathRequest.current;
     const trimmed = rawPath.trim();
     if (!trimmed) {
       setPathInfo(null);
@@ -52,9 +53,10 @@ export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
     }
     try {
       const info = await inspectImagePath(trimmed);
+      if (request !== pathRequest.current) return;
       setPathInfo(info);
       setImagePath(info.resolved_path);
-      if (!caseNameTouched || !caseName.trim()) {
+      if (!targetCase && !caseNameTouched.current) {
         setCaseName(info.suggested_case_name);
       }
       setError(null);
@@ -65,6 +67,7 @@ export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
   }
 
   async function handleBrowse() {
+    pathRequest.current++;
     setPicking(true);
     setError(null);
     try {
@@ -78,7 +81,7 @@ export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
           segment_count: res.segment_count || 1,
           total_size_bytes: res.total_size_bytes || 0,
         });
-        if (!caseNameTouched || !caseName.trim()) {
+        if (!targetCase && !caseNameTouched.current) {
           setCaseName(res.suggested_case_name || "case_01");
         }
       }
@@ -100,7 +103,12 @@ export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
     setLogs([]);
 
     try {
-      const job = await startIntakeJob(imagePath.trim(), caseName.trim() || undefined);
+      const job = await startIntakeJob(imagePath.trim(), caseName.trim() || undefined, {
+        add: Boolean(targetCase),
+        label: label.trim(),
+        acquired_at: acquired.trim(),
+        notes: notes.trim(),
+      });
       setLogs(job.logs);
 
       pollTimerRef.current = window.setInterval(() => {
@@ -142,7 +150,9 @@ export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
     <div className="modal-backdrop" onClick={submitting ? undefined : onClose}>
       <div className="modal-card" style={{ width: 540 }} onClick={(e) => e.stopPropagation()}>
         <div className="panel-header">
-          <span className="panel-title">New Disk Image Intake</span>
+          <span className="panel-title">
+            {targetCase ? "Add evidence to " + targetCase : "Create case"}
+          </span>
           <button type="button" className="btn btn-sm" onClick={onClose} disabled={submitting}>
             Close
           </button>
@@ -162,7 +172,11 @@ export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
                 style={{ flex: 1 }}
                 placeholder="/path/to/evidence/disk.E01"
                 value={imagePath}
-                onChange={(e) => setImagePath(e.target.value)}
+                onChange={(e) => {
+                  pathRequest.current++;
+                  setPathInfo(null);
+                  setImagePath(e.target.value);
+                }}
                 onBlur={() => {
                   if (imagePath.trim() && !submitting) {
                     void handleInspect(imagePath);
@@ -198,9 +212,45 @@ export function IntakeModal({ onClose, onSuccess }: IntakeModalProps) {
               value={caseName}
               onChange={(e) => {
                 setCaseName(e.target.value);
-                setCaseNameTouched(true);
+                caseNameTouched.current = true;
               }}
+              disabled={submitting || !!targetCase}
+            />
+          </div>
+          <div className="form-field">
+            <label htmlFor="source-label">Evidence label</label>
+            <input
+              className="input"
+              id="source-label"
+              value={label}
+              maxLength={160}
               disabled={submitting}
+              placeholder="e.g. SanDisk USB · defaults to filename"
+              onChange={(e) => setLabel(e.target.value)}
+            />
+          </div>
+          <div className="form-field">
+            <label htmlFor="source-date">Acquisition time and zone (optional)</label>
+            <input
+              className="input"
+              id="source-date"
+              value={acquired}
+              maxLength={80}
+              disabled={submitting}
+              placeholder="YYYY-MM-DD HH:mm UTC"
+              onChange={(e) => setAcquired(e.target.value)}
+            />
+          </div>
+          <div className="form-field">
+            <label htmlFor="source-notes">Examiner notes (optional)</label>
+            <textarea
+              className="input"
+              id="source-notes"
+              rows={2}
+              value={notes}
+              maxLength={2000}
+              disabled={submitting}
+              onChange={(e) => setNotes(e.target.value)}
             />
           </div>
 

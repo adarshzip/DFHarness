@@ -22,7 +22,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_triage_overview",
         "description": (
-            "Run standard baseline Windows DFIR triage queries across indexed artifacts: "
+            "Return volume counts and available Windows triage records for one source: "
             "root-level directories with creation timestamps, user profiles, top 25 most "
             "recent Prefetch executions (LastRun DESC), Registry Uninstall software entries, "
             "USBSTOR devices, SRUM network usage, and recent Jump List, Shellbag, and LNK entries."
@@ -218,7 +218,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "name": "hash_and_identify_directory",
         "description": (
-            "Stream all non-directory files under an MFT path prefix via TSK icat in one audited step, "
+            "Stream indexed regular files excluding deleted entries and filesystem metadata under a filesystem path prefix via TSK icat in one audited step, "
             "computing MD5, SHA-1, and SHA-256 hashes, detecting real MIME types from magic bytes, "
             "flagging extension mismatches (spoofed extensions), and grouping duplicate hashes across subfolders."
         ),
@@ -404,6 +404,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "description": "Structured reference identifying the supporting artifact.",
                     "properties": {
                         "table": {"type": "string", "description": "DuckDB table name, if applicable."},
+                        "evidence_id": {"type": "string", "description": "Evidence ID, e.g. E001."},
                         "partition_id": {"type": "integer", "description": "Partition ID."},
                         "inode": {"type": "string", "description": "TSK inode or MFT attribute ID."},
                         "mft_entry": {"type": "string", "description": "NTFS MFT entry or sequence number."},
@@ -426,6 +427,23 @@ AGENT_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+PRESETS = {
+    "get_triage_overview",
+    "summarize_directory_tree",
+    "find_app_artifacts",
+    "correlate_time_window",
+    "find_files_by_category",
+    "get_usb_history",
+    "get_network_and_transfer_summary",
+}
+for tool in AGENT_TOOLS:
+    if tool["name"] in PRESETS:
+        tool["parameters"]["properties"]["evidence_id"] = {
+            "type": "string",
+            "description": "Source from get_case_summary, e.g. E001. Required for multi-image cases.",
+        }
+
+
 class AgentToolkit:
     """Executes typed agent tools against CaseStore and WorkerBridge."""
 
@@ -435,59 +453,43 @@ class AgentToolkit:
         self.bridge = bridge
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "review_finding":
+            from app.review import audit_detail
+
+            finding = next(
+                f
+                for f in self.store.list_findings(self.case_name)
+                if f["id"] == arguments["finding_id"]
+            )
+            records = []
+            for aid in finding["audit_ids"][:20]:
+                detail = audit_detail(self.store, self.case_name, aid)
+                records.append(
+                    dict(
+                        audit_id=aid,
+                        source=detail["entry"]["evidence_id"],
+                        tool=detail["entry"]["tool_name"],
+                        hash_matches=detail["hash_matches"],
+                        excerpt=str(detail["result"])[:1500],
+                    )
+                )
+            return dict(
+                finding={k: v for k, v in finding.items() if k != "reviews"},
+                citations=records,
+                omitted=max(0, len(finding["audit_ids"]) - 20),
+            )
         if name == "get_case_summary":
-            return self.store.get_case_summary(self.case_name)
+            summary = self.store.get_case_summary(self.case_name)
+            for source in summary["evidence"]:
+                source.pop("host_path", None)
+                source.pop("notes", None)
+                source.pop("intake_errors", None)
+            return summary
 
-        if name == "get_triage_overview":
-            return self.store.get_triage_overview(self.case_name, initiator="agent")
-
-        if name == "summarize_directory_tree":
-            return self.store.summarize_directory_tree(
-                self.case_name,
-                path_prefix=str(arguments["path_prefix"]),
-                max_folders=int(arguments.get("max_folders", 100)),
-                initiator="agent",
-            )
-
-        if name == "find_app_artifacts":
-            return self.store.find_app_artifacts(
-                self.case_name,
-                app_name=str(arguments["app_name"]),
-                limit=int(arguments.get("limit", 50)),
-                initiator="agent",
-            )
-
-        if name == "correlate_time_window":
-            return self.store.correlate_time_window(
-                self.case_name,
-                start_utc=str(arguments["start_utc"]),
-                end_utc=str(arguments["end_utc"]),
-                limit_per_source=int(arguments.get("limit_per_source", 50)),
-                initiator="agent",
-            )
-
-        if name == "find_files_by_category":
-            return self.store.find_files_by_category(
-                self.case_name,
-                category=str(arguments["category"]),
-                exclude_system_paths=bool(arguments.get("exclude_system_paths", False)),
-                max_folders=int(arguments.get("max_folders", 100)),
-                initiator="agent",
-            )
-
-        if name == "get_usb_history":
-            return self.store.get_usb_history(
-                self.case_name,
-                limit=int(arguments.get("limit", 50)),
-                initiator="agent",
-            )
-
-        if name == "get_network_and_transfer_summary":
-            return self.store.get_network_and_transfer_summary(
-                self.case_name,
-                limit=int(arguments.get("limit", 50)),
-                initiator="agent",
-            )
+        if name in PRESETS:
+            scoped = self.store.scoped(self.case_name, arguments.get("evidence_id"))
+            result = self._preset(scoped, name, arguments)
+            return {**result, "evidence_id": scoped.evidence_id}
 
         if name == "query_artifacts":
             return self.store.query_artifacts(
@@ -603,3 +605,57 @@ class AgentToolkit:
             )
 
         raise ValueError(f"Unknown tool: {name!r}")
+
+    def _preset(self, scoped, name, arguments):
+        if name == "get_triage_overview":
+            return scoped.get_triage_overview(self.case_name, initiator="agent")
+
+        if name == "summarize_directory_tree":
+            return scoped.summarize_directory_tree(
+                self.case_name,
+                path_prefix=str(arguments["path_prefix"]),
+                max_folders=int(arguments.get("max_folders", 100)),
+                initiator="agent",
+            )
+
+        if name == "find_app_artifacts":
+            return scoped.find_app_artifacts(
+                self.case_name,
+                app_name=str(arguments["app_name"]),
+                limit=int(arguments.get("limit", 50)),
+                initiator="agent",
+            )
+
+        if name == "correlate_time_window":
+            return scoped.correlate_time_window(
+                self.case_name,
+                start_utc=str(arguments["start_utc"]),
+                end_utc=str(arguments["end_utc"]),
+                limit_per_source=int(arguments.get("limit_per_source", 50)),
+                initiator="agent",
+            )
+
+        if name == "find_files_by_category":
+            return scoped.find_files_by_category(
+                self.case_name,
+                category=str(arguments["category"]),
+                exclude_system_paths=bool(arguments.get("exclude_system_paths", False)),
+                max_folders=int(arguments.get("max_folders", 100)),
+                initiator="agent",
+            )
+
+        if name == "get_usb_history":
+            return scoped.get_usb_history(
+                self.case_name,
+                limit=int(arguments.get("limit", 50)),
+                initiator="agent",
+            )
+
+        if name == "get_network_and_transfer_summary":
+            return scoped.get_network_and_transfer_summary(
+                self.case_name,
+                limit=int(arguments.get("limit", 50)),
+                initiator="agent",
+            )
+
+        raise ValueError("Unknown preset")

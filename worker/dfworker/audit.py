@@ -69,10 +69,17 @@ class CommandResult:
 class AuditedRunner:
     """Runs external forensic binaries and records every invocation in audit_log."""
 
-    def __init__(self, conn: sqlite3.Connection, case_id: str, initiator: str = "intake") -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        case_id: str,
+        initiator: str = "intake",
+        evidence_id: str | None = None,
+    ) -> None:
         self.conn = conn
         self.case_id = case_id
         self.initiator = initiator
+        self.evidence_id = evidence_id
 
     def record_custom(
         self,
@@ -88,12 +95,13 @@ class AuditedRunner:
         cur = self.conn.execute(
             """
             INSERT INTO audit_log (
-                case_id, timestamp_utc, initiator, tool_name, command_line,
+                case_id, evidence_id, timestamp_utc, initiator, tool_name, command_line,
                 args_json, exit_code, output_sha256, output_path, duration_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 self.case_id,
+                self.evidence_id,
                 utc_now_iso(),
                 self.initiator,
                 tool_name,
@@ -128,7 +136,9 @@ class AuditedRunner:
         if stdout_to_file is not None:
             stdout_to_file.parent.mkdir(parents=True, exist_ok=True)
             with stdout_to_file.open("wb") as out_fh:
-                proc = subprocess.run(cmd, stdout=out_fh, stderr=subprocess.PIPE, check=False)
+                proc = subprocess.run(
+                    cmd, stdout=out_fh, stderr=subprocess.PIPE, check=False
+                )
             stdout_bytes = b""
             stderr_bytes = proc.stderr
             target_hash_path = hash_file or stdout_to_file
@@ -149,12 +159,13 @@ class AuditedRunner:
         cur = self.conn.execute(
             """
             INSERT INTO audit_log (
-                case_id, timestamp_utc, initiator, tool_name, command_line,
+                case_id, evidence_id, timestamp_utc, initiator, tool_name, command_line,
                 args_json, exit_code, output_sha256, output_path, duration_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 self.case_id,
+                self.evidence_id,
                 timestamp_utc,
                 self.initiator,
                 tool_name,

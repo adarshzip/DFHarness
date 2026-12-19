@@ -23,12 +23,13 @@ import { Review, Coverage } from "./components/Review";
 import { AgentPanel } from "./components/AgentPanel";
 import { ArtifactTables } from "./components/ArtifactTables";
 import { AuditLog } from "./components/AuditLog";
+import { Files, type Target } from "./components/Files";
 import { EvidenceTree } from "./components/EvidenceTree";
 import { FindingsBoard } from "./components/FindingsBoard";
 import { IntakeModal } from "./components/IntakeModal";
 import { ModelSettingsModal } from "./components/ModelSettingsModal";
 
-type TabId = "evidence" | "artifacts" | "findings" | "audit" | "coverage";
+type TabId = "files" | "evidence" | "artifacts" | "findings" | "audit" | "coverage";
 
 const MODEL_STORAGE_KEY = "dfharness_model_config_v1";
 
@@ -78,8 +79,19 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const [fileFocus, setFileFocus] = useState<{
+    caseName: string;
+    target: Target | number;
+    key: number;
+  }>();
+  function focusFile(target: Target | number) {
+    setFileFocus({ caseName: activeCaseName, target, key: Date.now() });
+    setHighlightedAuditId(null);
+    setActiveTab("files");
+  }
   const [activeTab, setActiveTab] = useState<TabId>("evidence");
   const [highlightedAuditId, setHighlightedAuditId] = useState<number | null>(null);
+  const [targetCase, setTargetCase] = useState<string>();
   const [showIntakeModal, setShowIntakeModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [modelConfig, setModelConfig] = useState<ModelConfig>(loadInitialModelConfig);
@@ -190,17 +202,20 @@ export function App() {
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            onClick={() => setShowIntakeModal(true)}
+            onClick={() => {
+              setTargetCase(undefined);
+              setShowIntakeModal(true);
+            }}
           >
             <Plus size={13} />
-            <span>New Intake</span>
+            <span>New case</span>
           </button>
         </div>
 
         <div className="topbar-right">
           {summary && (
-            <span className="pill mono" title={`Image SHA-256: ${summary.case.image_sha256}`}>
-              SHA-256 {summary.case.image_sha256.slice(0, 16)}
+            <span className="pill mono">
+              {summary.evidence.length} source{summary.evidence.length === 1 ? "" : "s"}
             </span>
           )}
           <button type="button" className="btn btn-sm" onClick={() => setShowSettingsModal(true)}>
@@ -233,13 +248,16 @@ export function App() {
               <span className="panel-title">No Forensic Case Selected</span>
             </div>
             <p className="muted">
-              Run intake on a Windows disk image (.dd, .raw, .E01) to compute its SHA-256 hash,
-              discover partitions, and populate case.sqlite and artifacts.duckdb.
+              Run intake on a disk or removable media image (.dd, .raw, .E01) to compute its SHA-256
+              hash, discover partitions, and populate case.sqlite and artifacts.duckdb.
             </p>
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => setShowIntakeModal(true)}
+              onClick={() => {
+                setTargetCase(undefined);
+                setShowIntakeModal(true);
+              }}
             >
               <Plus size={14} />
               <span>Run Image Intake</span>
@@ -257,9 +275,19 @@ export function App() {
               >
                 <FolderSearch size={14} />
                 <span>Evidence</span>
-                <span className="tab-count">{summary.partitions.length}</span>
+                <span className="tab-count">{summary.evidence.length}</span>
               </button>
 
+              <button
+                type="button"
+                className={"tab-btn " + (activeTab === "files" ? "active" : "")}
+                onClick={() => {
+                  setFileFocus(undefined);
+                  setActiveTab("files");
+                }}
+              >
+                Files
+              </button>
               <button
                 type="button"
                 className={`tab-btn ${activeTab === "artifacts" ? "active" : ""}`}
@@ -302,11 +330,29 @@ export function App() {
             </nav>
 
             <div className="pane-body">
+              {activeTab === "files" && (
+                <Files
+                  key={activeCaseName + fileFocus?.key}
+                  caseName={activeCaseName}
+                  summary={summary}
+                  files={extractedFiles}
+                  initial={fileFocus?.caseName === activeCaseName ? fileFocus.target : undefined}
+                  open={handleJumpToAudit}
+                  refresh={() => void refreshActiveCase(activeCaseName)}
+                />
+              )}
               {activeTab === "coverage" && (
                 <Coverage report={summary.coverage} open={handleJumpToAudit} />
               )}
               {activeTab === "evidence" && (
                 <EvidenceTree
+                  key={summary.case.id + summary.evidence.length}
+                  focus={focusFile}
+                  sources={summary.evidence}
+                  onAdd={() => {
+                    setTargetCase(activeCaseName);
+                    setShowIntakeModal(true);
+                  }}
                   caseName={activeCaseName}
                   partitions={summary.partitions}
                   extractedFiles={extractedFiles}
@@ -350,6 +396,7 @@ export function App() {
             <Review
               key={activeCaseName + ":" + highlightedAuditId}
               caseName={activeCaseName}
+              focus={focusFile}
               id={highlightedAuditId}
               findings={findings}
               close={() => setHighlightedAuditId(null)}
@@ -372,10 +419,13 @@ export function App() {
 
       {showIntakeModal && (
         <IntakeModal
+          targetCase={targetCase}
           onClose={() => setShowIntakeModal(false)}
           onSuccess={(newCaseName) => {
             setShowIntakeModal(false);
+            setActiveTab("evidence");
             void refreshCases(newCaseName);
+            if (newCaseName === activeCaseName) void refreshActiveCase(newCaseName);
           }}
         />
       )}

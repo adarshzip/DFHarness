@@ -23,11 +23,17 @@ interface AgentPanelProps {
   onUpdateModelConfig: (next: ModelConfig) => void;
 }
 
-const QUICK_PROMPTS = [
-  "Summarize the case partitions and indexed artifact tables.",
-  "Check Prefetch and LNK entries for recent program execution.",
-  "Inspect Registry persistence keys in Run and Services.",
-];
+const presets: Record<string, string> = {
+  "/triage": "Overview and coverage",
+  "/usb": "Windows device history",
+  "/duplicates": "Compare file hashes across devices",
+  "/deleted": "Find deletion markers",
+  "/archives": "Review archive candidates",
+  "/media": "Review images and video",
+  "/timeline": "Filter by UTC date range",
+  "/verify": "Check a finding’s citations",
+};
+const QUICK_PROMPTS = Object.keys(presets);
 
 function summarizeToolCall(tc: ToolTraceEntry): string {
   const args = tc.arguments || {};
@@ -505,7 +511,7 @@ export function AgentPanel({
             <p className="muted">Start with a question or choose a read-only check.</p>
             {QUICK_PROMPTS.map((q) => (
               <button className="fold" key={q} onClick={() => setInput(q)}>
-                › {q}
+                › {q} · {presets[q]}
               </button>
             ))}
           </div>
@@ -619,12 +625,32 @@ export function AgentPanel({
             </button>
           </div>
         )}
+        {!active && input.startsWith("/") && (
+          <div className="actions">
+            {QUICK_PROMPTS.filter((q) => q.startsWith(input.trim())).map((q) => (
+              <button key={q} className="fold" onClick={() => setInput(q + " ")}>
+                {q}
+              </button>
+            ))}
+            <span className="muted">
+              {input.startsWith("/verify")
+                ? "Enter a finding number"
+                : input.startsWith("/timeline")
+                  ? "YYYY-MM-DD YYYY-MM-DD · UTC inclusive"
+                  : input.startsWith("/duplicates")
+                    ? "Hashes up to 100 files per volume for the initial comparison"
+                    : "Checks span all evidence sources"}
+            </span>
+          </div>
+        )}
         <textarea
           className="textarea"
           rows={2}
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder={active ? "Steer the next model step…" : "Ask about this image…"}
+          placeholder={
+            active ? "Steer the next model step…" : "Ask about this case or type / for presets…"
+          }
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();

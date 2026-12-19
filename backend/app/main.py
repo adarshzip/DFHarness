@@ -8,11 +8,13 @@ import sys
 from typing import Any
 
 from anyio.to_thread import run_sync
+from app import workbench as wb
 from app.agent.journal import Journal
 from app.agent.limits import Limits
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 
 from app.agent.loop import run_agent_turn
@@ -23,8 +25,6 @@ from app.case_store import CaseStore
 from app.config import (
     get_provider_status,
     inspect_image_path,
-    sanitize_image_path,
-    suggest_case_name,
 )
 from app.export.exporter import (
     build_export_bundle,
@@ -45,8 +45,8 @@ app.add_middleware(
 )
 
 
-_intake_manager = IntakeJobManager()
 _run_manager = RunManager()
+_intake_manager = IntakeJobManager(runs=_run_manager)
 
 
 def get_store() -> CaseStore:
@@ -81,6 +81,10 @@ def resolve_provider(req: "ChatRequest") -> LLMProvider:
 class IntakeRequest(BaseModel):
     image_path: str
     case_name: str | None = None
+    add: bool = False
+    label: str = Field(default="", max_length=160)
+    notes: str = Field(default="", max_length=2000)
+    acquired_at: str = Field(default="", max_length=80)
 
 
 class InspectPathRequest(BaseModel):
@@ -198,16 +202,10 @@ def list_cases(store: CaseStore = Depends(get_store)) -> dict[str, list[dict]]:
 @app.post("/api/cases/intake")
 def run_case_intake(
     req: IntakeRequest,
-    bridge: WorkerBridge = Depends(get_bridge),
+    manager: IntakeJobManager = Depends(get_intake_manager),
 ) -> dict[str, Any]:
     try:
-        resolved = sanitize_image_path(req.image_path)
-        case_name = (
-            req.case_name.strip()
-            if req.case_name and req.case_name.strip()
-            else suggest_case_name(resolved)
-        )
-        return bridge.run_intake(resolved, case_name)
+        return manager.start_job(req.image_path, req.case_name, sync=True, **req.model_dump(exclude={"case_name", "image_path"}))
     except Exception as exc:
         raise _handle_error(exc) from exc
 
@@ -218,7 +216,7 @@ def start_case_intake(
     manager: IntakeJobManager = Depends(get_intake_manager),
 ) -> dict[str, Any]:
     try:
-        return manager.start_job(req.image_path, req.case_name)
+        return manager.start_job(req.image_path, req.case_name, **req.model_dump(exclude={"case_name", "image_path"}))
     except Exception as exc:
         raise _handle_error(exc) from exc
 
@@ -606,5 +604,112 @@ def citation(case_name: str, audit_id: int, store: CaseStore = Depends(get_store
 def reproduce_citation(case_name: str, audit_id: int, store: CaseStore = Depends(get_store)):
     try:
         return reproduce(store, case_name, audit_id)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/files/search")
+def file_search(case_name: str, req: wb.Search, store: CaseStore = Depends(get_store)):
+    try:
+        return wb.search(store, case_name, req)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/extracted/{file_id}/image-preview")
+def preview_image(case_name: str, file_id: int, store: CaseStore = Depends(get_store)):
+    try:
+        path, _ = store.get_extracted_file_raw(case_name, file_id)
+        if path.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError(
+                "Image preview is limited to 32 MiB. Use the hex viewer or export."
+            )
+        return store.get_extracted_image_payload(case_name, file_id, initiator="human")
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/files/extract")
+def manual_extract(
+    case_name: str, req: wb.Target, bridge: WorkerBridge = Depends(get_bridge)
+):
+    from app.config import get_case_dir
+
+    try:
+        wb.validate_target(get_case_dir(case_name), req)
+        return bridge.run_extract(
+            case_name, req.partition_id, req.inode, req.name, initiator="human"
+        )
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/partitions/{partition_id}/scan")
+def scan_files(
+    case_name: str,
+    partition_id: int,
+    prefix: str = "/",
+    limit: int = Query(200, ge=1, le=500),
+    bridge: WorkerBridge = Depends(get_bridge),
+):
+    try:
+        return bridge.run_hash_directory(
+            case_name, partition_id, prefix, limit, initiator="human"
+        )
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/sources/{eid}/verify")
+def verify_source(case_name: str, eid: str, store: CaseStore = Depends(get_store)):
+    try:
+        return wb.verify(store, case_name, eid)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/bookmarks")
+def bookmarks(case_name: str, store: CaseStore = Depends(get_store)):
+    try:
+        return wb.notes(store, case_name)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/bookmarks")
+def add_bookmark(
+    case_name: str, req: wb.Annotation, store: CaseStore = Depends(get_store)
+):
+    try:
+        return wb.notes(store, case_name, req)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.delete("/api/cases/{case_name}/bookmarks/{item_id}")
+def delete_bookmark(
+    case_name: str, item_id: int, store: CaseStore = Depends(get_store)
+):
+    try:
+        return wb.notes(store, case_name, remove=item_id)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/files/export")
+def export_selected(
+    case_name: str, req: wb.Selection, store: CaseStore = Depends(get_store)
+):
+    try:
+        tmp, aid = wb.export_files(store, case_name, req)
+        return StreamingResponse(
+            iter(lambda: tmp.read(1024 * 1024), b""),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="evidence-{aid}.zip"',
+                "X-Audit-ID": str(aid),
+            },
+            background=BackgroundTask(tmp.close),
+        )
     except Exception as exc:
         raise _handle_error(exc) from exc

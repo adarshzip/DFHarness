@@ -60,7 +60,15 @@ export function Coverage({
   );
 }
 
-function Result({ data, highlight }: { data: unknown; highlight: string }) {
+function Result({
+  data,
+  highlight,
+  focus,
+}: {
+  data: unknown;
+  highlight: string;
+  focus?: (target: import("./Files").Target) => void;
+}) {
   function mark(text: string) {
     if (!highlight) return text;
     const parts = text.split(highlight);
@@ -101,9 +109,30 @@ function Result({ data, highlight }: { data: unknown; highlight: string }) {
             <tbody>
               {value.rows.map((row, i) => (
                 <tr key={i}>
-                  {row.map((v, j) => (
-                    <td key={j}>{mark(String(v))}</td>
-                  ))}
+                  {row.map((v, j) => {
+                    const pid = Number(row[value.columns!.indexOf("partition_id")]);
+                    const inode = row[value.columns!.indexOf("inode")];
+                    if (
+                      focus &&
+                      value.columns![j] === "name" &&
+                      pid &&
+                      inode != null &&
+                      typeof v === "string"
+                    )
+                      return (
+                        <td key={j}>
+                          <button
+                            className="fold"
+                            onClick={() =>
+                              focus({ partition_id: pid, inode: String(inode), name: v })
+                            }
+                          >
+                            {mark(v)}
+                          </button>
+                        </td>
+                      );
+                    return <td key={j}>{mark(String(v))}</td>;
+                  })}
                 </tr>
               ))}
             </tbody>
@@ -126,7 +155,9 @@ export function Review({
   close,
   refresh,
   select,
+  focus,
 }: {
+  focus: (id: number | import("./Files").Target) => void;
   caseName: string;
   id: number;
   findings: Finding[];
@@ -135,6 +166,7 @@ export function Review({
   select: (id: number) => void;
 }) {
   const [citation, setCitation] = useState<Citation>();
+  const [tag, setTag] = useState("");
   const [highlight, setHighlight] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -194,10 +226,41 @@ export function Review({
         {entry && citation && (
           <>
             <div className="muted mono">
-              {entry.timestamp_utc} · {entry.initiator} · exit {entry.exit_code}
+              {entry.evidence_id || "Case"} · {entry.timestamp_utc} · {entry.initiator} · exit{" "}
+              {entry.exit_code}
             </div>
             <pre className="pre-box">{entry.command_line}</pre>
             <div className="mono muted">Output SHA-256 · {entry.output_sha256}</div>
+            <div className="actions">
+              <input
+                className="input"
+                placeholder="Bookmark tags"
+                maxLength={160}
+                value={tag}
+                onChange={(e) => setTag(e.target.value)}
+              />
+              <button
+                className="btn"
+                disabled={!tag.trim() || busy}
+                onClick={() =>
+                  void action(async () => {
+                    await caseRequest(caseName, "bookmarks", "POST", {
+                      kind: "audit",
+                      label: tag.trim(),
+                      audit_id: id,
+                    });
+                    setTag("");
+                  })
+                }
+              >
+                Bookmark audit
+              </button>
+              {citation.file_id && (
+                <button className="btn" onClick={() => focus(citation.file_id!)}>
+                  Inspect file
+                </button>
+              )}
+            </div>
             <h4>Recorded result</h4>
             {citation.hash_matches === false && (
               <div className="error-banner">
@@ -214,7 +277,7 @@ export function Review({
               value={highlight}
               onChange={(e) => setHighlight(e.target.value)}
             />
-            <Result highlight={highlight} data={citation.result} />
+            <Result highlight={highlight} data={citation.result} focus={focus} />
             <div className="actions">
               {citation.file_id && (
                 <a
