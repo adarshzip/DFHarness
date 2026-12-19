@@ -408,6 +408,7 @@ function Desk({
     go("files");
   }
   const { explorer, body, source } = useEvidence({
+    active: tab === "evidence",
     caseName,
     sources: summary.evidence,
     partitions: summary.partitions,
@@ -506,6 +507,8 @@ function Desk({
               caseName={caseName}
               artifactTables={summary.artifact_tables}
               onAuditRecorded={refresh}
+              open={setCitation}
+              focus={focus}
             />
           </View>
           <View active={tab === "findings"}>

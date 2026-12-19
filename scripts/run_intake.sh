@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
-  echo "Usage: $0 <image_path> <case_name> [--add]" >&2
+  echo "Usage: $0 <image_path> <case_name> [--add] [--deep-scan]" >&2
   exit 1
 fi
 
@@ -22,21 +22,38 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ABS_IMAGE="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$RAW_IMAGE_PATH")"
-IMAGE_DIR="$(dirname "$ABS_IMAGE")"
-IMAGE_FILE="$(basename "$ABS_IMAGE")"
 CASE_DIR="$REPO_ROOT/cases/$CASE_NAME"
-
 mkdir -p "$CASE_DIR"
 
-OPTIONS=()
-if [[ "${3:-}" == "--add" ]]; then OPTIONS+=(--add); fi
+# Use the same EWF alias mapping as interactive intake, including later browsing.
+exec env PYTHONPATH="$REPO_ROOT/backend" python3 - "$ABS_IMAGE" "$CASE_DIR" "${@:3}" <<'PYTHON'
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
-exec docker run --rm \
-  --network none \
-  -v "$IMAGE_DIR:/evidence:ro" \
-  -v "$CASE_DIR:/case" \
-  dfharness-worker:latest \
-  python3 -m dfworker.cli intake \
-  --image "/evidence/$IMAGE_FILE" \
-  --case-dir /case \
-  --case-name "$CASE_NAME" --host-path "$ABS_IMAGE" ${OPTIONS[@]+"${OPTIONS[@]}"}
+from app import segments
+
+image, folder = map(Path, sys.argv[1:3])
+try:
+    mapping = segments.manifest(image)
+    mounts = segments.mount_args(image, mapping)
+except (OSError, ValueError) as exc:
+    sys.exit(str(exc))
+cmd = [
+    "docker", "run", "--rm", "--network", "none", *mounts,
+    "-v", f"{folder}:/case", os.environ.get("DFHARNESS_WORKER_IMAGE", "dfharness-worker:latest"),
+    "python3", "-m", "dfworker.cli", "intake", "--image", f"/evidence/{image.name}",
+    "--case-dir", "/case", "--case-name", folder.name, "--host-path", str(image),
+]
+for option in sys.argv[3:]:
+    if option not in ("--add","--deep-scan"):
+        sys.exit(f"Unknown option {option}")
+    cmd.append(option)
+result = subprocess.run(cmd, stdout=subprocess.PIPE)
+if mapping and result.returncode == 0:
+    segments.save_manifest(folder, json.loads(result.stdout)["evidence_id"], mapping)
+sys.stdout.buffer.write(result.stdout)
+sys.exit(result.returncode)
+PYTHON

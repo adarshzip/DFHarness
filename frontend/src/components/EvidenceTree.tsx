@@ -28,6 +28,7 @@ import type { Target } from "./Files";
 import { bytes, CopyValue, Disclosure, IconButton, Status, timestamp } from "./Workspace";
 
 type Props = {
+  active: boolean;
   caseName: string;
   sources: Evidence[];
   partitions: Partition[];
@@ -53,6 +54,7 @@ function profile(p: Partition) {
 }
 
 export function useEvidence({
+  active,
   caseName,
   sources,
   partitions,
@@ -120,11 +122,17 @@ export function useEvidence({
     }
   }
   useEffect(() => {
+    if (!active) return;
     function onKey(e: KeyboardEvent) {
       if (!loc.pid || !e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.key !== "ArrowUp") {
         return;
       }
-      if (document.querySelector(".modal-backdrop")) return;
+      if (
+        document.querySelector(
+          ".modal-backdrop,.side.floating:not([hidden]),.side:not([hidden]) .focus-agent"
+        )
+      )
+        return;
       if ((e.target as HTMLElement | null)?.matches("textarea,input,select,[contenteditable]")) {
         return;
       }
@@ -133,7 +141,7 @@ export function useEvidence({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [loc]);
+  }, [loc, active]);
   const previousCount = useRef(sources.length);
   useEffect(() => {
     if (sources.length > previousCount.current)
@@ -172,7 +180,8 @@ export function useEvidence({
       (e) => folder(e) && e.name !== "." && e.name !== ".."
     );
     const Icon = !name ? Layers : isOpen ? FolderOpen : Folder;
-    const title = name || "P" + p.id + " · " + p.fs_type;
+    const title =
+      name || "P" + p.id + " · " + p.fs_type + (p.slot === "unlisted" ? " · Unlisted" : "");
     return (
       <div className="branch" key={id}>
         <div className={"tree-row" + (active ? " selected" : "")}>
@@ -268,6 +277,8 @@ export function useEvidence({
   const parts = volumes(source.evidence_id);
   const raw = parts.some((p) => p.start_sector === 0 && p.profile !== "unsupported");
   const extracted = files.filter((f) => f.evidence_id === source.evidence_id);
+  const scan = source.volume_scan;
+  const segments = source.segments || [];
   const verification = source.verification;
   const properties = (
     <article className="properties" key={source.evidence_id}>
@@ -284,6 +295,35 @@ export function useEvidence({
       {source.diagnostic && <div className="notice">{source.diagnostic}</div>}
       <section className="property-block">
         <h2>Volumes</h2>
+        {scan?.anomalies?.map((message, i) => (
+          <p className="notice" key={i}>
+            {message} {chip(scan.audit_id)}
+          </p>
+        ))}
+        {scan &&
+        (scan.skipped_gaps ||
+          scan.failed_reads ||
+          scan.read_limit_reached ||
+          scan.probe_limit_reached) ? (
+          <p className="notice">Gap scan incomplete. {chip(scan.audit_id)}</p>
+        ) : null}
+        {scan?.mode === "deep" &&
+          scan.sectors_read != null &&
+          scan.gap_sectors != null &&
+          scan.gap_count > 0 && (
+            <p className="muted">
+              Deep scan · {scan.sectors_read.toLocaleString("en-US")} of{" "}
+              {scan.gap_sectors.toLocaleString("en-US")} gap sectors read {chip(scan.audit_id)}
+            </p>
+          )}
+        {parts
+          .filter((p) => p.slot === "unlisted")
+          .map((p) => (
+            <p key={p.id} className="notice">
+              P{p.id} · {p.fs_type} at sector {p.start_sector.toLocaleString("en-US")} is absent
+              from the partition table. {scan && chip(scan.audit_id)}
+            </p>
+          ))}
         {!parts.length && <span className="muted">No readable volumes</span>}
         {parts.map((p) => (
           <button
@@ -293,7 +333,10 @@ export function useEvidence({
             onClick={() => navigate({ source: source.evidence_id, pid: p.id, path: [] })}
           >
             <Layers size={17} />
-            <span>Partition {p.id}</span>
+            <span>
+              {p.slot === "unlisted" ? "Unlisted P" : "Partition "}
+              {p.id}
+            </span>
             <span>{p.fs_type}</span>
             <span className="muted">{profile(p)}</span>
             {p.profile !== "unsupported" && <ArrowRight size={15} />}
@@ -305,7 +348,7 @@ export function useEvidence({
         <dl>
           <dt>Format</dt>
           <dd>{source.format || "Unknown"}</dd>
-          <dt>File size</dt>
+          <dt>{segments.length ? "First segment" : "File size"}</dt>
           <dd>
             {bytes(source.image_size_bytes)}{" "}
             <span className="muted">({source.image_size_bytes.toLocaleString("en-US")} bytes)</span>
@@ -326,6 +369,19 @@ export function useEvidence({
           </dd>
         </dl>
       </section>
+      {segments.length > 0 && (
+        <Disclosure
+          title="Image segments"
+          extra={segments.length + " · " + bytes(segments.reduce((sum, s) => sum + s.size, 0))}
+        >
+          {segments.map((s) => (
+            <p className="mono" key={s.name}>
+              {s.name}
+              {s.name !== s.mounted && " → " + s.mounted}
+            </p>
+          ))}
+        </Disclosure>
+      )}
       <section className="property-block">
         <div className="row-between">
           <h2>Integrity</h2>
@@ -390,6 +446,18 @@ export function useEvidence({
             : ""
         }
       >
+        {scan && (
+          <p>
+            {scan.mode === "deep" ? "Deep scan" : "Quick scan"} {chip(scan.audit_id)} ·{" "}
+            {scan.gap_count} {scan.gap_count === 1 ? "gap" : "gaps"}
+            {scan.mode !== "deep" &&
+              " · up to " + scan.edge_sectors.toLocaleString("en-US") + " sectors per edge"}
+            {scan.read_limit_reached && " · read limit reached"}
+            {scan.skipped_gaps > 0 && " · skipped gaps: " + scan.skipped_gaps}
+            {scan.failed_reads > 0 && " · incomplete reads: " + scan.failed_reads}
+            {scan.probe_limit_reached && " · candidate limit reached"}
+          </p>
+        )}
         {parts.map((p) => (
           <div key={p.id}>
             <strong>
@@ -427,7 +495,9 @@ export function useEvidence({
       <div className="row-between">
         <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
           <IconButton
-            label={loc.path.length ? "Up to parent folder (Alt+Up)" : "Back to evidence image (Alt+Up)"}
+            label={
+              loc.path.length ? "Up to parent folder (Alt+Up)" : "Back to evidence image (Alt+Up)"
+            }
             onClick={goUp}
           >
             <ArrowUp size={15} />
@@ -473,10 +543,7 @@ export function useEvidence({
                 {loc.path.length > 0 && (
                   <tr>
                     <td>
-                      <button
-                        className="entry-name"
-                        onClick={goUp}
-                      >
+                      <button className="entry-name" onClick={goUp}>
                         <CornerLeftUp size={15} /> ..
                       </button>
                     </td>

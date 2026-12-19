@@ -4,6 +4,7 @@ import type { Citation, Finding, CaseSummary } from "../api/types";
 
 import { ArrowLeft, Bookmark } from "lucide-react";
 import { FindingReview, type useFindingReviews } from "./FindingsBoard";
+import { ResultValue } from "./ResultValue";
 import { CopyValue, timestamp } from "./Workspace";
 
 export function Coverage({
@@ -148,30 +149,17 @@ function Result({
             <tbody>
               {value.rows.map((row, i) => (
                 <tr key={i}>
-                  {row.map((v, j) => {
-                    const pid = Number(row[value.columns!.indexOf("partition_id")]);
-                    const inode = row[value.columns!.indexOf("inode")];
-                    if (
-                      focus &&
-                      value.columns![j] === "name" &&
-                      pid &&
-                      inode != null &&
-                      typeof v === "string"
-                    )
-                      return (
-                        <td key={j}>
-                          <button
-                            className="fold"
-                            onClick={() =>
-                              focus({ partition_id: pid, inode: String(inode), name: v })
-                            }
-                          >
-                            {mark(v)}
-                          </button>
-                        </td>
-                      );
-                    return <td key={j}>{mark(String(v))}</td>;
-                  })}
+                  {row.map((_, j) => (
+                    <td key={j}>
+                      <ResultValue
+                        columns={value.columns!}
+                        index={j}
+                        row={row}
+                        mark={mark}
+                        focus={focus}
+                      />
+                    </td>
+                  ))}
                 </tr>
               ))}
             </tbody>

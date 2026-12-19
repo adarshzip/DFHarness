@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   flexRender,
   getCoreRowModel,
@@ -11,210 +11,235 @@ import {
 import { Play } from "lucide-react";
 import { queryArtifacts } from "../api/client";
 import type { QueryResult } from "../api/types";
+import type { Target } from "./Files";
+import { ResultValue } from "./ResultValue";
 
 interface ArtifactTablesProps {
   caseName: string;
   artifactTables: Record<string, number>;
   onAuditRecorded: () => void;
+  open: (id: number) => void;
+  focus: (file: Target) => void;
 }
+
+function selectTable(name: string) {
+  return name ? 'SELECT * FROM "' + name.replaceAll('"', '""') + '"' : "";
+}
+type QueryState =
+  | { status: "idle" | "running" }
+  | { status: "error"; message: string }
+  | { status: "done"; sql: string; limit: number; result: QueryResult };
 
 export function ArtifactTables({
   caseName,
   artifactTables,
   onAuditRecorded,
+  open,
+  focus,
 }: ArtifactTablesProps) {
-  const tableNames = Object.keys(artifactTables);
-  const [sql, setSql] = useState(() =>
-    tableNames.length ? `SELECT * FROM ${tableNames[0]} LIMIT 100` : ""
-  );
+  const names = Object.keys(artifactTables);
+  const [sql, setSql] = useState(() => selectTable(names[0]));
   const [limit, setLimit] = useState(100);
-  const [result, setResult] = useState<QueryResult | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [sorting, setSorting] = useState<SortingState>([]);
-  const [globalFilter, setGlobalFilter] = useState("");
-
-  async function executeSql(queryText: string, rowLimit = limit) {
-    if (!queryText.trim()) return;
-    setLoading(true);
-    setError(null);
-    setSorting([]);
+  const [state, setState] = useState<QueryState>({ status: "idle" });
+  const loading = state.status === "running";
+  const changed = state.status === "done" && (state.sql !== sql || state.limit !== limit);
+  async function execute() {
+    if (loading || !sql.trim()) return;
+    setState({ status: "running" });
     try {
-      const res = await queryArtifacts(caseName, queryText, rowLimit);
-      setResult(res);
+      const result = await queryArtifacts(caseName, sql, limit);
+      setState({ status: "done", sql, limit, result });
       onAuditRecorded();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Query failed");
-    } finally {
-      setLoading(false);
+    } catch (e) {
+      setState({ status: "error", message: e instanceof Error ? e.message : "Query failed" });
     }
   }
-
-  useEffect(() => {
-    // The workspace remounts on case changes. Seed results once without rewriting a draft.
-    if (sql) void executeSql(sql, 100);
-  }, []);
-
-  const rowsData = useMemo(() => {
-    if (!result) return [];
-    return result.rows.map((row) => {
-      const obj: Record<string, string> = {};
-      result.columns.forEach((col, idx) => {
-        const val = row[idx];
-        obj[col] = val === null || val === undefined ? "" : String(val);
-      });
-      return obj;
-    });
-  }, [result]);
-
-  const columns = useMemo<ColumnDef<Record<string, string>>[]>(() => {
-    if (!result) return [];
-    return result.columns.map((col) => ({
-      id: col,
-      accessorFn: (row) => row[col] ?? "",
-      header: col,
-      cell: (info) => <span className="mono">{String(info.getValue() ?? "")}</span>,
-    }));
-  }, [result]);
-
+  if (!names.length) return <p className="muted">No artifact tables are indexed for this case.</p>;
+  return (
+    <section className="review-page sql-view">
+      <div className="review-heading">
+        <h2>SQL</h2>
+        <span className="muted">Entire case · Read only</span>
+      </div>
+      <div className="actions sql-controls">
+        <select
+          className="select mono"
+          aria-label="Load table query"
+          value={names.find((n) => selectTable(n) === sql) ?? ""}
+          onChange={(e) => {
+            setSql(selectTable(e.target.value));
+            if (state.status === "error") setState({ status: "idle" });
+          }}
+        >
+          <option value="" disabled>
+            Load a table query…
+          </option>
+          {names.map((n) => (
+            <option key={n} value={n}>
+              {n} · {artifactTables[n].toLocaleString()}
+            </option>
+          ))}
+        </select>
+        <select
+          className="select"
+          aria-label="Row limit"
+          value={limit}
+          onChange={(e) => setLimit(Number(e.target.value))}
+        >
+          {[50, 100, 500, 1000].map((n) => (
+            <option key={n} value={n}>
+              Limit {n}
+            </option>
+          ))}
+        </select>
+      </div>
+      <textarea
+        className="textarea mono"
+        aria-label="SQL query"
+        placeholder="SELECT …"
+        rows={4}
+        value={sql}
+        spellCheck={false}
+        onChange={(e) => {
+          setSql(e.target.value);
+          if (state.status === "error") setState({ status: "idle" });
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            void execute();
+          }
+        }}
+      />
+      <div className="actions sql-run">
+        <span role="status" className="muted">
+          {changed ? "Draft changed. Results show the previous query." : ""}
+        </span>
+        <button
+          className="btn btn-primary"
+          title="Run SQL (Ctrl or Cmd + Enter)"
+          disabled={loading || !sql.trim()}
+          onClick={() => void execute()}
+        >
+          <Play size={14} />
+          {loading ? "Running…" : "Run SQL"}
+        </button>
+      </div>
+      <QueryOutput state={state} open={open} focus={focus} />
+    </section>
+  );
+}
+type OutputProps = Pick<ArtifactTablesProps, "open" | "focus">;
+export function QueryOutput({ state, open, focus }: OutputProps & { state: QueryState }) {
+  if (state.status === "error")
+    return (
+      <div className="error-banner" role="alert">
+        {state.message}
+      </div>
+    );
+  if (state.status !== "done") return null;
+  return (
+    <ResultTable key={state.result.audit_id} result={state.result} open={open} focus={focus} />
+  );
+}
+function ResultTable({ result, open, focus }: OutputProps & { result: QueryResult }) {
+  const [sorting, setSorting] = useState<SortingState>([]);
+  const [globalFilter, setGlobalFilter] = useState("");
+  // Positional access preserves duplicate column labels and the original value types.
+  const columns = useMemo<ColumnDef<unknown[]>[]>(
+    () =>
+      result.columns.map((name, index) => ({
+        id: String(index),
+        header: () => name,
+        accessorFn: (row) => row[index],
+        cell: ({ row }) => (
+          <ResultValue columns={result.columns} row={row.original} index={index} focus={focus} />
+        ),
+      })),
+    [result, focus]
+  );
   const table = useReactTable({
-    data: rowsData,
+    data: result.rows,
     columns,
     state: { sorting, globalFilter },
     onSortingChange: setSorting,
     onGlobalFilterChange: setGlobalFilter,
     getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    getColumnCanGlobalFilter: () => true,
+    globalFilterFn: (row, id, value) =>
+      String(row.getValue(id) ?? "")
+        .toLowerCase()
+        .includes(value.toLowerCase()),
   });
-
-  if (tableNames.length === 0) {
-    return (
-      <div className="panel-card">
-        <p className="muted" style={{ margin: 0 }}>
-          No artifact tables are indexed in artifacts.duckdb for this case.
-        </p>
-      </div>
-    );
-  }
-
   return (
-    <div>
-      <div className="panel-card">
-        <div className="panel-header">
-          <span className="panel-title">Artifact tables</span><span className="scope">Entire case · Read only</span>
+    <>
+      <div className="review-heading sql-results">
+        <div className="actions">
+          <button className="audit-chip" onClick={() => open(result.audit_id)}>
+            Audit #{result.audit_id}
+          </button>
+          <span role="status">
+            {globalFilter ? table.getRowModel().rows.length + " of " : ""}
+            {result.row_count} {result.row_count === 1 ? "row" : "rows"}
+            {result.truncated ? " · Limit reached" : ""}
+          </span>
         </div>
-
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
-          {tableNames.map((tbl) => (
-            <button
-              key={tbl}
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                const nextSql = `SELECT * FROM ${tbl} LIMIT ${limit}`;
-                setSql(nextSql);
-                void executeSql(nextSql, limit);
-              }}
-            >
-              <span className="mono">{tbl}</span>
-              <span className="tab-count">{artifactTables[tbl]}</span>
-            </button>
-          ))}
-        </div>
-
-        <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-          <textarea
-            className="textarea mono"
-            rows={2}
-            style={{ flex: 1, resize: "vertical" }}
-            value={sql}
-            onChange={(e) => setSql(e.target.value)}
-            placeholder="SELECT * FROM mft_entries LIMIT 100"
-          />
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <select
-              className="select"
-              value={limit}
-              onChange={(e) => setLimit(Number(e.target.value))}
-            >
-              <option value={50}>Limit 50</option>
-              <option value={100}>Limit 100</option>
-              <option value={500}>Limit 500</option>
-              <option value={1000}>Limit 1000</option>
-            </select>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={loading || !sql.trim()}
-              onClick={() => executeSql(sql, limit)}
-            >
-              <Play size={13} />
-              <span>{loading ? "Running..." : "Run SQL"}</span>
-            </button>
-          </div>
-        </div>
+        <input
+          type="search"
+          className="input"
+          placeholder="Filter results"
+          aria-label="Filter results"
+          value={globalFilter}
+          onChange={(e) => setGlobalFilter(e.target.value)}
+        />
       </div>
-
-      {error && <div className="error-banner">{error}</div>}
-
-      {result && (
-        <div className="panel-card">
-          <div className="panel-header">
-            <span className="muted" style={{ fontSize: 12 }}>
-              Showing {table.getRowModel().rows.length} of {result.row_count} returned rows
-              {result.truncated ? " (truncated at limit)" : ""}
-            </span>
-            <input
-              className="input"
-              style={{ width: 220 }}
-              placeholder="Filter visible rows..."
-              value={globalFilter}
-              onChange={(e) => setGlobalFilter(e.target.value)}
-            />
-          </div>
-
-          <div className="table-wrap" style={{ maxHeight: 440 }}>
-            <table className="data-table">
-              <thead>
-                {table.getHeaderGroups().map((headerGroup) => (
-                  <tr key={headerGroup.id}>
-                    {headerGroup.headers.map((header) => (
-                      <th
-                        key={header.id}
-                        style={{ cursor: "pointer" }}
-                        onClick={header.column.getToggleSortingHandler()}
-                      >
-                        {flexRender(header.column.columnDef.header, header.getContext())}
-                        {{ asc: " ▲", desc: " ▼" }[header.column.getIsSorted() as string] ?? ""}
-                      </th>
-                    ))}
-                  </tr>
-                ))}
-              </thead>
-              <tbody>
-                {table.getRowModel().rows.length === 0 ? (
-                  <tr>
-                    <td colSpan={result.columns.length || 1} className="muted">
-                      No matching rows.
+      <div className="table-wrap" tabIndex={0} aria-label="SQL results" role="region">
+        <table className="data-table">
+          <thead>
+            {table.getHeaderGroups().map((group) => (
+              <tr key={group.id}>
+                {group.headers.map((h) => {
+                  const order = h.column.getIsSorted();
+                  return (
+                    <th
+                      key={h.id}
+                      aria-sort={
+                        order === "asc" ? "ascending" : order === "desc" ? "descending" : "none"
+                      }
+                    >
+                      <button onClick={h.column.getToggleSortingHandler()}>
+                        {flexRender(h.column.columnDef.header, h.getContext())}
+                        {order === "asc" ? " ▲" : order === "desc" ? " ▼" : ""}
+                      </button>
+                    </th>
+                  );
+                })}
+              </tr>
+            ))}
+          </thead>
+          <tbody>
+            {table.getRowModel().rows.length === 0 ? (
+              <tr>
+                <td colSpan={columns.length || 1} className="muted">
+                  {result.row_count ? "No matching rows." : "Query returned no rows."}
+                </td>
+              </tr>
+            ) : (
+              table.getRowModel().rows.map((row) => (
+                <tr key={row.id}>
+                  {row.getVisibleCells().map((cell) => (
+                    <td key={cell.id}>
+                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </td>
-                  </tr>
-                ) : (
-                  table.getRowModel().rows.map((row) => (
-                    <tr key={row.id}>
-                      {row.getVisibleCells().map((cell) => (
-                        <td key={cell.id}>
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                        </td>
-                      ))}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-    </div>
+                  ))}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }

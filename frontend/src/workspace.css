@@ -1492,3 +1492,79 @@ dialog.setup-dialog {
     display: block;
   }
 }
+
+/* Read-only query editor and audit snapshots */
+.sql-controls select:first-child {
+  flex: 1;
+}
+.sql-view textarea {
+  display: block;
+  width: 100%;
+  margin: 10px 0;
+  line-height: 1.55;
+  resize: vertical;
+  min-height: 78px;
+}
+.sql-run {
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  font-size: 12px;
+  margin-bottom: 16px;
+}
+.sql-run button {
+  flex: none;
+}
+.sql-view .error-banner {
+  white-space: pre-wrap;
+}
+.sql-results {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  font-size: 13px;
+}
+.sql-results input {
+  width: min(190px, 100%);
+}
+.sql-view .table-wrap {
+  max-height: 54vh;
+}
+.sql-view th button,
+.result-link {
+  border: 0;
+  padding: 2px 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+}
+.sql-view th button:hover,
+.sql-view th[aria-sort]:not([aria-sort="none"]) {
+  color: var(--highlight);
+}
+.sql-view td {
+  white-space: pre;
+  max-width: 480px;
+  overflow: auto;
+}
+.result-link {
+  font: 12px var(--mono);
+  color: var(--highlight);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.result-placeholder {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+@container (max-width:360px) {
+  .tabs {
+    gap: 6px;
+    padding-inline: 6px;
+  }
+  .tab-btn {
+    font-size: 12px;
+  }
+  .tabs .tab-count {
+    display: none;
+  }
+}

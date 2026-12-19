@@ -54,6 +54,7 @@ def cmd_intake(args: argparse.Namespace) -> None:
         label=args.label,
         notes=args.notes,
         acquired_at=args.acquired_at,
+        deep_scan=args.deep_scan,
     )
     print(json.dumps(result, indent=2))
 
@@ -385,6 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_intake.add_argument("--add", action="store_true")
     p_intake.add_argument("--label", default="")
     p_intake.add_argument("--notes", default="")
+    p_intake.add_argument("--deep-scan", action="store_true")
     p_intake.add_argument("--acquired-at", default="")
     p_intake.add_argument(
         "--image", required=True, help="Path to disk image (.dd, .raw, .E01)"

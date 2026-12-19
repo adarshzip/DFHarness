@@ -482,6 +482,10 @@ class AgentToolkit:
             summary = self.store.get_case_summary(self.case_name)
             for source in summary["evidence"]:
                 source.pop("host_path", None)
+                source["segment_count"] = len(source.pop("segments", [])) or 1
+                if scan := source.get("volume_scan"):
+                    scan.pop("gap_windows", None)
+                    scan.pop("gap_ranges", None)
                 source.pop("notes", None)
                 source.pop("intake_errors", None)
             return summary

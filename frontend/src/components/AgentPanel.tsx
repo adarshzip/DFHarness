@@ -371,7 +371,13 @@ export function AgentPanel({
   }
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (document.querySelector(".modal-backdrop, .side.floating:not([hidden])")) return;
+      if (document.querySelector(".modal-backdrop")) return;
+      if (wide && e.key === "Escape") {
+        e.preventDefault();
+        setWide(false);
+        return;
+      }
+      if (document.querySelector(".side.floating:not([hidden])")) return;
       if (e.key === "Escape" && active) {
         e.preventDefault();
         void control("stop");
@@ -383,7 +389,7 @@ export function AgentPanel({
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [active]);
+  }, [active, wide]);
 
   function restoreQueue() {
     const next = queue.current;
@@ -523,7 +529,26 @@ export function AgentPanel({
     }
   }
   return (
-    <section className={"right-pane" + (wide ? " focus-agent" : "")}>
+    <section
+      className={"right-pane" + (wide ? " focus-agent" : "")}
+      aria-label="Investigation"
+      onKeyDown={(e) => {
+        if (!wide || e.key !== "Tab" || e.defaultPrevented) return;
+        const items = Array.from(
+          e.currentTarget.querySelectorAll<HTMLElement>(
+            "button,select,textarea,summary,input,[tabindex]",
+          ),
+        ).filter(
+          (el) => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length,
+        );
+        const first = items[0],
+          last = items.at(-1);
+        if (e.shiftKey ? e.target === first : e.target === last) {
+          e.preventDefault();
+          (e.shiftKey ? last : first)?.focus();
+        }
+      }}
+    >
       <div className="agent-header">
         <div>
           <strong>Investigation</strong> <span className="scope">Entire case</span>
@@ -539,6 +564,7 @@ export function AgentPanel({
           <button
             className="btn btn-sm"
             title="Toggle full width"
+            aria-label={wide ? "Restore investigation panel" : "Expand investigation"}
             aria-pressed={wide}
             onClick={() => setWide(!wide)}
           >
@@ -547,6 +573,7 @@ export function AgentPanel({
           <button
             className="btn btn-sm"
             title="Clear chat"
+            aria-label="Clear chat"
             disabled={busy || !!checkpoint || !messages.length}
             onClick={() => {
               if (

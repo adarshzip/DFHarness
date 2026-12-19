@@ -344,7 +344,7 @@ def test_multi_image_storage_intake(tmp_path, monkeypatch):
     from dfworker import intake
     from dfworker.tools import PartitionInfo
 
-    def discover(runner, image):
+    def discover(runner, image, **kwargs):
         assert runner.evidence_id
         fs = {"a": "exFAT", "b": "NTFS", "c": "UNKNOWN"}[image.parent.name]
         return [PartitionInfo("0", 0, 0, 4096, fs, "raw")]

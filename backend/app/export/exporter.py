@@ -116,6 +116,18 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
                 source["diagnostic"],
             ]
         )
+        if source.get("segments"):
+            lines.append("- Image size and SHA-256 above cover the first segment only.")
+            for segment in source["segments"]:
+                lines.append(f"- {ascii(segment['name'])} mounted as {ascii(segment['mounted'])}")
+        if scan := source.get("volume_scan"):
+            mode = "Deep" if scan.get("mode") == "deep" else "Quick"
+            lines.append(f"- {mode} gap scan (limited coverage), audit #{scan['audit_id']}")
+            if scan.get("sectors_read") is not None:
+                lines.append(f"- Gap sectors read: {scan['sectors_read']} of {scan['gap_sectors']}")
+            if any(scan.get(k) for k in ("probe_limit_reached", "read_limit_reached", "skipped_gaps", "failed_reads")):
+                lines.append("- Scan incomplete. Review the scan audit before drawing conclusions.")
+            lines.extend(f"- {issue}" for issue in scan.get("anomalies", []))
     lines.extend(["", "## Partition Layout"])
 
     if not partitions:
@@ -239,6 +251,12 @@ def render_reproduce_script(bundle: dict[str, Any]) -> str:
         "",
     ]
 
+    mapped = set()
+    for e in bundle["evidence"]:
+        for segment in e.get("segments", []):
+            mapped.add(e["evidence_id"])
+            lines.append(f"# {e['evidence_id']} mount {ascii(segment['name'])} read-only "
+                         f"at {ascii('/evidence/' + segment['mounted'])}")
     multiple = len(bundle["evidence"]) > 1
     if multiple:
         lines.extend(
@@ -258,7 +276,9 @@ def render_reproduce_script(bundle: dict[str, Any]) -> str:
         sha = entry["output_sha256"]
         tool = entry["tool_name"]
         cmd_line = str(entry["command_line"])
-        if entry["evidence_id"]:
+        if tool == "img_cat":
+            cmd_line += " > /dev/null"
+        if entry["evidence_id"] and entry["evidence_id"] not in mapped:
             lines.append(
                 f"# Mount the parent directory for {entry['evidence_id']} read-only at /evidence"
             )

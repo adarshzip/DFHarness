@@ -16,6 +16,7 @@ from pathlib import Path
 
 import duckdb
 
+from dfworker import gaps
 from dfworker.audit import AuditedRunner, CommandResult, hash_file_all
 
 EZTOOLS_ROOT = Path("/opt/eztools")
@@ -70,7 +71,12 @@ class FlsEntry:
         return self.entry_type.startswith("d/")
 
 
-def parse_mmls_output(stdout: str) -> tuple[int, list[dict]]:
+def parse_mmls_output(
+    stdout: str,
+    *,
+    unallocated: list[tuple[int, int]] | None = None,
+    issues: list[str] | None = None,
+) -> tuple[int, list[dict]]:
     """Parse mmls output into (sector_size, partition_dicts) skipping non-data slots."""
     sector_size = 512
     units_match = _UNITS_RE.search(stdout)
@@ -85,12 +91,31 @@ def parse_mmls_output(stdout: str) -> tuple[int, list[dict]]:
         slot = match.group("slot")
         desc_clean = match.group("desc").strip()
         desc_lower = desc_clean.lower()
+        first, last, count = (int(match.group(k)) for k in ("start", "end", "length"))
+        if issues is not None and slot.lower() != "meta":
+            if not count or last - first + 1 != count:
+                issues.append(
+                    f"Inconsistent sector range for {slot} at sector {first} (end {last}, length {count})."
+                )
+            if set(slot) != {"-"} and (
+                desc_lower.startswith("hidden ")
+                or re.search(r"\(0x1[1467bce]\)", desc_lower)
+            ):
+                issues.append(
+                    f"Slot {slot} at sector {first} has a hidden partition type."
+                )
+        if (
+            unallocated is not None
+            and desc_lower == "unallocated"
+            and set(slot) == {"-"}
+        ):
+            if count and last - first + 1 == count:
+                unallocated.append((first, last + 1))
         if slot.lower() == "meta" or set(slot) == {"-"}:
             continue
         if any(desc_lower.startswith(prefix) for prefix in _SKIP_PART_PREFIXES):
             continue
-        start_sector = int(match.group("start"))
-        length_sectors = int(match.group("length"))
+        start_sector, length_sectors = first, count
         if length_sectors <= 0:
             continue
         partitions.append(
@@ -152,14 +177,19 @@ def parse_fls_lines(stdout: str) -> list[FlsEntry]:
     return entries
 
 
-def discover_partitions(runner: AuditedRunner, image_path: Path) -> list[PartitionInfo]:
+def discover_partitions(
+    runner: AuditedRunner, image_path: Path, *, deep_scan=False, progress=None
+) -> list[PartitionInfo]:
     """Discover partitions with mmls + fsstat, falling back to sector 0 for raw volumes."""
     mmls_res = runner.run("mmls", ["mmls", str(image_path)])
     discovered: list[PartitionInfo] = []
 
     if mmls_res.exit_code == 0:
+        unallocated, issues = [], []
         mmls_sector_size, raw_parts = parse_mmls_output(
-            mmls_res.stdout.decode("utf-8", errors="replace")
+            mmls_res.stdout.decode("utf-8", errors="replace"),
+            unallocated=unallocated,
+            issues=issues,
         )
         for part in raw_parts:
             fs_res = runner.run(
@@ -182,13 +212,53 @@ def discover_partitions(runner: AuditedRunner, image_path: Path) -> list[Partiti
                     description=part["description"],
                 )
             )
+        if unallocated or discovered or issues or deep_scan:
+            aid, found = gaps.scan(
+                runner,
+                image_path,
+                unallocated,
+                discovered,
+                mmls_sector_size,
+                mmls_res.audit_id,
+                deep=deep_scan,
+                issues=issues,
+                progress=progress,
+            )
+            for volume in found:
+                start = volume["start_sector"]
+                discovered.append(
+                    PartitionInfo(
+                        "unlisted",
+                        start,
+                        start * mmls_sector_size,
+                        volume["length_sectors"],
+                        volume["fs_type"],
+                        f"Unlisted filesystem in unallocated space (audit #{aid})",
+                    )
+                )
         if discovered:
             return discovered
+
+    elif deep_scan:
+        gaps.scan(
+            runner,
+            image_path,
+            [],
+            [],
+            512,
+            mmls_res.audit_id,
+            deep=True,
+            issues=[
+                "No readable partition table. Deep scan unavailable. Checking sector zero."
+            ],
+        )
 
     # Unpartitioned volume fallback
     fs_res = runner.run("fsstat", ["fsstat", "-t", "-o", "0", str(image_path)])
     if fs_res.exit_code == 0:
-        fs_type, sector_size = detect_fs_type(fs_res.stdout.decode("utf-8", errors="replace"))
+        fs_type, sector_size = detect_fs_type(
+            fs_res.stdout.decode("utf-8", errors="replace")
+        )
         length_sectors = image_path.stat().st_size // max(sector_size, 1)
         return [
             PartitionInfo(

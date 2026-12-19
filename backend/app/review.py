@@ -112,6 +112,7 @@ def audit_detail(store, case, aid):
                 if row["tool_name"] in (REPLAY - {"inspect_extracted_file"}) | {
                     "hash_and_identify_directory",
                     "file_search",
+                    "volume_scan",
                     "verify_image",
                     "export_files",
                 }:

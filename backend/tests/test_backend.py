@@ -450,8 +450,9 @@ def test_path_sanitization_ewf_inspection_and_provider_status(
     assert inspect_data["total_size_bytes"] == len(b"seg1") + len(b"seg2-longer")
 
 
+@pytest.mark.parametrize("deep_scan", [False, True])
 def test_async_intake_job_manager(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    deep_scan: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.intake_jobs import IntakeJobManager
     from app.main import get_intake_manager
@@ -465,6 +466,7 @@ def test_async_intake_job_manager(
 
     class FakeProc:
         def __init__(self, *_args, **_kwargs) -> None:
+            assert ("--deep-scan" in _args[0]) == deep_scan
             self.stderr = io.StringIO("[intake] Hashing image...\n[intake] Intake complete.\n")
             self.stdout = io.StringIO(json.dumps({"case_name": "My_Disk", "status": "ready"}))
             self.returncode = 0
@@ -479,7 +481,7 @@ def test_async_intake_job_manager(
         client = TestClient(app)
         start_resp = client.post(
             "/api/cases/intake/start",
-            json={"image_path": f"'{img}'"},
+            json={"image_path": f"'{img}'", **({"deep_scan": True} if deep_scan else {})},
         )
         assert start_resp.status_code == 200
         job_id = start_resp.json()["job_id"]

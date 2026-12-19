@@ -84,6 +84,7 @@ class IntakeRequest(BaseModel):
     add: bool = False
     label: str = Field(default="", max_length=160)
     notes: str = Field(default="", max_length=2000)
+    deep_scan: bool = False
     acquired_at: str = Field(default="", max_length=80)
 
 

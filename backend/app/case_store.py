@@ -19,6 +19,7 @@ from urllib.parse import quote
 import duckdb
 from PIL import Image
 
+from app.segments import load_manifest
 from app.review import TrackedQueries, coverage, ensure_review
 from app.config import REPO_ROOT, get_case_dir, get_cases_dir
 from app.forensic_queries import (
@@ -216,6 +217,37 @@ class CaseStore:
             case_id = case_info["id"]
             sources = [dict(r) for r in conn.execute("SELECT * FROM evidence ORDER BY rowid")]
             for source in sources:
+                source["segments"] = load_manifest(conn, source["evidence_id"])
+                scan = conn.execute(
+                    """SELECT id,args_json FROM audit_log WHERE evidence_id=?
+                       AND tool_name='volume_scan' ORDER BY id DESC LIMIT 1""",
+                    (source["evidence_id"],),
+                ).fetchone()
+                if scan:
+                    report = json.loads(scan["args_json"])
+                    source["volume_scan"] = {
+                        "audit_id": scan["id"],
+                        "gap_count": report["gap_count"],
+                        "image_sectors": report.get("image_sectors"),
+                        "sector_size": report.get("sector_size"),
+                        "partition_table_audit_id": report.get("partition_table_audit_id"),
+                        "gap_ranges": report.get("gap_ranges"),
+                        # Legacy scans recorded only the windows within gaps.
+                        "gap_windows": [] if "gap_ranges" in report else [
+                            {"start_sector": w["start_sector"],
+                             "length_sectors": w["end_sector"] - w["start_sector"] + 1}
+                            for w in report["windows"] if w["complete"]
+                        ],
+                        "mode": report.get("mode", "quick"),
+                        "anomalies": report.get("anomalies", []),
+                        "sectors_read": report.get("sectors_read"),
+                        "gap_sectors": report.get("gap_sectors"),
+                        "read_limit_reached": report.get("read_limit_reached", False),
+                        "edge_sectors": report["edge_sectors"],
+                        "skipped_gaps": report["skipped_gaps"],
+                        "failed_reads": sum(not w["complete"] for w in report["windows"]),
+                        "probe_limit_reached": report["probe_limit_reached"],
+                    }
                 verification = conn.execute(
                     """SELECT id, timestamp_utc, exit_code FROM audit_log
                        WHERE evidence_id=? AND tool_name='verify_image' ORDER BY id DESC LIMIT 1""",

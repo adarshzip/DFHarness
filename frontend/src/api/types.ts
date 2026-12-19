@@ -7,7 +7,28 @@ export interface CaseInfo {
   is_practice?: boolean;
 }
 
+export type SectorRange = { start_sector: number; length_sectors: number };
+
 export interface Evidence {
+  segments?: { name: string; mounted: string; size: number; mtime_ns: string }[];
+  volume_scan?: {
+    image_sectors?: number | null;
+    sector_size?: number;
+    gap_ranges?: SectorRange[] | null;
+    gap_windows?: SectorRange[];
+    partition_table_audit_id?: number;
+    mode?: "quick" | "deep";
+    anomalies?: string[];
+    sectors_read?: number | null;
+    gap_sectors?: number | null;
+    read_limit_reached?: boolean;
+    audit_id: number;
+    gap_count: number;
+    edge_sectors: number;
+    skipped_gaps: number;
+    failed_reads: number;
+    probe_limit_reached: boolean;
+  };
   evidence_id: string;
   label: string;
   notes: string;
@@ -236,6 +257,7 @@ export interface PathInspectResult {
   resolved_path: string;
   suggested_case_name: string;
   segments: string[];
+  remapped?: boolean;
   segment_count: number;
   total_size_bytes: number;
 }

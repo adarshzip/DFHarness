@@ -54,8 +54,13 @@ Older single-image databases require fresh intake in a new case directory.
    Review the processing log for partial results.
 2. In **Evidence**, choose **Add evidence** for each additional image. Intake runs
    sequentially per case. Finish or end a paused investigation before adding a device.
-   Keep original paths accessible and unchanged. The worker mounts the selected
-   image's parent directory read-only to allow adjacent EWF segments.
+   Keep original paths accessible and unchanged. For split EWF select the first
+   .E01 and review the segment order. Keep each download in its own folder.
+   Intake can map download suffixes such as USB-011.E01 and USB-003.E02 to
+   consistent names inside the worker. Files stay in place and mount read-only.
+   Header sequence and continuation checks cannot establish common origin.
+   Verify the complete set independently with ewfverify. For single files the
+   parent directory is mounted read-only.
 3. Select **E001**, **E002**, etc. to browse one source's volumes, diagnostics,
    extracted artifacts and file details. IDs for partitions, files and audits are
    unique across the case. A nonzero mmls exit can be normal on unpartitioned media.
@@ -92,6 +97,35 @@ are labeled **Case** and record the available IDs at execution time. Project the
 in query results for attribution. Replaying a case-wide query after adding another
 source requires a new query. Findings and earlier snapshots remain available.
 
+#### Unlisted volumes
+
+New intakes check unallocated ranges from mmls, even when a listed partition
+is readable. Intake flags overlapping ranges, inconsistent lengths, hidden
+partition types and extents beyond the logical image size from img_stat.
+These checks cover the layout reported by mmls, without repairing it.
+
+- **Quick scan** is the default. It samples up to 2,049 sectors at each
+  edge of the first 16 gaps.
+- Select **Deep scan** during case creation or when adding evidence to read
+  gap interiors in 16 MiB chunks. The limit is 4,096 reads (at most 64 GiB)
+  per image. Large gaps may take considerable time. The CLI accepts
+  `./scripts/run_intake.sh image.E01 my_case --deep-scan` and either intake
+  endpoint accepts `"deep_scan": true`.
+
+Both modes need a readable partition table and 512-byte sectors for gap
+discovery. They exclude sector zero and consider up to 32 FAT, exFAT or
+NTFS boot candidates. A volume must fit the gap without overlap,
+match fsstat and allow fls to list its root before indexing. **Unlisted**
+describes the partition table only. It does not establish intentional hiding.
+
+In **Evidence**, open the audit number beside an unlisted volume to review
+the scan windows, rejected candidates and supporting command IDs. See the
+processing log for skipped ranges and incomplete reads. Quick scan can miss
+volumes deep inside gaps. Both modes can miss damaged or encrypted volumes,
+nested filesystems, and other formats.
+Existing indexes require fresh intake to run the scan. Rebuild older workers
+with `./scripts/start.sh --build-worker`.
+
 #### Profiles and limitations
 
 - FAT12/16/32, exFAT and NTFS data volumes use generic filesystem indexing,
@@ -109,7 +143,8 @@ source requires a new query. Findings and earlier snapshots remain available.
 - Format labels come from file extensions. Size and SHA-256 refer to the selected
   file only, including just the selected segment of a split EWF image. They do
   not verify a complete segment set or the decompressed medium. Partition tools
-  check the registered path and size before mounting. They do not rehash each time.
+  check the registered path and size before mounting. New split sets also
+  check each segment’s size and modification time. They do not rehash each time.
 
 ### 2. Backend API Server
 
@@ -285,9 +320,19 @@ for subtler failures. The exercise does not measure general forensic accuracy.
 Use Ctrl+B (Cmd+B on macOS) to toggle the explorer and Ctrl+J (Cmd+J) to toggle
 the investigation pane outside text fields. Drag a divider or focus it and use
 the arrow keys to resize. Double-click to reset its width. On narrow screens,
-Escape dismisses an open side panel. Switching views within a case preserves
+Escape exits full-width chat or dismisses an open side panel. Switching views within a case preserves
 the directory, filters and SQL draft. Select a shortened path or hash to expand
 it. The copy button always copies the full value.
+
+### SQL results
+
+Selecting an artifact table loads a read-only query into the editor. Use **Run SQL**
+or Ctrl+Enter (Cmd+Enter on macOS) to execute it. Opening the editor alone leaves
+the audit log and coverage unchanged. The result links to its recorded audit.
+Sorting and filtering affect only the displayed rows. A changed draft leaves the
+previous result labeled until you run again. A failed query clears those rows.
+
+Run `npm test` in `frontend/` to check result rendering without a case or model.
 
 ## Files and manual verification
 

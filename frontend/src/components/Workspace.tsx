@@ -151,11 +151,13 @@ export function usePanels() {
   }
   useEffect(() => {
     function resize() {
-      setWidth(window.innerWidth);
-      setOverlay(null);
+      if (width !== window.innerWidth) {
+        setWidth(window.innerWidth);
+        setOverlay(null);
+      }
     }
     function key(e: KeyboardEvent) {
-      if (document.querySelector(".modal-backdrop,.focus-agent")) return;
+      if (document.querySelector(".modal-backdrop,.side:not([hidden]) .focus-agent")) return;
       if (e.key === "Escape") setOverlay(null);
       if (
         (e.metaKey || e.ctrlKey) &&
@@ -177,6 +179,28 @@ export function usePanels() {
       window.removeEventListener("keydown", key);
     };
   }, [overlay, width]);
+  useEffect(() => {
+    if (!overlay) return;
+    const pane = document.querySelector<HTMLElement>(".side.floating." + overlay);
+    if (!pane) return;
+    const trigger = document.querySelector<HTMLButtonElement>(
+      ".panel-switches [aria-controls=panel-" + overlay + "]"
+    );
+    const covered = document.querySelectorAll<HTMLElement>(
+      ".workspace>main,.workspace>.side:not(.floating)"
+    );
+    covered.forEach((el) => {
+      el.inert = true;
+    });
+    pane.querySelector<HTMLElement>("button:not(:disabled)")?.focus({ preventScroll: true });
+    return () => {
+      covered.forEach((el) => {
+        el.inert = false;
+      });
+      if (document.activeElement === document.body || pane.contains(document.activeElement))
+        trigger?.focus({ preventScroll: true });
+    };
+  }, [overlay]);
   const docked = (side: Side) => !floating[side] && visible(side);
   const room = width - 440;
   const leftLimit = Math.min(420, room - (docked("right") ? 320 : 0));
@@ -231,6 +255,7 @@ export function usePanels() {
     <div className="panel-switches">
       <IconButton
         label="Toggle evidence explorer"
+        aria-controls="panel-left"
         aria-pressed={visible("left")}
         onClick={() => toggle("left")}
       >
@@ -238,6 +263,7 @@ export function usePanels() {
       </IconButton>
       <IconButton
         label="Toggle investigation"
+        aria-controls="panel-right"
         aria-pressed={visible("right")}
         onClick={() => toggle("right")}
       >
@@ -248,6 +274,7 @@ export function usePanels() {
   function pane(side: Side, children: ReactNode) {
     return (
       <div
+        id={"panel-" + side}
         hidden={!visible(side)}
         className={"side " + side + (floating[side] ? " floating" : "")}
         style={{ width: side === "left" ? left : right }}

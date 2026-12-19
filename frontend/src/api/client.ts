@@ -66,7 +66,7 @@ export async function runIntake(
 export async function startIntakeJob(
   imagePath: string,
   caseName: string | undefined,
-  metadata: { add: boolean; label: string; notes: string; acquired_at: string },
+  metadata: { deep_scan: boolean; add: boolean; label: string; notes: string; acquired_at: string },
 ): Promise<IntakeJob> {
   return requestJson<IntakeJob>("/cases/intake/start", {
     method: "POST",

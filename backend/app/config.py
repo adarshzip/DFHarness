@@ -8,12 +8,13 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from app.segments import manifest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(REPO_ROOT / ".env", override=False)
 
 WORKER_IMAGE = os.environ.get("DFHARNESS_WORKER_IMAGE", "dfharness-worker:latest")
 _CASE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_EWF_EXT_RE = re.compile(r"^\.(e\d{2}|e[a-z]{2})$", re.IGNORECASE)
 
 
 def get_cases_dir() -> Path:
@@ -68,26 +69,15 @@ def inspect_image_path(raw_path: str) -> dict:
     if not resolved.is_file():
         raise FileNotFoundError(f"Disk image not found: {resolved}")
 
-    segments: list[str] = [resolved.name]
-    total_size = resolved.stat().st_size
-
-    if _EWF_EXT_RE.match(resolved.suffix):
-        stem_lower = resolved.stem.lower()
-        found = sorted(
-            p
-            for p in resolved.parent.iterdir()
-            if p.is_file()
-            and p.stem.lower() == stem_lower
-            and _EWF_EXT_RE.match(p.suffix)
-        )
-        if found:
-            segments = [p.name for p in found]
-            total_size = sum(p.stat().st_size for p in found)
+    mapping = manifest(resolved)
+    segments = [s["name"] for s in mapping] or [resolved.name]
+    total_size = sum(s["size"] for s in mapping) if mapping else resolved.stat().st_size
 
     return {
         "resolved_path": str(resolved),
         "suggested_case_name": suggest_case_name(resolved),
         "segments": segments,
+        "remapped": any(s["name"] != s["mounted"] for s in mapping),
         "segment_count": len(segments),
         "total_size_bytes": total_size,
     }

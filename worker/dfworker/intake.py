@@ -762,6 +762,8 @@ def _index_partition(conn, runner, case_id, part, image_path, case_dir):
     pid = cursor.lastrowid
     conn.commit()
     profile, detail = _profile(runner, image_path, part)
+    if part.slot == "unlisted":
+        detail = f"{part.description}. {detail}"
     _log_progress(f"{eid} p{pid} ({part.fs_type}) · {profile} · {detail}")
     complete = profile != "unsupported"
     if complete:
@@ -820,6 +822,7 @@ def run_intake(
     label="",
     notes="",
     acquired_at="",
+    deep_scan=False,
 ) -> dict:
     """Register a new source before indexing. Never reuse a previous source's partitions."""
     if not image_path.is_file():
@@ -890,7 +893,7 @@ def run_intake(
                 "UPDATE evidence SET image_sha256=? WHERE evidence_id=?", (digest, eid)
             )
             conn.commit()
-            parts = discover_partitions(runner, image_path)
+            parts = discover_partitions(runner, image_path, deep_scan=deep_scan, progress=_log_progress)
             indexed = [
                 _index_partition(conn, runner, case_id, p, image_path, case_dir)
                 for p in parts

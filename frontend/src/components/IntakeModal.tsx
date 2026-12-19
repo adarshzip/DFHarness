@@ -209,6 +209,9 @@ function IntakeProgress({
                 " · " +
                   result.partitions.length +
                   (result.partitions.length === 1 ? " volume" : " volumes")}
+              {Array.isArray(result.partitions) &&
+                result.partitions.some((p) => p.slot === "unlisted") &&
+                " · Unlisted volume detected"}
             </p>
           )}
         </div>
@@ -248,6 +251,7 @@ export function IntakeModal({ visible, targetCase, existing, onClose, monitor, o
   const [acquired, setAcquired] = useState("");
   const [notes, setNotes] = useState("");
   const [info, setInfo] = useState<PathInspectResult>();
+  const [deepScan, setDeepScan] = useState(false);
   const [picking, setPicking] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
@@ -311,6 +315,7 @@ export function IntakeModal({ visible, targetCase, existing, onClose, monitor, o
         label: label.trim(),
         notes: notes.trim(),
         acquired_at: acquired.trim(),
+        deep_scan: deepScan,
       });
       monitor.track(job);
     } catch (e) {
@@ -390,7 +395,13 @@ export function IntakeModal({ visible, targetCase, existing, onClose, monitor, o
             trimmed && <small role="status">Checking path…</small>
           )}
           {info && info.segment_count > 1 && (
-            <Disclosure title="Image segments">
+            <Disclosure
+              title={
+                info.remapped
+                  ? "Review segment order · download suffixes detected"
+                  : "Image segments"
+              }
+            >
               <pre className="pre-box">{info.segments.join("\n")}</pre>
             </Disclosure>
           )}
@@ -421,6 +432,21 @@ export function IntakeModal({ visible, targetCase, existing, onClose, monitor, o
             value={label}
             onChange={(e) => setLabel(e.target.value)}
           />
+          <label htmlFor="deep-scan">
+            Deep scan
+            <input
+              id="deep-scan"
+              type="checkbox"
+              checked={deepScan}
+              aria-describedby="scan-hint"
+              onChange={(e) => setDeepScan(e.target.checked)}
+            />
+          </label>
+          <small id="scan-hint">
+            {deepScan
+              ? "Searches up to 64 GiB of gaps between and around partitions. Large gaps can take several minutes."
+              : "Quick scan checks the edges of gaps for unlisted volumes."}
+          </small>
           <label htmlFor="source-date">
             Acquisition time and zone <small>Optional</small>
           </label>

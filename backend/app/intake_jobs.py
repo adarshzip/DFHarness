@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from app import segments
 from app.agent.runs import RunManager
 from app.agent.journal import Journal
 from app.case_store import CaseStore
@@ -39,12 +40,15 @@ class IntakeJobManager:
         label="",
         notes="",
         acquired_at="",
+        deep_scan=False,
         sync=False,
     ) -> dict[str, Any]:
         resolved_image = sanitize_image_path(image_path_raw)
         if not resolved_image.is_file():
             raise FileNotFoundError(f"Disk image not found: {resolved_image}")
 
+        mapping = segments.manifest(resolved_image)
+        mounts = segments.mount_args(resolved_image, mapping)
         case_name = validate_case_name(
             case_name_raw.strip()
             if case_name_raw and case_name_raw.strip()
@@ -82,6 +86,8 @@ class IntakeJobManager:
             f"--notes={notes}",
             f"--acquired-at={acquired_at}",
         ]
+        if deep_scan:
+            options.append("--deep-scan")
         if add:
             options.append("--add")
 
@@ -99,7 +105,7 @@ class IntakeJobManager:
 
         def execute():
             try:
-                self._run_worker(job_id, resolved_image, case_dir, case_name, options)
+                self._run_worker(job_id, resolved_image, case_dir, case_name, options, mounts, mapping)
             finally:
                 self.runs.remove(control.run_id)
 
@@ -130,6 +136,8 @@ class IntakeJobManager:
         case_dir: Path,
         case_name: str,
         options: list[str],
+        mounts: list[str],
+        mapping: list[dict],
     ) -> None:
         cmd = [
             "docker",
@@ -137,8 +145,7 @@ class IntakeJobManager:
             "--rm",
             "--network",
             "none",
-            "-v",
-            f"{resolved_image.parent}:/evidence:ro",
+            *mounts,
             "-v",
             f"{case_dir}:/case",
             self.worker_image,
@@ -157,6 +164,8 @@ class IntakeJobManager:
         self._append_log(
             job_id, f"[host] Starting worker intake for {resolved_image.name}..."
         )
+        if mapping:
+            self._append_log(job_id, f"[intake] Mounting {len(mapping)} EWF segments read-only")
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -193,6 +202,9 @@ class IntakeJobManager:
                 return
 
             parsed = json.loads(stdout_data)
+            if mapping:
+                segments.save_manifest(case_dir, parsed["evidence_id"], mapping)
+                parsed["segments"] = mapping
             with self._lock:
                 self._jobs[job_id]["status"] = "completed"
                 self._jobs[job_id]["result"] = parsed
