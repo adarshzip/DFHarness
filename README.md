@@ -15,11 +15,12 @@ Auditable, read-only Windows disk forensics harness built around The Sleuth Kit,
 
 ### Quick Start
 
-1. Optional: copy `.env.example` to `.env` and add your `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`:
-
-```bash
-cp .env.example .env
-```
+1. On macOS, double-click **Edit API Keys.command** in the project root to open
+   the hidden `.env` file in TextEdit. The shortcut creates it on first use.
+   Paste your key after `GEMINI_API_KEY=`, `OPENAI_API_KEY=`, or `ANTHROPIC_API_KEY=`.
+   Save and restart DFHarness to apply changes. On other systems, copy
+   `.env.example` to `.env` beside this README if missing and edit it directly.
+   Leave unused keys blank. You can also enter a session key in Model Settings.
 
 2. Launch the backend and workbench UI (optionally passing an image path to start intake automatically):
 
