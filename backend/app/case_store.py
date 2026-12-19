@@ -19,6 +19,7 @@ from urllib.parse import quote
 import duckdb
 from PIL import Image
 
+from app.review import TrackedQueries, coverage, ensure_review
 from app.config import get_case_dir, get_cases_dir
 from app.forensic_queries import (
     run_correlate_time_window,
@@ -95,6 +96,7 @@ class CaseStore:
         output_bytes: bytes,
         duration_ms: int,
         output_path: str | None = None,
+        rendered_result: dict | None = None,
     ) -> int:
         cur = conn.execute(
             """
@@ -116,13 +118,17 @@ class CaseStore:
                 duration_ms,
             ),
         )
+        if tool_name != "inspect_extracted_image":
+            conn.execute("CREATE TABLE IF NOT EXISTS audit_results (audit_id INTEGER PRIMARY KEY, payload TEXT)")
+            payload = json.dumps(rendered_result) if rendered_result is not None else output_bytes.decode()
+            conn.execute("INSERT INTO audit_results VALUES (?,?)", (cur.lastrowid, payload))
         conn.commit()
         return int(cur.lastrowid)
 
     def _duckdb_table_counts(self, duckdb_path: Path) -> dict[str, int]:
         if not duckdb_path.is_file():
             return {}
-        conn = duckdb.connect(str(duckdb_path), read_only=True)
+        conn = duckdb.connect(str(duckdb_path), read_only=True, config={"enable_external_access": False})
         try:
             tables = conn.execute(
                 "SELECT table_name FROM information_schema.tables "
@@ -174,6 +180,8 @@ class CaseStore:
             extracted_count = conn.execute(
                 "SELECT COUNT(*) FROM extracted_files WHERE case_id = ?", (case_id,)
             ).fetchone()[0]
+            tables = self._duckdb_table_counts(case_dir / "artifacts.duckdb")
+            report = coverage(conn, case_id, tables)
             findings_count = conn.execute(
                 "SELECT COUNT(*) FROM findings WHERE case_id = ?", (case_id,)
             ).fetchone()[0]
@@ -183,7 +191,8 @@ class CaseStore:
         return {
             "case": case_info,
             "partitions": partitions,
-            "artifact_tables": self._duckdb_table_counts(case_dir / "artifacts.duckdb"),
+            "artifact_tables": tables,
+            "coverage": report,
             "extracted_files_count": extracted_count,
             "audit_log_count": audit_count,
             "findings_count": findings_count,
@@ -240,7 +249,7 @@ class CaseStore:
         started = time.monotonic()
         try:
             case_info = self._get_case_row(s_conn)
-            d_conn = duckdb.connect(str(duckdb_path), read_only=True)
+            d_conn = TrackedQueries(duckdb_path)
             try:
                 cursor = d_conn.execute(stripped)
                 columns = [desc[0] for desc in (cursor.description or [])]
@@ -263,7 +272,7 @@ class CaseStore:
                 initiator=initiator,
                 tool_name="query_artifacts",
                 command_line=f"duckdb[read_only]: {stripped} (limit={limit})",
-                args_obj={"sql": stripped, "limit": limit},
+                args_obj={"sql": stripped, "limit": limit, "indexed_sources": sorted(d_conn.tables)},
                 exit_code=0,
                 output_bytes=json.dumps(payload).encode("utf-8"),
                 duration_ms=duration_ms,
@@ -357,6 +366,16 @@ class CaseStore:
                 rendered = "\n".join(matches)
 
             duration_ms = int((time.monotonic() - started) * 1000)
+            result = {
+                "extracted_file_id": extracted_file_id,
+                "original_path": row["original_path"],
+                "sha256": row["sha256"],
+                "total_size_bytes": total_size,
+                "offset": offset,
+                "bytes_read": len(raw_slice),
+                "mode": mode,
+                "content": rendered,
+            }
             audit_id = self._log_audit(
                 conn,
                 case_id=case_info["id"],
@@ -371,20 +390,11 @@ class CaseStore:
                 },
                 exit_code=0,
                 output_bytes=raw_slice,
+                rendered_result=result,
                 duration_ms=duration_ms,
                 output_path=row["local_path"],
             )
-            return {
-                "audit_id": audit_id,
-                "extracted_file_id": extracted_file_id,
-                "original_path": row["original_path"],
-                "sha256": row["sha256"],
-                "total_size_bytes": total_size,
-                "offset": offset,
-                "bytes_read": len(raw_slice),
-                "mode": mode,
-                "content": rendered,
-            }
+            return {**result, "audit_id":audit_id}
         finally:
             conn.close()
 
@@ -520,7 +530,7 @@ class CaseStore:
         started = time.monotonic()
         try:
             case_info = self._get_case_row(s_conn)
-            d_conn = duckdb.connect(str(duckdb_path), read_only=True)
+            d_conn = TrackedQueries(duckdb_path)
             try:
                 tables = {
                     r[0]
@@ -593,7 +603,7 @@ class CaseStore:
                 initiator=initiator,
                 tool_name="summarize_directory_tree",
                 command_line=f"tree_summary[mft_entries]: prefix={norm_prefix} max_folders={max_folders}",
-                args_obj={"path_prefix": path_prefix, "normalized_prefix": norm_prefix, "max_folders": max_folders},
+                args_obj={"indexed_sources": sorted(d_conn.tables), "path_prefix": path_prefix, "normalized_prefix": norm_prefix, "max_folders": max_folders},
                 exit_code=0,
                 output_bytes=json.dumps(payload).encode("utf-8"),
                 duration_ms=duration_ms,
@@ -622,7 +632,7 @@ class CaseStore:
         started = time.monotonic()
         try:
             case_info = self._get_case_row(s_conn)
-            d_conn = duckdb.connect(str(duckdb_path), read_only=True)
+            d_conn = TrackedQueries(duckdb_path)
             try:
                 payload = fn(d_conn)
             finally:
@@ -635,7 +645,7 @@ class CaseStore:
                 initiator=initiator,
                 tool_name=tool_name,
                 command_line=command_line,
-                args_obj=args_obj,
+                args_obj={**args_obj, "indexed_sources": sorted(d_conn.tables)},
                 exit_code=0,
                 output_bytes=json.dumps(payload).encode("utf-8"),
                 duration_ms=duration_ms,
@@ -850,7 +860,7 @@ class CaseStore:
                 "recent_lnk_files": [],
             }
             if duckdb_path.is_file():
-                d_conn = duckdb.connect(str(duckdb_path), read_only=True)
+                d_conn = TrackedQueries(duckdb_path)
                 try:
                     tables = {
                         r[0]
@@ -975,7 +985,7 @@ class CaseStore:
                     "triage_overview[read_only]: root_dirs, users, recent_prefetch, "
                     "uninstall_registry, usbstor, srum_network, jumplists, shellbags, lnk_files"
                 ),
-                args_obj={},
+                args_obj={"indexed_sources": sorted(d_conn.tables) if duckdb_path.is_file() else []},
                 exit_code=0,
                 output_bytes=json.dumps(overview).encode("utf-8"),
                 duration_ms=duration_ms,
@@ -1065,9 +1075,14 @@ class CaseStore:
                 "SELECT * FROM findings WHERE case_id = ? ORDER BY id DESC",
                 (case_info["id"],),
             ).fetchall()
+            ensure_review(conn)
+            reviews = {}
+            for review in conn.execute("SELECT * FROM finding_reviews ORDER BY rowid DESC"):
+                reviews.setdefault(review["finding_id"], []).append(dict(review))
             out: list[dict] = []
             for r in rows:
                 item = dict(r)
+                item["reviews"] = reviews.get(item["id"], [])
                 item["artifact_ref"] = json.loads(item.pop("artifact_ref_json"))
                 item["audit_ids"] = json.loads(item.pop("audit_ids_json"))
                 out.append(item)
@@ -1130,7 +1145,7 @@ class CaseStore:
         finally:
             conn.close()
 
-    def update_finding_status(self, case_name: str, finding_id: int, status: str) -> dict:
+    def update_finding_status(self, case_name: str, finding_id: int, status: str, note: str = "") -> dict:
         if status not in _VALID_FINDING_STATUSES:
             raise ValueError(f"Invalid status: {status!r}")
         _, conn = self._open_sqlite(case_name)
@@ -1144,9 +1159,11 @@ class CaseStore:
                 """,
                 (status, now, finding_id, case_info["id"]),
             )
-            conn.commit()
             if cur.rowcount == 0:
                 raise FileNotFoundError(f"Finding {finding_id} not found")
+            ensure_review(conn)
+            conn.execute("INSERT INTO finding_reviews VALUES (?,?,?,?)", (finding_id, now, status, note))
+            conn.commit()
             row = conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
             item = dict(row)
             item["artifact_ref"] = json.loads(item.pop("artifact_ref_json"))

@@ -72,3 +72,68 @@ Export verified findings and the reproducible command manifest from the Findings
 - `GET /api/cases/<case_name>/export/reproduce`
 
 Pass `?include_unverified=true` to include unverified leads (rejected leads are always excluded).
+
+## Running an investigation
+
+Use **Enter** to send a question or steer an active run, **Shift+Enter** for a newline,
+**Ctrl+O** for tool details, and **Escape** to stop. Model notes start collapsed,
+independently of the provider thinking setting. The expand button opens a full-width chat.
+
+- **Steer** attaches instructions to the next model request. A tool batch already requested
+  can finish first. Late instructions are marked unapplied in the saved answer.
+- **Queue** holds one follow-up in the current tab until successful completion. On a pause
+  or failure it returns to the composer. Reloading the tab loses an unsent follow-up.
+- **Pause** saves a resumable run. **Stop** closes it and preserves its completed trace.
+  Waits are interruptible. In-flight SDK and worker calls can finish before the change takes effect.
+- Reopen the case to resume with the original provider, endpoint, model and thinking level.
+  Re-enter credentials if needed. The stored case ID, recorded image hash and case status
+  must match. This check does not re-hash the disk. If interrupted during a tool with
+  uncertain outcome, inspect the audit log, then **End incomplete run**. Automatic replay
+  is blocked in that state.
+
+### API capacity and budgets
+
+Open the settings gear and expand **Rate limits & investigation budgets**. Enter the
+actual project quotas for your model. The Gemini UI starts at a provisional 10 requests
+per minute with an 80% target (8 requests per rolling minute). Other quotas and per-run
+caps start disabled. Zero disables a quota or budget. Zero retries or wait disables
+that recovery option. Adjust limits before resuming a budget-paused run.
+
+The single backend process shares a request pool per provider across cases. Each pool
+serializes requests and tracks rolling 60-second and 24-hour usage locally. These windows
+reset on server restart and cannot account for other clients. Per-run counts persist.
+Input is estimated before dispatch from serialized size, then reconciled with provider
+usage when available. A response can take the total above a token target. This is not
+a billing cap. Temporary throttling, selected server errors and network failures use
+bounded backoff with jitter and provider delay hints. Defaults allow five retries and
+300 seconds of automatic waiting per model step. Recognized daily quota errors pause
+immediately. No automatic provider switching occurs.
+
+The chat API accepts an optional limits object, for example
+
+```json
+{"limits":{"rpm":10,"tpm":0,"daily":0,"utilization":80,"requests":60,"tokens":0,"retries":5,"wait_seconds":300}}
+```
+
+GET `/api/cases/{case_name}/chat/checkpoint` returns the current run or null.
+Send its ID as `resume_id` to the same chat endpoint with the original model settings.
+Omitting limits on resume keeps recorded budgets. Run only one backend process per case
+directory. Live run ownership and quota coordination are process-local.
+
+### Reviewing evidence
+
+Click an audit number in chat, findings or coverage to open the review drawer. Audit Log
+also accepts any ID in the case, including records outside the latest 500. Supported local
+queries and file checks can be re-run as human operations. Compare the new audit record
+and output hash, examine the rows and limitations, then record a review decision and notes.
+Matching hashes alone cannot verify an inference. Older citations can lack saved results.
+
+Coverage lists index row counts, latest tracked SQL references and nonzero intake exits.
+A reference can be a limited preview or preset query. Missing indexes and untracked sources
+are not proof of absent evidence. JSON and Markdown reports include coverage. JSON also
+includes review history for exported findings.
+
+New SQLite tables are initialized on demand. Checkpoints can contain sensitive conversation,
+provider metadata, tool results and image attachments. API credentials are excluded from
+checkpoint settings. Clearing chat preserves findings, review history, audit records and
+saved result snapshots. Protect the entire case directory accordingly.

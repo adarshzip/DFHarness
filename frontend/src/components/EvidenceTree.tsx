@@ -66,7 +66,7 @@ export function EvidenceTree({
     setIstatResult(null);
     setSelectedFileId(null);
     setInspectResult(null);
-  }, [caseName, partitions]);
+  }, [caseName, partitions[0]?.id]);
 
   useEffect(() => {
     if (!selectedPartId) return;

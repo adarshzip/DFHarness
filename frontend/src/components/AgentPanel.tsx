@@ -1,13 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Compass, Send, Square, Trash2 } from "lucide-react";
-import {
-  clearMessages,
-  steerAgentRun,
-  stopAgentRun,
-  streamChat,
-} from "../api/client";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { useEffect, useRef, useState } from "react";
+import { Settings, Minimize2, Maximize2, Trash2 } from "lucide-react";
+import { caseRequest, clearMessages, steerAgentRun, stopAgentRun, streamChat } from "../api/client";
 import {
   THINKING_LEVEL_OPTIONS,
+  type Checkpoint,
   type ChatMessage,
   type ModelConfig,
   type StreamEvent,
@@ -24,12 +22,6 @@ interface AgentPanelProps {
   onOpenSettings: () => void;
   onUpdateModelConfig: (next: ModelConfig) => void;
 }
-
-type LiveTimelineItem =
-  | { kind: "reasoning"; key: string; step: number; content: string }
-  | { kind: "rationale"; key: string; step: number; content: string }
-  | { kind: "steering"; key: string; status: "queued" | "applied"; content: string }
-  | { kind: "tool"; key: string; entry: ToolTraceEntry };
 
 const QUICK_PROMPTS = [
   "Summarize the case partitions and indexed artifact tables.",
@@ -49,7 +41,9 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
   } else if (tc.name === "query_registry_key") {
     argText = `${String(args.hive_rel_path || "")} :: ${String(args.key_path || "")}`;
   } else if (
-    (tc.name === "list_directory" || tc.name === "get_inode_metadata" || tc.name === "extract_file") &&
+    (tc.name === "list_directory" ||
+      tc.name === "get_inode_metadata" ||
+      tc.name === "extract_file") &&
     args.partition_id !== undefined
   ) {
     argText = `p${String(args.partition_id)}${args.inode ? ` inode ${String(args.inode)}` : ""}`;
@@ -112,6 +106,116 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
   return [argText, outcome].filter(Boolean).join(" | ");
 }
 
+function Answer({ text, select }: { text: string; select: (id: number) => void }) {
+  // Only internal citations are interactive. Never fetch evidence-supplied URLs.
+  const linked = text
+    .split(/(`{3}[\s\S]*?`{3}|`[^`\n]*`)/g)
+    .map((part, i) =>
+      i % 2
+        ? part
+        : part.replace(/\b(audit(?:_id|\s+id)?\s*[:=#]?\s*(\d+))\b/gi, "[$1](#audit-$2)"),
+    )
+    .join("");
+  return (
+    <div className="answer">
+      <Markdown
+        skipHtml
+        remarkPlugins={[remarkGfm]}
+        components={{
+          img: ({ alt }) => <span>{alt}</span>,
+          a: ({ href, children }) => {
+            const match = href?.match(/^#audit-(\d+)$/);
+            return match ? (
+              <button className="audit-chip" onClick={() => select(Number(match[1]))}>
+                audit #{match[1]}
+              </button>
+            ) : (
+              <>{children}</>
+            );
+          },
+        }}
+      >
+        {linked}
+      </Markdown>
+    </div>
+  );
+}
+
+function Activity({
+  trace,
+  notes,
+  verbose,
+  select,
+}: {
+  trace: ToolTraceEntry[];
+  notes: string[];
+  verbose: boolean;
+  select: (id: number) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const failures = trace.filter((t) => t.result?.error || t.result?.exit_code);
+  if (!trace.length && !notes.length) return null;
+  return (
+    <div className="activity">
+      {failures.map((t, i) => (
+        <div className="error-banner" key={i}>
+          {t.name} · {String(t.result.error || "Tool failed")}
+        </div>
+      ))}
+      <button
+        className="fold"
+        onClick={() => setExpanded(!expanded)}
+        aria-expanded={expanded || verbose}
+      >
+        {expanded || verbose ? "▾" : "▸"} {trace.length} tool{" "}
+        {trace.length === 1 ? "call" : "calls"} ·{" "}
+        {trace.reduce((n, t) => n + (t.duration_ms || 0), 0)} ms
+      </button>
+      {(expanded || verbose) && (
+        <>
+          {trace.map((t, i) => (
+            <details className="tool-card" key={i}>
+              <summary>
+                <span className="mono">{t.name}</span>
+                <span className="tool-preview">{summarizeToolCall(t)}</span>
+                {t.audit_id && (
+                  <button
+                    className="audit-chip"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      select(t.audit_id!);
+                    }}
+                  >
+                    audit #{t.audit_id}
+                  </button>
+                )}
+              </summary>
+              <pre className="pre-box">
+                {JSON.stringify({ arguments: t.arguments, result: t.result }, null, 2)}
+              </pre>
+            </details>
+          ))}
+          {notes.length > 0 && (
+            <details className="reasoning-box">
+              <summary>Model notes and reasoning · unverified</summary>
+              <pre className="pre-box">{notes.join("\n\n")}</pre>
+            </details>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function Countdown({ until }: { until: number }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, []);
+  return <> · {Math.max(0, Math.ceil((until - now) / 1000))}s</>;
+}
+
 export function AgentPanel({
   caseName,
   messages,
@@ -122,280 +226,236 @@ export function AgentPanel({
   onUpdateModelConfig,
 }: AgentPanelProps) {
   const [input, setInput] = useState("");
-  const [streaming, setStreaming] = useState(false);
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [stopping, setStopping] = useState(false);
-  const [pendingUserText, setPendingUserText] = useState<string | null>(null);
-  const [liveItems, setLiveItems] = useState<LiveTimelineItem[]>([]);
-  const [stepInfo, setStepInfo] = useState<{ step: number; maxSteps: number; phase: string } | null>(
-    null
-  );
-  const [tokenUsage, setTokenUsage] = useState<{ input: number; output: number }>({
-    input: 0,
-    output: 0,
-  });
-  const [error, setError] = useState<string | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-
+  const [busy, setBusy] = useState(false);
+  const [id, setId] = useState("");
+  const [checkpoint, setCheckpoint] = useState<Checkpoint | null>(null);
+  const [error, setError] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [phase, setPhase] = useState("");
+  const [step, setStep] = useState("");
+  const [until, setUntil] = useState(0);
+  const [requests, setRequests] = useState(0);
+  const [tokens, setTokens] = useState(0);
+  const [verbose, setVerbose] = useState(false);
+  const [wide, setWide] = useState(false);
+  const [trace, setTrace] = useState<ToolTraceEntry[]>([]);
+  const [notes, setNotes] = useState<string[]>([]);
+  const [steers, setSteers] = useState<string[]>([]);
+  const [queued, setQueued] = useState("");
+  const queue = useRef("");
+  const scroll = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const request = useRef<AbortController | null>(null);
+  const active = id || (checkpoint?.active ? checkpoint.id : "");
+  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  const refresh = () =>
+    caseRequest<Checkpoint | null>(caseName, "chat/checkpoint").then(setCheckpoint).catch(fail);
   useEffect(() => {
-    setError(null);
-    setLiveItems([]);
-    setPendingUserText(null);
-    setStepInfo(null);
-    setActiveRunId(null);
-    setStopping(false);
-    setTokenUsage({ input: 0, output: 0 });
+    void refresh();
+    return () => request.current?.abort();
   }, [caseName]);
-
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [messages, liveItems, pendingUserText, stepInfo]);
-
-  async function sendPrompt(promptText: string) {
-    const trimmed = promptText.trim();
-    if (!trimmed) return;
-
-    if (streaming) {
-      if (!activeRunId) return;
-      setInput("");
-      try {
-        await steerAgentRun(caseName, activeRunId, trimmed);
-        setLiveItems((prev) => [
-          ...prev,
-          {
-            kind: "steering",
-            key: `steer-q-${Date.now()}-${prev.length}`,
-            status: "queued",
-            content: trimmed,
-          },
-        ]);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to queue steering");
-      }
-      return;
-    }
-
-    setInput("");
-    setError(null);
-    setStreaming(true);
-    setActiveRunId(null);
-    setStopping(false);
-    setPendingUserText(trimmed);
-    setLiveItems([]);
-    setStepInfo({ step: 1, maxSteps: modelConfig.maxSteps ?? 50, phase: "starting..." });
-    setTokenUsage({ input: 0, output: 0 });
-
-    try {
-      await streamChat(caseName, trimmed, modelConfig, (event: StreamEvent) => {
-        if (event.type === "run_started") {
-          setActiveRunId(event.run_id);
-        } else if (event.type === "step_start") {
-          setStepInfo({
-            step: event.step,
-            maxSteps: event.max_steps,
-            phase: "querying model...",
-          });
-        } else if (event.type === "usage") {
-          setTokenUsage((prev) => ({
-            input: prev.input + event.usage.input_tokens,
-            output: prev.output + event.usage.output_tokens,
-          }));
-        } else if (event.type === "reasoning") {
-          setLiveItems((prev) => [
-            ...prev,
-            {
-              kind: "reasoning",
-              key: `r-${event.step}-${prev.length}`,
-              step: event.step,
-              content: event.content,
-            },
-          ]);
-        } else if (event.type === "rationale") {
-          setLiveItems((prev) => [
-            ...prev,
-            {
-              kind: "rationale",
-              key: `rat-${event.step}-${prev.length}`,
-              step: event.step,
-              content: event.content,
-            },
-          ]);
-        } else if (event.type === "steering_applied") {
-          setLiveItems((prev) => [
-            ...prev,
-            {
-              kind: "steering",
-              key: `steer-a-${event.step}-${prev.length}`,
-              status: "applied",
-              content: event.content,
-            },
-          ]);
-        } else if (event.type === "tool_call") {
-          setStepInfo((prev) =>
-            prev
-              ? { ...prev, phase: `running ${event.name}...` }
-              : { step: event.step || 1, maxSteps: modelConfig.maxSteps ?? 50, phase: `running ${event.name}...` }
-          );
-          setLiveItems((prev) => [
-            ...prev,
-            {
-              kind: "tool",
-              key: `t-${event.id}`,
-              entry: {
-                id: event.id,
-                step: event.step,
-                name: event.name,
-                arguments: event.arguments,
-                audit_id: null,
-                result: { status: "running" },
-              },
-            },
-          ]);
-        } else if (event.type === "tool_result") {
-          setLiveItems((prev) =>
-            prev.map((item) =>
-              item.kind === "tool" && item.entry.id === event.id
-                ? {
-                    ...item,
-                    entry: {
-                      ...item.entry,
-                      audit_id: event.audit_id,
-                      duration_ms: event.duration_ms,
-                      result: event.result,
-                    },
-                  }
-                : item
-            )
-          );
-        } else if (event.type === "stopped") {
-          setStepInfo((prev) =>
-            prev ? { ...prev, phase: "stopped by analyst" } : { step: 1, maxSteps: 12, phase: "stopped" }
-          );
-        } else if (event.type === "error") {
-          setError(event.detail);
-        } else if (event.type === "done") {
-          setPendingUserText(null);
-          setLiveItems([]);
-          setStepInfo(null);
-          setActiveRunId(null);
-          setStopping(false);
-          onTurnComplete();
-        }
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Agent request failed");
-    } finally {
-      setStreaming(false);
-      setActiveRunId(null);
-      setStopping(false);
-    }
-  }
-
-  async function handleStop() {
-    if (!activeRunId || stopping) return;
-    setStopping(true);
-    try {
-      await stopAgentRun(caseName, activeRunId);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to stop run");
-      setStopping(false);
-    }
-  }
-
-  async function handleClearMessages() {
-    if (streaming) return;
-    try {
-      await clearMessages(caseName);
-      setError(null);
+    if (!checkpoint?.active || busy) return;
+    const timer = setTimeout(async () => {
+      await refresh();
       onTurnComplete();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to clear chat");
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [checkpoint, busy]);
+  useEffect(() => {
+    if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [messages, trace, prompt, steers, verbose]);
+  async function control(action: "stop" | "pause" | "end") {
+    const target = active || checkpoint?.id;
+    if (!target) return;
+    if (
+      action === "end" &&
+      !confirm(
+        "End this investigation? Its trace will be saved as incomplete and cannot be resumed.",
+      )
+    )
+      return;
+    try {
+      if (action === "stop") await stopAgentRun(caseName, target);
+      else await caseRequest(caseName, "chat/runs/" + target + "/" + action, "POST");
+      if (action === "end") {
+        restoreQueue();
+        await refresh();
+        onTurnComplete();
+      } else
+        setPhase(
+          action === "pause"
+            ? "Pausing after current operation"
+            : "Stopping after current operation",
+        );
+    } catch (e) {
+      fail(e);
+      void refresh();
     }
   }
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (document.querySelector(".modal-backdrop")) return;
+      if (e.key === "Escape" && active) {
+        e.preventDefault();
+        void control("stop");
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        setVerbose((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [active]);
 
-  function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    void sendPrompt(input);
+  function restoreQueue() {
+    const next = queue.current;
+    if (next) {
+      setInput((previous) => [previous, next].filter(Boolean).join("\n"));
+      queue.current = "";
+      setQueued("");
+    }
   }
-
-  function renderToolCard(tc: ToolTraceEntry) {
-    const preview = summarizeToolCall(tc);
-    return (
-      <details key={tc.id} className="tool-card">
-        <summary>
-          <span className="mono" style={{ fontWeight: 600 }}>
-            {tc.name}
-          </span>
-          {preview && (
-            <span className="tool-preview" title={preview}>
-              {preview}
-            </span>
-          )}
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {tc.duration_ms !== undefined && (
-              <span className="muted mono" style={{ fontSize: 10 }}>
-                {tc.duration_ms}ms
-              </span>
-            )}
-            {tc.audit_id !== undefined && tc.audit_id !== null && (
-              <button
-                type="button"
-                className="audit-chip"
-                onClick={(e) => {
-                  e.preventDefault();
-                  onSelectAuditId(tc.audit_id!);
-                }}
-              >
-                audit #{tc.audit_id}
-              </button>
-            )}
-          </span>
-        </summary>
-        <pre className="pre-box" style={{ marginTop: 6, maxHeight: 160 }}>
-          {JSON.stringify({ arguments: tc.arguments, result: tc.result }, null, 2)}
-        </pre>
-      </details>
-    );
+  async function run(text: string, resume?: Checkpoint) {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    setError("");
+    setPhase("Starting");
+    setStep("");
+    setPrompt(text);
+    setTrace([]);
+    setNotes([]);
+    setSteers([]);
+    setRequests(resume?.requests ?? 0);
+    setTokens(resume ? resume.input + resume.output : 0);
+    follow.current = true;
+    let terminal = false,
+      stopped = false,
+      success = false,
+      started = false;
+    function receive(ev: StreamEvent) {
+      if (ev.type !== "waiting") setUntil(0);
+      switch (ev.type) {
+        case "run_started":
+          started = true;
+          setTrace(ev.trace);
+          setNotes(
+            ev.trace.flatMap(
+              (t) => [t.step_reasoning, t.step_rationale].filter(Boolean) as string[],
+            ),
+          );
+          setId(ev.run_id);
+          setCheckpoint(null);
+          break;
+        case "step_start":
+          setStep(ev.step + "/" + ev.max_steps);
+          setPhase("Querying model");
+          break;
+        case "request_ready":
+          setPhase("Querying model");
+          break;
+        case "waiting":
+          setPhase(ev.reason);
+          setUntil(Date.now() + ev.seconds * 1000);
+          break;
+        case "usage":
+          setTokens(ev.cumulative.tokens);
+          setRequests(ev.cumulative.requests);
+          break;
+        case "rationale":
+        case "reasoning":
+          setNotes((n) => [...n, ev.content]);
+          break;
+        case "steering_applied":
+          setSteers((s) => [
+            ...s.filter((t) => t !== "Queued · " + ev.content),
+            "Applied · " + ev.content,
+          ]);
+          break;
+        case "tool_call":
+          setPhase(ev.name.replaceAll("_", " "));
+          setTrace((t) => [...t, { ...ev, result: { status: "running" } }]);
+          break;
+        case "tool_result":
+          setTrace((t) =>
+            t.map((v) => (v.id === ev.id && v.step === ev.step ? { ...v, ...ev } : v)),
+          );
+          break;
+        case "stopped":
+          stopped = true;
+          break;
+        case "error":
+          terminal = true;
+          setError(ev.detail);
+          break;
+        case "paused":
+          terminal = true;
+          break;
+        case "done":
+          terminal = true;
+          success = !stopped;
+          break;
+      }
+    }
+    try {
+      await streamChat(caseName, text, modelConfig, receive, resume?.id, controller.signal);
+      if (!terminal)
+        throw Error("Stream interrupted. Check the saved investigation before continuing.");
+    } catch (e) {
+      if (!controller.signal.aborted) fail(e);
+    } finally {
+      if (!controller.signal.aborted) {
+        await refresh();
+        await onTurnComplete();
+        request.current = null;
+        setBusy(false);
+        setId("");
+        setPrompt("");
+        setUntil(0);
+        if (!started && !resume) setInput((current) => current || text);
+        if (!success) restoreQueue();
+        if (success && queue.current && !controller.signal.aborted) {
+          const next = queue.current;
+          queue.current = "";
+          setQueued("");
+          void run(next);
+        }
+      }
+    }
   }
-
-  function renderSavedTrace(trace: ToolTraceEntry[]) {
-    if (!trace.length) return null;
-    return trace.map((tc) => (
-      <div key={tc.id}>
-        {tc.step_reasoning && (
-          <details className="reasoning-box">
-            <summary className="mono">
-              Step {tc.step ?? "?"} Model Reasoning (not forensic evidence)
-            </summary>
-            <pre className="pre-box" style={{ marginTop: 6, maxHeight: 180 }}>
-              {tc.step_reasoning}
-            </pre>
-          </details>
-        )}
-        {tc.step_rationale && <div className="rationale-text">{tc.step_rationale}</div>}
-        {renderToolCard(tc)}
-      </div>
-    ));
+  async function submit() {
+    const text = input.trim();
+    if (!text) return;
+    if (active) {
+      setSteers((s) => [...s, "Queued · " + text]);
+      try {
+        await steerAgentRun(caseName, active, text);
+        setInput((s) => (s.trim() === text ? "" : s));
+      } catch (e) {
+        fail(e);
+        setSteers((s) => s.filter((t) => t !== "Queued · " + text));
+      }
+    } else if (!busy && !checkpoint) {
+      setInput("");
+      void run(text);
+    }
   }
-
   return (
-    <div className="right-pane">
+    <section className={"right-pane" + (wide ? " focus-agent" : "")}>
       <div className="agent-header">
         <div>
-          <span className="panel-title">Forensic Agent</span>
-          <div className="muted mono" style={{ fontSize: 11 }}>
-            {modelConfig.provider} / {modelConfig.model}
-          </div>
+          <strong>Investigation</strong>
+          <div className="mono muted">{modelConfig.model}</div>
         </div>
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+        <div className="actions">
           <select
-            aria-label="Thinking Level"
-            title="Model thinking level"
-            className="select mono"
-            style={{ fontSize: 11, padding: "2px 6px", height: 26 }}
-            disabled={streaming}
+            className="select"
+            title="Thinking level"
+            aria-label="Thinking level"
+            disabled={busy || !!checkpoint}
             value={modelConfig.thinkingLevel ?? "default"}
             onChange={(e) =>
               onUpdateModelConfig({
@@ -404,167 +464,206 @@ export function AgentPanel({
               })
             }
           >
-            {THINKING_LEVEL_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                Thinking: {opt.shortLabel}
+            {THINKING_LEVEL_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.shortLabel}
               </option>
             ))}
           </select>
-          {messages.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={streaming}
-              title="Clear chat history (audit log and findings are preserved)"
-              onClick={() => void handleClearMessages()}
-            >
-              <Trash2 size={12} />
-              <span>Clear</span>
-            </button>
-          )}
-          <button type="button" className="btn btn-sm" onClick={onOpenSettings}>
-            Model Settings
+          <button className="btn btn-sm" title="Model and rate limits" onClick={onOpenSettings}>
+            <Settings size={14} />
+          </button>
+          <button className="btn btn-sm" title="Toggle full width" onClick={() => setWide(!wide)}>
+            {wide ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          </button>
+          <button
+            className="btn btn-sm"
+            title="Clear chat"
+            disabled={busy || !!checkpoint || !messages.length}
+            onClick={() => {
+              if (
+                confirm("Clear chat? Findings, audit records and evidence snapshots will remain.")
+              )
+                void clearMessages(caseName).then(onTurnComplete).catch(fail);
+            }}
+          >
+            <Trash2 size={14} />
           </button>
         </div>
       </div>
-
-      <div ref={scrollRef} className="agent-messages">
-        {messages.length === 0 && !pendingUserText && (
-          <div className="panel-card">
-            <p className="muted" style={{ margin: "0 0 8px 0" }}>
-              Collaborate with the agent over indexed tables and read-only TSK tools. Every tool
-              call logs an audit_id.
-            </p>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {QUICK_PROMPTS.map((qp) => (
-                <button
-                  key={qp}
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ justifyContent: "flex-start", textAlign: "left" }}
-                  onClick={() => void sendPrompt(qp)}
-                >
-                  {qp}
-                </button>
-              ))}
-            </div>
+      <div
+        className="agent-messages"
+        ref={scroll}
+        onScroll={(e) => {
+          const n = e.currentTarget;
+          follow.current = n.scrollHeight - n.scrollTop - n.clientHeight < 36;
+        }}
+      >
+        {!messages.length && !busy && (
+          <div className="welcome">
+            <h3>What should we investigate?</h3>
+            <p className="muted">Start with a question or choose a read-only check.</p>
+            {QUICK_PROMPTS.map((q) => (
+              <button className="fold" key={q} onClick={() => setInput(q)}>
+                › {q}
+              </button>
+            ))}
           </div>
         )}
-
-        {messages.map((msg) => (
-          <div key={msg.id} className={`msg-bubble ${msg.role}`}>
-            <div className="msg-meta">
-              <span className="mono">{msg.role}</span>
-              <span className="mono">{msg.timestamp_utc.slice(0, 19)}Z</span>
-            </div>
-            <div style={{ whiteSpace: "pre-wrap" }}>{msg.content}</div>
-            {renderSavedTrace(msg.tool_calls)}
-          </div>
+        {messages.map((m) => (
+          <article key={m.id} className={"turn " + m.role}>
+            {m.role === "user" ? (
+              m.content
+            ) : (
+              <>
+                <Activity
+                  trace={m.tool_calls}
+                  notes={m.tool_calls.flatMap(
+                    (t) => [t.step_reasoning, t.step_rationale].filter(Boolean) as string[],
+                  )}
+                  verbose={verbose}
+                  select={onSelectAuditId}
+                />
+                <Answer text={m.content} select={onSelectAuditId} />
+              </>
+            )}
+          </article>
         ))}
-
-        {pendingUserText && (
-          <div className="msg-bubble user">
-            <div className="msg-meta">
-              <span className="mono">user</span>
-              <span className="mono">now</span>
-            </div>
-            <div style={{ whiteSpace: "pre-wrap" }}>{pendingUserText}</div>
-          </div>
+        {busy && (
+          <>
+            {prompt && <article className="turn user">{prompt}</article>}
+            <Activity trace={trace} notes={notes} verbose={verbose} select={onSelectAuditId} />
+            {steers.map((s, i) => (
+              <div className="rationale-text" key={i}>
+                {s}
+              </div>
+            ))}
+          </>
         )}
-
-        {streaming && (
-          <div className="msg-bubble assistant">
-            <div className="live-status-bar">
-              <span>
-                {stepInfo ? `Step ${stepInfo.step}/${stepInfo.maxSteps} | ${stepInfo.phase}` : "Running..."}
-              </span>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                {(tokenUsage.input > 0 || tokenUsage.output > 0) && (
-                  <span>
-                    {tokenUsage.input} in / {tokenUsage.output} out
-                  </span>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={!activeRunId || stopping}
-                  onClick={() => void handleStop()}
-                >
-                  <Square size={10} fill="currentColor" />
-                  <span>{stopping ? "Stopping..." : "Stop"}</span>
-                </button>
-              </span>
-            </div>
-            {liveItems.map((item) => {
-              if (item.kind === "reasoning") {
-                return (
-                  <details key={item.key} className="reasoning-box" open>
-                    <summary className="mono">
-                      Step {item.step} Model Reasoning (not forensic evidence)
-                    </summary>
-                    <pre className="pre-box" style={{ marginTop: 6, maxHeight: 180 }}>
-                      {item.content}
-                    </pre>
-                  </details>
-                );
-              }
-              if (item.kind === "rationale") {
-                return (
-                  <div key={item.key} className="rationale-text">
-                    {item.content}
-                  </div>
-                );
-              }
-              if (item.kind === "steering") {
-                return (
-                  <div key={item.key} className="rationale-text">
-                    <span className="mono" style={{ fontWeight: 600 }}>
-                      [Steering {item.status}]{" "}
-                    </span>
-                    {item.content}
-                  </div>
-                );
-              }
-              return renderToolCard(item.entry);
-            })}
-          </div>
-        )}
-
-        {error && <div className="error-banner">{error}</div>}
       </div>
-
-      <form className="agent-composer" onSubmit={handleSubmit}>
+      <div className="agent-composer">
+        {error && (
+          <div className="error-banner" role="alert">
+            {error}
+          </div>
+        )}
+        {checkpoint && !busy && (
+          <div className="resume">
+            <strong>
+              {checkpoint.active
+                ? "Active in another stream"
+                : checkpoint.reason || "Interrupted investigation"}
+            </strong>
+            <div>
+              {checkpoint.provider} / {checkpoint.model} · {checkpoint.thinking_level} ·{" "}
+              {checkpoint.completed} tools · {checkpoint.requests} requests ·{" "}
+              {checkpoint.input + checkpoint.output} tokens
+            </div>
+            {checkpoint.pending.map((s, i) => (
+              <div key={i}>Pending · {s}</div>
+            ))}
+            {!checkpoint.active && (
+              <>
+                {checkpoint.inflight ? (
+                  <div className="error-banner">
+                    Unknown outcome for {checkpoint.inflight}. Review the audit log before starting
+                    again.
+                  </div>
+                ) : (
+                  <button className="btn btn-primary" onClick={() => void run("", checkpoint)}>
+                    Resume step {Math.min(checkpoint.step, checkpoint.max_steps)}
+                  </button>
+                )}
+                <button className="btn" onClick={() => void control("end")}>
+                  End incomplete run
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {(busy || active) && (
+          <div className="live-status-bar" role="status">
+            <span>
+              {step} {phase}
+              {until > 0 && <Countdown until={until} />}
+            </span>
+            <div className="actions">
+              <button
+                className="btn btn-sm"
+                disabled={!active}
+                onClick={() => void control("pause")}
+              >
+                Pause
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={!active}
+                onClick={() => void control("stop")}
+              >
+                Esc Stop
+              </button>
+            </div>
+          </div>
+        )}
+        {queued && (
+          <div className="rationale-text">
+            Follow-up · {queued}{" "}
+            <button
+              className="btn btn-sm"
+              onClick={() => {
+                queue.current = "";
+                setQueued("");
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        )}
         <textarea
           className="textarea"
-          rows={3}
-          placeholder={
-            streaming
-              ? "Steer the agent mid-run (applied before the next model step)..."
-              : "Ask the agent to inspect artifacts, query Registry keys, or record leads..."
-          }
+          rows={2}
           value={input}
           onChange={(e) => setInput(e.target.value)}
+          placeholder={active ? "Steer the next model step…" : "Ask about this image…"}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              void sendPrompt(input);
+              void submit();
             }
           }}
         />
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span className="muted" style={{ fontSize: 11 }}>
-            {streaming ? "Cmd/Ctrl + Enter to steer" : "Cmd/Ctrl + Enter to send"}
+        <div className="actions composer-actions">
+          <button className="fold" title="Ctrl+O" onClick={() => setVerbose(!verbose)}>
+            {verbose ? "Compact" : "Details"}
+          </button>
+          <span className="muted mono">
+            {tokens
+              ? requests + " req · " + tokens.toLocaleString() + " tokens"
+              : "⇧ Enter newline"}
           </span>
+          {busy && active && (
+            <button
+              className="btn btn-sm"
+              disabled={!input.trim() || !!queued}
+              title="Send after successful completion in this tab"
+              onClick={() => {
+                queue.current = input.trim();
+                setQueued(queue.current);
+                setInput("");
+              }}
+            >
+              Queue
+            </button>
+          )}
           <button
-            type="submit"
             className="btn btn-primary"
-            disabled={!input.trim() || (streaming && !activeRunId)}
+            disabled={!input.trim() || (!active && (busy || !!checkpoint))}
+            onClick={() => void submit()}
           >
-            {streaming ? <Compass size={13} /> : <Send size={13} />}
-            <span>{streaming ? "Steer" : "Send"}</span>
+            {active ? "Steer" : "Send"} ↵
           </button>
         </div>
-      </form>
-    </div>
+      </div>
+    </section>
   );
 }

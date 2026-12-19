@@ -1,23 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import type { AuditEntry } from "../api/types";
 
 interface AuditLogProps {
   entries: AuditEntry[];
-  highlightedAuditId: number | null;
-  onClearHighlight: () => void;
+  open: (id: number) => void;
 }
 
-export function AuditLog({ entries, highlightedAuditId, onClearHighlight }: AuditLogProps) {
+export function AuditLog({ entries, open }: AuditLogProps) {
   const [initiatorFilter, setInitiatorFilter] = useState<string>("agent");
   const [search, setSearch] = useState("");
-
-  useEffect(() => {
-    if (highlightedAuditId === null) return;
-    const match = entries.find((e) => e.id === highlightedAuditId);
-    if (match && initiatorFilter !== "all" && match.initiator !== initiatorFilter) {
-      setInitiatorFilter("all");
-    }
-  }, [highlightedAuditId, entries, initiatorFilter]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -34,19 +25,33 @@ export function AuditLog({ entries, highlightedAuditId, onClearHighlight }: Audi
     });
   }, [entries, initiatorFilter, search]);
 
+  const [lookup, setLookup] = useState("");
   return (
     <div>
+      <form
+        className="actions"
+        onSubmit={(e) => {
+          e.preventDefault();
+          open(Number(lookup));
+        }}
+      >
+        <input
+          className="input"
+          type="number"
+          min={1}
+          required
+          placeholder="Any audit ID"
+          value={lookup}
+          onChange={(e) => setLookup(e.target.value)}
+        />
+        <button className="btn">Look up</button>
+      </form>
       <div className="panel-card">
         <div className="panel-header" style={{ marginBottom: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span className="panel-title">
-              Immutable Audit Log ({filtered.length} / {entries.length})
+              Recent audit records ({filtered.length} / {entries.length})
             </span>
-            {highlightedAuditId !== null && (
-              <button type="button" className="audit-chip" onClick={onClearHighlight}>
-                Focused #{highlightedAuditId} (clear)
-              </button>
-            )}
           </div>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <select
@@ -93,11 +98,12 @@ export function AuditLog({ entries, highlightedAuditId, onClearHighlight }: Audi
               </tr>
             ) : (
               filtered.map((entry) => (
-                <tr
-                  key={entry.id}
-                  className={entry.id === highlightedAuditId ? "row-highlight" : ""}
-                >
-                  <td className="mono">#{entry.id}</td>
+                <tr key={entry.id}>
+                  <td className="mono">
+                    <button className="audit-chip" onClick={() => open(entry.id)}>
+                      #{entry.id}
+                    </button>
+                  </td>
                   <td className="mono muted">{entry.timestamp_utc}</td>
                   <td>
                     <span className={`badge badge-${entry.initiator}`}>{entry.initiator}</span>

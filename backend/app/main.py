@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from collections.abc import Iterator
 from typing import Any
 
+from anyio.to_thread import run_sync
+from app.agent.journal import Journal
+from app.agent.limits import Limits
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -16,6 +18,7 @@ from pydantic import BaseModel, Field
 from app.agent.loop import run_agent_turn
 from app.agent.providers import LLMProvider, build_provider, list_provider_models
 from app.agent.runs import RunManager
+from app.review import audit_detail, reproduce
 from app.case_store import CaseStore
 from app.config import (
     get_provider_status,
@@ -90,6 +93,7 @@ class QueryRequest(BaseModel):
 
 
 class FindingStatusRequest(BaseModel):
+    note: str = ""
     status: str
 
 
@@ -104,7 +108,9 @@ class FetchModelsRequest(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = ""
+    resume_id: str | None = None
+    limits: Limits | None = None
     provider: str = "openai"
     model: str = "gpt-4o"
     api_key: str | None = None
@@ -317,7 +323,7 @@ def update_finding(
     store: CaseStore = Depends(get_store),
 ) -> dict[str, Any]:
     try:
-        return store.update_finding_status(case_name, finding_id, req.status)
+        return store.update_finding_status(case_name, finding_id, req.status, req.note)
     except Exception as exc:
         raise _handle_error(exc) from exc
 
@@ -377,7 +383,14 @@ def clear_chat_messages(
     store: CaseStore = Depends(get_store),
 ) -> dict[str, int]:
     try:
-        return {"deleted": store.clear_messages(case_name)}
+        manager = get_run_manager()
+        control = manager.create(case_name, exclusive=True)
+        try:
+            if Journal(store, case_name).info():
+                raise ValueError("End the current investigation before clearing chat")
+            return {"deleted": store.clear_messages(case_name)}
+        finally:
+            manager.remove(control.run_id)
     except Exception as exc:
         raise _handle_error(exc) from exc
 
@@ -411,36 +424,98 @@ def steer_chat_run(
         raise _handle_error(exc) from exc
 
 
+@app.get("/api/cases/{case_name}/chat/checkpoint")
+def checkpoint(
+    case_name: str,
+    store: CaseStore = Depends(get_store),
+    manager: RunManager = Depends(get_run_manager),
+):
+    try:
+        info = Journal(store, case_name).info()
+        if info:
+            try:
+                manager.get(info["id"], case_name)
+                info["active"] = True
+            except FileNotFoundError:
+                info["active"] = False
+        return info
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/chat/runs/{run_id}/pause")
+def pause_run(case_name: str, run_id: str, manager: RunManager = Depends(get_run_manager)):
+    try:
+        manager.get(run_id, case_name).request_pause()
+        return {"status": "pausing"}
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/chat/runs/{run_id}/end")
+def end_run(
+    case_name: str,
+    run_id: str,
+    store: CaseStore = Depends(get_store),
+    manager: RunManager = Depends(get_run_manager),
+):
+    try:
+        control = manager.create(case_name, exclusive=True)
+        try:
+            journal = Journal(store, case_name)
+            state, _ = journal.read()
+            if not state or state["id"] != run_id:
+                raise ValueError("Checkpoint no longer exists")
+            text = "Incomplete investigation ended by analyst."
+            if state["inflight"]:
+                text += f" Outcome uncertain for {state['inflight']}. Review the audit log."
+            return journal.finish(state, text, "abandoned")
+        finally:
+            manager.remove(control.run_id)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+def _turn(case_name, req, store, bridge, manager):
+    store.get_case_summary(case_name)
+    provider = resolve_provider(req)
+    control = manager.create(case_name, req.resume_id, exclusive=True)
+    gen = run_agent_turn(
+        case_name,
+        req.message,
+        provider,
+        store,
+        bridge,
+        req.max_steps,
+        control,
+        {
+            **req.model_dump(include={"model", "base_url", "thinking_level"}),
+            "provider": req.provider.strip().lower(),
+        },
+        req.resume_id,
+        req.limits,
+    )
+    return control, gen
+
+
 @app.post("/api/cases/{case_name}/chat")
 def chat_turn(
     case_name: str,
     req: ChatRequest,
     store: CaseStore = Depends(get_store),
     bridge: WorkerBridge = Depends(get_bridge),
-) -> dict[str, Any]:
+    manager: RunManager = Depends(get_run_manager),
+):
     try:
-        provider = resolve_provider(req)
-        gen = run_agent_turn(
-            case_name=case_name,
-            user_message=req.message,
-            provider=provider,
-            store=store,
-            bridge=bridge,
-            max_steps=req.max_steps,
-        )
-        events: list[dict[str, Any]] = []
-        result: dict[str, Any] = {}
+        control, gen = _turn(case_name, req, store, bridge, manager)
         try:
+            events = []
             while True:
                 events.append(next(gen))
         except StopIteration as stop:
-            result = stop.value or {}
-        return {
-            "message": result.get("message"),
-            "tool_trace": result.get("tool_trace", []),
-            "steps": result.get("steps", 0),
-            "events": events,
-        }
+            return {**stop.value, "events": events}
+        finally:
+            manager.remove(control.run_id)
     except Exception as exc:
         raise _handle_error(exc) from exc
 
@@ -451,33 +526,22 @@ def chat_stream(
     req: ChatRequest,
     store: CaseStore = Depends(get_store),
     bridge: WorkerBridge = Depends(get_bridge),
-    run_manager: RunManager = Depends(get_run_manager),
-) -> StreamingResponse:
+    manager: RunManager = Depends(get_run_manager),
+):
     try:
-        # Validate case exists and provider config is valid before starting SSE stream
-        store.get_case_summary(case_name)
-        provider = resolve_provider(req)
+        control, gen = _turn(case_name, req, store, bridge, manager)
     except Exception as exc:
         raise _handle_error(exc) from exc
 
-    control = run_manager.create(case_name)
-
-    def event_stream() -> Iterator[str]:
+    async def event_stream():
         try:
-            for event in run_agent_turn(
-                case_name=case_name,
-                user_message=req.message,
-                provider=provider,
-                store=store,
-                bridge=bridge,
-                max_steps=req.max_steps,
-                control=control,
-            ):
+            while (event := await run_sync(next, gen, None)) is not None:
                 yield f"data: {json.dumps(event, default=str)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
         finally:
-            run_manager.remove(control.run_id)
+            gen.close()
+            manager.remove(control.run_id)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -506,9 +570,7 @@ def export_case_markdown(
         return Response(
             content=md,
             media_type="text/markdown; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{case_name}_report.md"'
-            },
+            headers={"Content-Disposition": f'attachment; filename="{case_name}_report.md"'},
         )
     except Exception as exc:
         raise _handle_error(exc) from exc
@@ -526,9 +588,23 @@ def export_case_reproduce_script(
         return Response(
             content=script,
             media_type="text/x-shellscript; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{case_name}_reproduce.sh"'
-            },
+            headers={"Content-Disposition": f'attachment; filename="{case_name}_reproduce.sh"'},
         )
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.get("/api/cases/{case_name}/audit/{audit_id}")
+def citation(case_name: str, audit_id: int, store: CaseStore = Depends(get_store)):
+    try:
+        return audit_detail(store, case_name, audit_id)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/audit/{audit_id}/reproduce")
+def reproduce_citation(case_name: str, audit_id: int, store: CaseStore = Depends(get_store)):
+    try:
+        return reproduce(store, case_name, audit_id)
     except Exception as exc:
         raise _handle_error(exc) from exc

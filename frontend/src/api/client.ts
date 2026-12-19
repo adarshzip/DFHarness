@@ -1,3 +1,4 @@
+import { initialLimits } from "./types";
 import type {
   AuditEntry,
   CaseInfo,
@@ -44,7 +45,10 @@ export async function listCases(): Promise<CaseInfo[]> {
   return data.cases;
 }
 
-export async function runIntake(imagePath: string, caseName?: string): Promise<Record<string, unknown>> {
+export async function runIntake(
+  imagePath: string,
+  caseName?: string,
+): Promise<Record<string, unknown>> {
   return requestJson<Record<string, unknown>>("/cases/intake", {
     method: "POST",
     body: JSON.stringify({ image_path: imagePath, case_name: caseName || null }),
@@ -69,7 +73,7 @@ export async function getProviderStatus(): Promise<ProviderStatus> {
 export async function fetchProviderModels(
   provider: string,
   apiKey: string,
-  baseUrl: string
+  baseUrl: string,
 ): Promise<string[]> {
   const data = await requestJson<{ provider: string; models: string[] }>("/config/models", {
     method: "POST",
@@ -102,17 +106,17 @@ export async function getCaseSummary(caseName: string): Promise<CaseSummary> {
 export async function getAuditLog(
   caseName: string,
   limit = 200,
-  offset = 0
+  offset = 0,
 ): Promise<AuditEntry[]> {
   const data = await requestJson<{ entries: AuditEntry[] }>(
-    `/cases/${encodeURIComponent(caseName)}/audit?limit=${limit}&offset=${offset}`
+    `/cases/${encodeURIComponent(caseName)}/audit?limit=${limit}&offset=${offset}`,
   );
   return data.entries;
 }
 
 export async function listExtractedFiles(caseName: string): Promise<ExtractedFile[]> {
   const data = await requestJson<{ files: ExtractedFile[] }>(
-    `/cases/${encodeURIComponent(caseName)}/extracted`
+    `/cases/${encodeURIComponent(caseName)}/extracted`,
   );
   return data.files;
 }
@@ -122,7 +126,7 @@ export async function inspectExtractedFile(
   extractedFileId: number,
   mode: InspectMode = "text",
   offset = 0,
-  length = 4096
+  length = 4096,
 ): Promise<InspectResult> {
   const params = new URLSearchParams({
     mode,
@@ -130,13 +134,13 @@ export async function inspectExtractedFile(
     length: String(length),
   });
   return requestJson<InspectResult>(
-    `/cases/${encodeURIComponent(caseName)}/extracted/${extractedFileId}/inspect?${params.toString()}`
+    `/cases/${encodeURIComponent(caseName)}/extracted/${extractedFileId}/inspect?${params.toString()}`,
   );
 }
 
 export async function listFindings(caseName: string): Promise<Finding[]> {
   const data = await requestJson<{ findings: Finding[] }>(
-    `/cases/${encodeURIComponent(caseName)}/findings`
+    `/cases/${encodeURIComponent(caseName)}/findings`,
   );
   return data.findings;
 }
@@ -144,21 +148,19 @@ export async function listFindings(caseName: string): Promise<Finding[]> {
 export async function updateFindingStatus(
   caseName: string,
   findingId: number,
-  status: FindingStatus
+  status: FindingStatus,
+  note = "",
 ): Promise<Finding> {
-  return requestJson<Finding>(
-    `/cases/${encodeURIComponent(caseName)}/findings/${findingId}`,
-    {
-      method: "PATCH",
-      body: JSON.stringify({ status }),
-    }
-  );
+  return requestJson<Finding>(`/cases/${encodeURIComponent(caseName)}/findings/${findingId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status, note }),
+  });
 }
 
 export async function queryArtifacts(
   caseName: string,
   sql: string,
-  limit = 100
+  limit = 100,
 ): Promise<QueryResult> {
   return requestJson<QueryResult>(`/cases/${encodeURIComponent(caseName)}/query`, {
     method: "POST",
@@ -169,66 +171,65 @@ export async function queryArtifacts(
 export async function listPartitionDir(
   caseName: string,
   partitionId: number,
-  inode?: string
+  inode?: string,
 ): Promise<ListDirResult> {
   const query = inode ? `?inode=${encodeURIComponent(inode)}` : "";
   return requestJson<ListDirResult>(
-    `/cases/${encodeURIComponent(caseName)}/partitions/${partitionId}/dir${query}`
+    `/cases/${encodeURIComponent(caseName)}/partitions/${partitionId}/dir${query}`,
   );
 }
 
 export async function getInodeMetadata(
   caseName: string,
   partitionId: number,
-  inode: string
+  inode: string,
 ): Promise<IstatResult> {
   return requestJson<IstatResult>(
-    `/cases/${encodeURIComponent(caseName)}/partitions/${partitionId}/inode/${encodeURIComponent(inode)}`
+    `/cases/${encodeURIComponent(caseName)}/partitions/${partitionId}/inode/${encodeURIComponent(inode)}`,
   );
 }
 
 export async function listMessages(caseName: string): Promise<ChatMessage[]> {
   const data = await requestJson<{ messages: ChatMessage[] }>(
-    `/cases/${encodeURIComponent(caseName)}/messages`
+    `/cases/${encodeURIComponent(caseName)}/messages`,
   );
   return data.messages;
 }
 
 export async function clearMessages(caseName: string): Promise<{ deleted: number }> {
-  return requestJson<{ deleted: number }>(
-    `/cases/${encodeURIComponent(caseName)}/messages`,
-    { method: "DELETE" }
-  );
+  return requestJson<{ deleted: number }>(`/cases/${encodeURIComponent(caseName)}/messages`, {
+    method: "DELETE",
+  });
 }
 
 export async function stopAgentRun(
   caseName: string,
-  runId: string
+  runId: string,
 ): Promise<{ status: string; run_id: string }> {
   return requestJson<{ status: string; run_id: string }>(
     `/cases/${encodeURIComponent(caseName)}/chat/runs/${encodeURIComponent(runId)}/stop`,
-    { method: "POST" }
+    { method: "POST" },
   );
 }
 
 export async function steerAgentRun(
   caseName: string,
   runId: string,
-  instruction: string
+  instruction: string,
 ): Promise<{ status: string; run_id: string }> {
   return requestJson<{ status: string; run_id: string }>(
     `/cases/${encodeURIComponent(caseName)}/chat/runs/${encodeURIComponent(runId)}/steer`,
     {
       method: "POST",
       body: JSON.stringify({ instruction }),
-    }
+    },
   );
 }
 
 export function getExportUrl(
   caseName: string,
   format: "markdown" | "json" | "reproduce",
-  includeUnverified: boolean
+  includeUnverified: boolean,
 ): string {
   return `${API_BASE}/cases/${encodeURIComponent(caseName)}/export/${format}?include_unverified=${String(includeUnverified)}`;
 }
@@ -237,17 +238,22 @@ export async function streamChat(
   caseName: string,
   message: string,
   modelConfig: ModelConfig,
-  onEvent: (event: StreamEvent) => void
+  onEvent: (event: StreamEvent) => void,
+  resumeId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const resp = await fetch(`${API_BASE}/cases/${encodeURIComponent(caseName)}/chat/stream`, {
     method: "POST",
+    signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       message,
+      limits: modelConfig.limits ?? (resumeId ? undefined : initialLimits(modelConfig.provider)),
+      resume_id: resumeId,
       provider: modelConfig.provider,
       model: modelConfig.model,
       api_key: modelConfig.apiKey || null,
-      base_url: modelConfig.baseUrl || null,
+      base_url: modelConfig.provider === "openai_compatible" ? modelConfig.baseUrl || null : null,
       max_steps: modelConfig.maxSteps ?? 50,
       thinking_level: modelConfig.thinkingLevel ?? "default",
     }),
@@ -288,4 +294,8 @@ export async function streamChat(
       }
     }
   }
+}
+
+export function caseRequest<T>(caseName: string, path: string, method = "GET") {
+  return requestJson<T>(`/cases/${encodeURIComponent(caseName)}/${path}`, { method });
 }

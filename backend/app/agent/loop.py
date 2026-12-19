@@ -1,220 +1,253 @@
-"""Bounded forensic agent loop with live event streaming, stop, and steering."""
+"""Bounded, resumable turns. Only model requests can be retried automatically."""
 
-from __future__ import annotations
-
+import hashlib
 import json
 import time
-from collections.abc import Generator
-from typing import Any
+import uuid
+from dataclasses import asdict
 
+from app.agent.journal import Journal
+from app.agent.limits import Limits, Pause, complete
 from app.agent.prompt import FORENSIC_SYSTEM_PROMPT
-from app.agent.providers import LLMProvider
 from app.agent.runs import RunControl
 from app.agent.tools import AGENT_TOOLS, AgentToolkit
-from app.case_store import CaseStore
-from app.worker_bridge import WorkerBridge
+
+
+def _prepare(journal, control, message, max_steps, config, resume_id):
+    case = journal.store.get_case_summary(journal.case)["case"]
+    identity = dict(
+        case_id=case["id"],
+        image=case["image_sha256"],
+        status=case["status"],
+        provider=config.get("provider", "local"),
+        model=config.get("model", ""),
+        thinking_level=config.get("thinking_level", "default"),
+        endpoint=hashlib.sha256((config.get("base_url") or "").encode()).hexdigest(),
+    )
+    state, _ = journal.read()
+    if resume_id:
+        if not state or state["id"] != resume_id:
+            raise ValueError("Checkpoint no longer exists")
+        if any(state[k] != v for k, v in identity.items()):
+            raise ValueError("Case, image metadata, provider, endpoint or model settings changed")
+        if state["inflight"]:
+            raise ValueError(
+                "Tool outcome uncertain. Review the audit log and end this run before continuing."
+            )
+        state["reason"] = ""
+        journal.save(state, "resumed")
+    else:
+        if state:
+            raise ValueError("Resume or end the current investigation first")
+        if not message.strip():
+            raise ValueError("Enter an investigation request")
+        history = [
+            dict(role=m["role"], content=m["content"])
+            for m in journal.store.list_messages(journal.case)
+            if m["role"] in ("user", "assistant")
+        ]
+        state = dict(
+            **identity,
+            id=control.run_id,
+            message=message,
+            step=1,
+            max_steps=max_steps,
+            requests=0,
+            input=0,
+            output=0,
+            trace=[],
+            pending=None,
+            images=[],
+            inflight=None,
+            reason="",
+            conversation=history + [dict(role="user", content=message)],
+        )
+        journal.start(state)
+    control.persist_steering = lambda text: journal.queue(state["id"], text)
+    for instruction in control.drain_steering():
+        control.persist_steering(instruction)
+    return state
+
+
+def _tool(state, toolkit, journal, control):
+    batch = state["pending"]
+    index = batch["index"]
+    call = batch["tool_calls"][index]
+    step = state["step"]
+    fields = dict(step=step, id=call["id"], name=call["name"])
+    yield dict(type="tool_call", **fields, arguments=call["arguments"])
+    if control.interrupted():
+        return
+    # Never create an identical finding twice in one investigation, even if
+    # the model emits the same call under a new provider-generated ID.
+    existing = next(
+        (
+            t
+            for t in state["trace"]
+            if call["name"] == "create_finding"
+            and t["name"] == call["name"]
+            and t["arguments"] == call["arguments"]
+            and "id" in t["result"]
+        ),
+        None,
+    )
+    state["inflight"] = call["name"]
+    journal.save(state)
+    start = time.monotonic()
+    try:
+        if existing:
+            result = {**existing["result"], "reused": True}
+        else:
+            result = toolkit.execute(call["name"], call["arguments"])
+    except Exception as exc:
+        result = {"error": str(exc)}
+    duration = int((time.monotonic() - start) * 1000)
+    audit_id = result.get("audit_id") if isinstance(result, dict) else None
+    if isinstance(result, dict) and result.get("image_base64"):
+        data = result.pop("image_base64")
+        mime = result.get("mime_type") or "image/jpeg"
+        result["image_attached"] = True
+        state["images"].append(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Visual evidence for extracted_file_id={result.get('extracted_file_id')} "
+                        f"({result.get('original_path')}, audit_id={audit_id}):",
+                    },
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}},
+                ],
+            }
+        )
+    entry = dict(**fields, audit_id=audit_id, result=result, duration_ms=duration)
+    trace = dict(**entry, arguments=call["arguments"])
+    if index == 0:
+        trace.update(step_reasoning=batch["reasoning"], step_rationale=batch["content"])
+    state["trace"].append(trace)
+    state["conversation"].append(
+        dict(
+            role="tool",
+            tool_call_id=call["id"],
+            name=call["name"],
+            content=json.dumps(result, default=str),
+        )
+    )
+    batch["index"] += 1
+    if batch["index"] == len(batch["tool_calls"]):
+        state["conversation"].extend(state["images"])
+        state["images"] = []
+        state["pending"] = None
+        state["step"] += 1
+    state["inflight"] = None
+    journal.save(state, result=result if audit_id else None)
+    yield dict(type="tool_result", **entry)
 
 
 def run_agent_turn(
-    case_name: str,
-    user_message: str,
-    provider: LLMProvider,
-    store: CaseStore,
-    bridge: WorkerBridge,
-    max_steps: int = 50,
-    control: RunControl | None = None,
-) -> Generator[dict[str, Any], None, dict[str, Any]]:
-    """Run one user turn through the tool-calling loop, yielding progress events."""
-    prior_messages = store.list_messages(case_name)
-
-    conversation: list[dict[str, Any]] = [
-        {"role": m["role"], "content": m["content"]}
-        for m in prior_messages
-        if m["role"] in {"user", "assistant"}
-    ]
-    conversation.append({"role": "user", "content": user_message})
-
+    case_name,
+    user_message,
+    provider,
+    store,
+    bridge,
+    max_steps=50,
+    control=None,
+    config=None,
+    resume_id=None,
+    limits=None,
+):
+    stream = control is not None
+    control = control or RunControl(str(uuid.uuid4()), case_name)
+    journal = Journal(store, case_name)
+    state = _prepare(journal, control, user_message, max_steps, config or {}, resume_id)
+    if limits is None:
+        limits = Limits(**state.get("limits", {}))
+    state["limits"] = limits.model_dump()
+    journal.save(state)
+    max_steps = state["max_steps"]
     toolkit = AgentToolkit(case_name=case_name, store=store, bridge=bridge)
-    recorded_tool_trace: list[dict[str, Any]] = []
-    reasoning_trace: list[dict[str, Any]] = []
-    final_content = ""
-    steps_taken = 0
-    user_persisted = False
-    stopped = False
-
-    if control is not None:
-        yield {"type": "run_started", "run_id": control.run_id}
-
-    for step in range(1, max_steps + 1):
-        if control is not None and control.is_stopped():
-            stopped = True
-            break
-
-        if control is not None and step > 1:
-            for instr in control.drain_steering():
-                steered_text = f"[Analyst steering]: {instr}"
-                conversation.append({"role": "user", "content": steered_text})
-                if not user_persisted:
-                    store.append_message(case_name, role="user", content=user_message)
-                    user_persisted = True
-                store.append_message(case_name, role="user", content=steered_text)
-                yield {"type": "steering_applied", "step": step, "content": instr}
-
-        steps_taken = step
-        yield {"type": "step_start", "step": step, "max_steps": max_steps}
-        response = provider.complete(FORENSIC_SYSTEM_PROMPT, conversation, AGENT_TOOLS)
-        if not user_persisted:
-            store.append_message(case_name, role="user", content=user_message)
-            user_persisted = True
-
-        if response.usage:
-            yield {"type": "usage", "step": step, "usage": response.usage}
-        if response.reasoning:
-            reasoning_trace.append({"step": step, "content": response.reasoning})
-            yield {"type": "reasoning", "step": step, "content": response.reasoning}
-
-        if not response.tool_calls:
-            final_content = response.content
-            break
-
-        if response.content:
-            yield {"type": "rationale", "step": step, "content": response.content}
-
-        assistant_tool_calls = [
-            {
-                "id": tc.id,
-                "name": tc.name,
-                "arguments": tc.arguments,
-                **({"extra_content": tc.extra_content} if tc.extra_content is not None else {}),
-            }
-            for tc in response.tool_calls
-        ]
-        conversation.append(
-            {
-                "role": "assistant",
-                "content": response.content,
-                "tool_calls": assistant_tool_calls,
-                "raw_thinking_blocks": response.raw_thinking_blocks,
-            }
-        )
-
-        pending_image_messages: list[dict[str, Any]] = []
-        for tc_idx, tc in enumerate(response.tool_calls):
-            if control is not None and control.is_stopped():
-                stopped = True
+    reasoning_trace = []
+    if stream:
+        yield dict(type="run_started", run_id=control.run_id, trace=state["trace"].copy())
+    try:
+        while not control.interrupted():
+            if "final" in state:
+                content = state["final"]
                 break
-
-            yield {
-                "type": "tool_call",
-                "step": step,
-                "id": tc.id,
-                "name": tc.name,
-                "arguments": tc.arguments,
-            }
-            started = time.monotonic()
-            try:
-                result = toolkit.execute(tc.name, tc.arguments)
-            except Exception as exc:
-                result = {"error": str(exc)}
-            duration_ms = int((time.monotonic() - started) * 1000)
-
-            if isinstance(result, dict) and result.get("image_base64"):
-                b64_data = str(result.pop("image_base64"))
-                mime_type = str(result.get("mime_type") or "image/jpeg")
-                result["image_attached"] = True
-                pending_image_messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": (
-                                    f"Visual evidence for extracted_file_id={result.get('extracted_file_id')} "
-                                    f"({result.get('original_path')}, audit_id={result.get('audit_id')}):"
-                                ),
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:{mime_type};base64,{b64_data}"},
-                            },
+            if state["pending"]:
+                yield from _tool(state, toolkit, journal, control)
+                continue
+            step = min(state["step"], max_steps)
+            summary = state["step"] > max_steps
+            yield dict(type="step_start", step=step, max_steps=max_steps)
+            response = yield from complete(
+                provider,
+                FORENSIC_SYSTEM_PROMPT,
+                state["conversation"],
+                [] if summary else AGENT_TOOLS,
+                control,
+                state,
+                journal,
+                limits,
+            )
+            if response is None:
+                break
+            if response.tool_calls and not summary:
+                batch = asdict(response)
+                batch["index"] = 0
+                state["pending"] = batch
+                state["conversation"].append(
+                    dict(
+                        role="assistant",
+                        content=response.content,
+                        tool_calls=[
+                            {k: v for k, v in tc.items() if v is not None}
+                            for tc in batch["tool_calls"]
                         ],
-                    }
+                        raw_thinking_blocks=response.raw_thinking_blocks,
+                    )
                 )
-
-            audit_id = result.get("audit_id") if isinstance(result, dict) else None
-            trace_entry: dict[str, Any] = {
-                "id": tc.id,
-                "step": step,
-                "name": tc.name,
-                "arguments": tc.arguments,
-                "audit_id": audit_id,
-                "duration_ms": duration_ms,
-                "result": result,
-            }
-            if tc_idx == 0:
-                if response.reasoning:
-                    trace_entry["step_reasoning"] = response.reasoning
-                if response.content:
-                    trace_entry["step_rationale"] = response.content
-            recorded_tool_trace.append(trace_entry)
-
-            yield {
-                "type": "tool_result",
-                "step": step,
-                "id": tc.id,
-                "name": tc.name,
-                "audit_id": audit_id,
-                "duration_ms": duration_ms,
-                "result": result,
-            }
-            conversation.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "name": tc.name,
-                    "content": json.dumps(result, default=str),
-                }
+            else:
+                state["final"] = (
+                    response.content
+                    or "The model returned no conclusion. Investigation incomplete."
+                )
+            journal.save(state)
+            yield dict(
+                type="usage",
+                step=step,
+                usage=response.usage or {},
+                cumulative=dict(
+                    requests=state["requests"], tokens=state["input"] + state["output"]
+                ),
             )
+            if response.reasoning:
+                reasoning_trace.append(dict(step=step, content=response.reasoning))
+                yield dict(type="reasoning", step=step, content=response.reasoning)
+            if not state["pending"]:
+                content = state["final"]
+                break
+            if response.content:
+                yield dict(type="rationale", step=step, content=response.content)
+        if control.interrupted() and not control.is_stopped():
+            raise Pause("Paused by analyst")
+    except Pause as exc:
+        state["reason"] = str(exc)
+        journal.save(state, "paused")
+        yield dict(type="paused", detail=str(exc), run_id=state["id"])
+        return dict(steps=state["step"], tool_trace=state["trace"], paused=True)
 
-        if stopped:
-            break
-
-        for img_msg in pending_image_messages:
-            conversation.append(img_msg)
-    else:
-        if control is not None and control.is_stopped():
-            stopped = True
-        else:
-            yield {"type": "step_start", "step": max_steps, "max_steps": max_steps}
-            summary_resp = provider.complete(FORENSIC_SYSTEM_PROMPT, conversation, [])
-            if summary_resp.usage:
-                yield {"type": "usage", "step": max_steps, "usage": summary_resp.usage}
-            if summary_resp.reasoning:
-                reasoning_trace.append({"step": max_steps, "content": summary_resp.reasoning})
-                yield {"type": "reasoning", "step": max_steps, "content": summary_resp.reasoning}
-            final_content = summary_resp.content or (
-                f"Stopped after reaching the {max_steps}-step tool limit."
-            )
-
-    if stopped:
-        final_content = "Investigation stopped by analyst."
-        yield {"type": "stopped", "steps": steps_taken}
-
-    if not user_persisted:
-        store.append_message(case_name, role="user", content=user_message)
-
-    saved = store.append_message(
-        case_name,
-        role="assistant",
-        content=final_content,
-        tool_calls=recorded_tool_trace,
+    steps = min(state["step"], max_steps)
+    if control.is_stopped():
+        content = "Investigation stopped by analyst."
+        yield dict(type="stopped", steps=steps)
+    saved = journal.finish(state, content, "stopped" if control.is_stopped() else "completed")
+    yield dict(type="assistant_message", content=saved["content"], message_id=saved["id"])
+    yield dict(type="done", steps=steps)
+    return dict(
+        message=saved,
+        tool_trace=state["trace"],
+        reasoning_trace=reasoning_trace,
+        steps=steps,
+        stopped=control.is_stopped(),
     )
-    yield {"type": "assistant_message", "content": final_content, "message_id": saved["id"]}
-    yield {"type": "done", "steps": steps_taken}
-    return {
-        "message": saved,
-        "tool_trace": recorded_tool_trace,
-        "reasoning_trace": reasoning_trace,
-        "steps": steps_taken,
-        "stopped": stopped,
-    }

@@ -21,8 +21,7 @@ export function FindingsBoard({
   const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const visible =
-    filter === "all" ? findings : findings.filter((item) => item.status === filter);
+  const visible = filter === "all" ? findings : findings.filter((item) => item.status === filter);
 
   async function handleStatusChange(findingId: number, status: FindingStatus) {
     setBusyId(findingId);
@@ -125,6 +124,12 @@ export function FindingsBoard({
                 <span className={`badge badge-${finding.status}`}>{finding.status}</span>
               </div>
               <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => onSelectAuditId(finding.audit_ids[0])}
+                >
+                  Review evidence
+                </button>
                 {finding.status !== "verified" && (
                   <button
                     type="button"
@@ -176,7 +181,15 @@ export function FindingsBoard({
               </div>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <span className="muted" style={{ fontSize: 11 }}>
                   Audit Citations:

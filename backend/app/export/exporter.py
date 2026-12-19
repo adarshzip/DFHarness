@@ -72,6 +72,7 @@ def build_export_bundle(
         "include_unverified": include_unverified,
         "case": summary["case"],
         "partitions": summary["partitions"],
+        "coverage": summary["coverage"],
         "artifact_tables": summary["artifact_tables"],
         "findings": enriched_findings,
         "extracted_files": extracted_files,
@@ -125,6 +126,15 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
         for tbl, count in tables.items():
             lines.append(f"| `{tbl}` | {count} |")
 
+    report = bundle["coverage"]
+    lines.extend(["", "## Artifact coverage",
+                  "Query references indicate activity only. Missing indexes do not establish absence.",
+                  "", "| Source | Rows | Latest tracked query |", "| --- | ---: | --- |"])
+    for source in report["sources"]:
+        rows = source["rows"] if source["rows"] is not None else "Not indexed"
+        ref = source["last_query"]
+        lines.append(f"| {source['table']} | {rows} | {ref or 'Untracked'} |")
+    lines.append(f"\nIntake commands with nonzero exit status: {len(report['intake_errors'])}")
     lines.extend(["", "## Findings"])
     if not findings:
         scope_note = "verified or unverified" if bundle["include_unverified"] else "verified"

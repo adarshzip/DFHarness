@@ -23,6 +23,10 @@ export interface Partition {
 export interface CaseSummary {
   case: CaseInfo;
   partitions: Partition[];
+  coverage: {
+    sources: { table: string; rows: number | null; last_query: number | null }[];
+    intake_errors: number[];
+  };
   artifact_tables: Record<string, number>;
   extracted_files_count: number;
   audit_log_count: number;
@@ -82,6 +86,7 @@ export interface Finding {
   status: FindingStatus;
   artifact_ref: Record<string, unknown>;
   audit_ids: number[];
+  reviews: { timestamp_utc: string; status: string; note: string }[];
   created_by: string;
   updated_at_utc: string;
 }
@@ -137,13 +142,22 @@ export interface ChatMessage {
 }
 
 export type StreamEvent =
-  | { type: "run_started"; run_id: string }
+  | { type: "request_ready" }
+  | { type: "waiting"; seconds: number; reason: string }
+  | { type: "paused"; detail: string; run_id: string }
+  | { type: "run_started"; run_id: string; trace: ToolTraceEntry[] }
   | { type: "step_start"; step: number; max_steps: number }
-  | { type: "usage"; step: number; usage: { input_tokens: number; output_tokens: number } }
+  | { type: "usage"; step: number; cumulative: { tokens: number; requests: number } }
   | { type: "reasoning"; step: number; content: string }
   | { type: "rationale"; step: number; content: string }
   | { type: "steering_applied"; step: number; content: string }
-  | { type: "tool_call"; step?: number; id: string; name: string; arguments: Record<string, unknown> }
+  | {
+      type: "tool_call";
+      step?: number;
+      id: string;
+      name: string;
+      arguments: Record<string, unknown>;
+    }
   | {
       type: "tool_result";
       step?: number;
@@ -181,6 +195,7 @@ export interface ModelConfig {
   model: string;
   apiKey: string;
   baseUrl: string;
+  limits?: typeof defaultLimits;
   maxSteps?: number;
   thinkingLevel?: ThinkingLevel;
 }
@@ -215,4 +230,42 @@ export interface IntakeJob {
   logs: string[];
   result: Record<string, unknown> | null;
   error: string | null;
+}
+
+export const defaultLimits = {
+  rpm: 0,
+  tpm: 0,
+  daily: 0,
+  utilization: 80,
+  requests: 0,
+  tokens: 0,
+  retries: 5,
+  wait_seconds: 300,
+};
+export function initialLimits(provider: ProviderName) {
+  return { ...defaultLimits, rpm: provider === "gemini" ? 10 : 0 };
+}
+export interface Checkpoint {
+  id: string;
+  active: boolean;
+  provider: string;
+  model: string;
+  thinking_level: string;
+  step: number;
+  max_steps: number;
+  message: string;
+  reason: string;
+  inflight: string | null;
+  pending: string[];
+  completed: number;
+  input: number;
+  output: number;
+  requests: number;
+}
+export interface Citation {
+  hash_matches: boolean | null;
+  entry: AuditEntry;
+  file_id: number | null;
+  result: unknown;
+  replayable: boolean;
 }

@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { RefreshCw } from "lucide-react";
 import { fetchProviderModels } from "../api/client";
 import {
+  initialLimits,
   THINKING_LEVEL_OPTIONS,
   type ModelConfig,
   type ProviderName,
@@ -17,12 +18,7 @@ interface ModelSettingsModalProps {
 }
 
 const MODEL_PRESETS: Record<ProviderName, string[]> = {
-  gemini: [
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-3-flash-preview",
-  ],
+  gemini: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-3-flash-preview"],
   openai: ["gpt-4o", "gpt-4o-mini", "o3-mini"],
   anthropic: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-3-5-haiku-latest"],
   openai_compatible: ["qwen2.5-coder", "llama3.3"],
@@ -40,16 +36,17 @@ export function ModelSettingsModal({
   const [fetchedModels, setFetchedModels] = useState<string[] | null>(null);
   const initialOptions = MODEL_PRESETS[config.provider];
   const [selectedPreset, setSelectedPreset] = useState<string>(
-    initialOptions.includes(config.model) ? config.model : CUSTOM_OPTION
+    initialOptions.includes(config.model) ? config.model : CUSTOM_OPTION,
   );
   const [customModel, setCustomModel] = useState<string>(
-    initialOptions.includes(config.model) ? "" : config.model
+    initialOptions.includes(config.model) ? "" : config.model,
   );
   const [apiKey, setApiKey] = useState(config.apiKey);
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
+  const [limits, setLimits] = useState(config.limits ?? initialLimits(config.provider));
   const [maxSteps, setMaxSteps] = useState<number>(config.maxSteps ?? 50);
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(
-    config.thinkingLevel ?? "default"
+    config.thinkingLevel ?? "default",
   );
   const [fetching, setFetching] = useState(false);
   const [fetchInfo, setFetchInfo] = useState<string | null>(null);
@@ -59,6 +56,9 @@ export function ModelSettingsModal({
 
   function handleProviderChange(nextProvider: ProviderName) {
     setProvider(nextProvider);
+    setLimits(initialLimits(nextProvider));
+    setApiKey("");
+    setBaseUrl("");
     setFetchedModels(null);
     setFetchInfo(null);
     setFetchError(null);
@@ -77,8 +77,7 @@ export function ModelSettingsModal({
         return;
       }
       setFetchedModels(models);
-      const currentModel =
-        selectedPreset === CUSTOM_OPTION ? customModel.trim() : selectedPreset;
+      const currentModel = selectedPreset === CUSTOM_OPTION ? customModel.trim() : selectedPreset;
       if (currentModel && models.includes(currentModel)) {
         setSelectedPreset(currentModel);
       } else {
@@ -95,15 +94,14 @@ export function ModelSettingsModal({
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const resolvedModel =
-      selectedPreset === CUSTOM_OPTION
-        ? customModel.trim() || activeOptions[0]
-        : selectedPreset;
+      selectedPreset === CUSTOM_OPTION ? customModel.trim() || activeOptions[0] : selectedPreset;
     onSave({
       provider,
       model: resolvedModel,
       apiKey: apiKey.trim(),
       baseUrl: baseUrl.trim(),
       maxSteps,
+      limits,
       thinkingLevel,
     });
     onClose();
@@ -252,6 +250,48 @@ export function ModelSettingsModal({
               <option value={200}>200 steps</option>
             </select>
           </div>
+          <details className="limits">
+            <summary>Rate limits &amp; investigation budgets</summary>
+            <p className="muted">
+              Set quotas to match your provider. The Gemini starting value is a local estimate. Zero
+              disables a quota or run budget. Token counts are estimates. Retries count as requests.
+            </p>
+            <div className="split-grid">
+              {Object.entries({
+                rpm: "Requests / minute",
+                tpm: "Input tokens / minute",
+                daily: "Requests / 24 hours",
+                utilization: "Quota target (%)",
+                requests: "Requests / run",
+                tokens: "Tokens / run",
+                retries: "Retries per request",
+                wait_seconds: "Max wait (seconds)",
+              }).map(([field, label]) => {
+                const key = field as keyof typeof limits;
+                return (
+                  <label className="form-field" key={key}>
+                    {label}
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={key === "utilization" ? 1 : 0}
+                      max={
+                        key === "utilization"
+                          ? 100
+                          : key === "retries"
+                            ? 10
+                            : key === "wait_seconds"
+                              ? 3600
+                              : undefined
+                      }
+                      value={limits[key]}
+                      onChange={(e) => setLimits({ ...limits, [key]: Number(e.target.value) })}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </details>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="btn" onClick={onClose}>
               Cancel

@@ -1261,3 +1261,316 @@ def test_hash_directory_inspect_archive_and_avif_category(seeded_env: Path) -> N
     cat_res = toolkit.execute("find_files_by_category", {"category": "images"})
     assert cat_res["total_files"] == 1
     assert ".avif" in cat_res["extensions"]
+
+
+
+class QuotaError(Exception):
+    status_code = 429
+
+
+def test_checkpoint_budget_resume_no_duplicate_findings(seeded_env: Path):
+    from app.agent.journal import Journal
+
+    client = TestClient(app)
+    url = "/api/cases/demo_case/chat"
+    provider = MockProvider(
+        [
+            LLMResponse(
+                content="",
+                raw_thinking_blocks=[{"signature": "test"}],
+                tool_calls=[
+                    ToolCall(
+                        "a",
+                        "create_finding",
+                        dict(
+                            title="One",
+                            observation="row",
+                            assessment="test",
+                            artifact_ref={},
+                            audit_ids=[1],
+                        ),
+                        extra_content={"google": {"thought_signature": "abc"}},
+                    )
+                ],
+            ),
+            LLMResponse(content="done"),
+        ]
+    )
+    app.state.provider_factory = lambda req: provider
+    req = dict(message="triage", api_key="never-save", limits={"requests": 1})
+    assert client.post(url, json=req).json()["paused"]
+    cp = client.get(url + "/checkpoint").json()
+    assert cp["completed"] == cp["requests"] == 1 and not cp["active"]
+    state, _ = Journal(CaseStore(), "demo_case").read()
+    assert "never-save" not in json.dumps(state)
+    assert state["conversation"][1]["raw_thinking_blocks"][0]["signature"] == "test"
+    assert client.delete("/api/cases/demo_case/messages").status_code == 400
+    assert client.post(url, json=req).status_code == 400
+    assert client.post(url, json=dict(resume_id=cp["id"], model="new")).status_code == 400
+    assert client.post(url, json=dict(resume_id=cp["id"])).json()["paused"]
+    assert len(provider.recorded_calls) == 1
+    response = client.post(url, json=dict(resume_id=cp["id"], limits={"requests": 2})).json()
+    assert response["message"]["content"] == "done"
+    assert len(CaseStore().list_findings("demo_case")) == 1
+    assert len(CaseStore().list_messages("demo_case")) == 2
+    assert client.get(url + "/checkpoint").json() is None
+    assert client.post(url, json=dict(resume_id=cp["id"])).status_code == 400
+
+
+def test_disconnect_mid_batch_and_resume(seeded_env: Path):
+    from app.agent.loop import run_agent_turn
+    from app.agent.runs import RunControl
+    from app.agent.journal import Journal
+
+    control = RunControl("id", "demo_case")
+    store = CaseStore()
+    journal = Journal(store, "demo_case")
+    provider = MockProvider(
+        [
+            LLMResponse(
+                "",
+                tool_calls=[
+                    ToolCall("a", "query_artifacts", {"sql": "select * from prefetch_entries"}),
+                    ToolCall("b", "query_artifacts", {"sql": "select 2"}),
+                ],
+            )
+        ]
+    )
+    gen = run_agent_turn("demo_case", "check", provider, store, FakeBridge(), control=control)
+    for e in gen:
+        if e["type"] == "tool_result":
+            control.add_steering("Focus on this row")
+            gen.close()
+            break
+    assert journal.info()["pending"] == ["Focus on this row"]
+    events = list(
+        run_agent_turn(
+            "demo_case",
+            "",
+            provider,
+            CaseStore(),
+            FakeBridge(),
+            control=RunControl("id", "demo_case"),
+            resume_id="id",
+        )
+    )
+    assert [e["id"] for e in events if e["type"] == "tool_call"] == ["b"]
+    assert len(store.get_audit_log("demo_case")) == 3
+    assert "Focus on this row" in provider.recorded_calls[-1]["messages"][-1]["content"]
+
+
+def test_uncertain_execution_blocks_replay(seeded_env: Path):
+    from app.agent.journal import Journal
+    from app.agent.loop import run_agent_turn
+    from app.agent.runs import RunControl
+
+    journal = Journal(CaseStore(), "demo_case")
+    gen = run_agent_turn(
+        "demo_case",
+        "check",
+        MockProvider([]),
+        CaseStore(),
+        FakeBridge(),
+        control=RunControl("test", "demo_case"),
+    )
+    next(gen)
+    gen.close()
+    state, _ = journal.read()
+    state["inflight"] = "extract_file"
+    journal.save(state)
+    with pytest.raises(ValueError, match="uncertain"):
+        list(
+            run_agent_turn(
+                "demo_case", "", MockProvider([]), CaseStore(), FakeBridge(), resume_id="test"
+            )
+        )
+    client = TestClient(app)
+    assert client.post("/api/cases/demo_case/chat/runs/test/end").status_code == 200
+    assert "uncertain" in CaseStore().list_messages("demo_case")[-1]["content"]
+
+
+def test_retry_after_and_stop_while_waiting(seeded_env: Path, monkeypatch):
+    from types import SimpleNamespace
+    from app.agent.limits import POOLS, Pool
+    from app.agent.loop import run_agent_turn
+    from app.agent.runs import RunControl
+
+    monkeypatch.setitem(POOLS, "local", Pool())
+
+    class Fail:
+        def complete(self, *args):
+            err = QuotaError("temporary")
+            err.response = SimpleNamespace(headers={"retry-after": "45"})
+            raise RuntimeError("provider failed") from err
+
+    control = RunControl("id", "demo_case")
+    gen = run_agent_turn("demo_case", "test", Fail(), CaseStore(), FakeBridge(), control=control)
+    events = []
+    for ev in gen:
+        events.append(ev["type"])
+        if ev["type"] == "waiting":
+            assert ev["seconds"] == 45
+            control.request_stop()
+    assert "stopped" in events and events[-1] == "done"
+
+
+def test_transient_retries_only_model_and_honors_steering(seeded_env: Path, monkeypatch):
+    from app.agent.limits import POOLS, Pool
+    from app.agent.loop import run_agent_turn
+    from app.agent.runs import RunControl
+
+    pool = Pool()
+    monkeypatch.setitem(POOLS, "local", pool)
+    control = RunControl("id", "demo_case")
+
+    def wait(seconds):
+        pool.cooldown = 0
+        control.add_steering("use UTC")
+
+    monkeypatch.setattr(control, "wait", wait)
+
+    class FailOnce(MockProvider):
+        calls = 0
+
+        def complete(self, *args):
+            self.calls += 1
+            if self.calls == 2:
+                raise QuotaError("Rate exceeded. Check plan and billing details.")
+            return super().complete(*args)
+
+    provider = FailOnce(
+        [
+            LLMResponse("", tool_calls=[ToolCall("t", "query_artifacts", {"sql": "select 1"})]),
+            LLMResponse("ok"),
+        ]
+    )
+    events = list(
+        run_agent_turn("demo_case", "check", provider, CaseStore(), FakeBridge(), control=control)
+    )
+    assert provider.calls == 3
+    assert "use UTC" in provider.recorded_calls[-1]["messages"][-1]["content"]
+    assert len([e for e in events if e["type"] == "tool_result"]) == 1
+    assert len(pool.calls) == 3
+
+
+def test_quota_classification_and_windows(monkeypatch):
+    from app.agent.limits import Limits, Pause, Pool, retry_delay
+
+    with pytest.raises(Pause, match="Daily"):
+        retry_delay(QuotaError("GenerateRequestsPerDayPerProject"), 0)
+    assert retry_delay(QuotaError("Please retry in 29.5s"), 0)[0] >= 29.5
+    with pytest.raises(Pause, match="Provider request failed"):
+        retry_delay(ValueError("bad request"), 0)
+    pool = Pool()
+    monkeypatch.setattr(time, "monotonic", lambda: 100)
+    pool.calls.extend([(0, 500), (50, 300), (90, 100)])
+    assert pool.delay(Limits(rpm=3), 10) == 10
+    assert pool.delay(Limits(tpm=500), 350) == 50
+    with pytest.raises(Pause, match="24-hour"):
+        pool.delay(Limits(daily=3), 1)
+    with pytest.raises(Pause, match="input token"):
+        pool.delay(Limits(tpm=20), 99)
+
+
+def test_review_snapshot_coverage_and_history(seeded_env: Path):
+    store = CaseStore()
+    client = TestClient(app)
+    root = "/api/cases/demo_case"
+    result = store.query_artifacts("demo_case", "SELECT * FROM prefetch_entries")
+    aid = result["audit_id"]
+    url = root + f"/audit/{aid}"
+    assert client.get(url).json()["result"]["rows"] == result["rows"]
+    assert client.post(root + "/audit/1/reproduce").status_code == 400
+    assert client.get(root + "/audit/90000").status_code == 404
+    assert client.post(url + "/reproduce").json()["matches"]
+    report = store.get_case_summary("demo_case")["coverage"]
+    source = next(s for s in report["sources"] if s["table"] == "prefetch_entries")
+    assert source == dict(table="prefetch_entries", rows=1, last_query=aid + 1)
+    f = store.create_finding("demo_case", "Finding", "Observed", "Possible", {}, [aid])
+    store.update_finding_status("demo_case", f["id"], "verified", "Checked exact record")
+    assert store.list_findings("demo_case")[0]["reviews"][0]["note"] == "Checked exact record"
+    store.clear_messages("demo_case")
+    assert client.get(url).json()["result"]["rows"] == result["rows"]
+    assert client.get(root + "/export/json").json()["coverage"] == report
+
+
+def test_repeated_finding_and_terminal_steering(seeded_env: Path):
+    from app.agent.loop import run_agent_turn
+    from app.agent.runs import RunControl
+
+    control = RunControl("id", "demo_case")
+    args = dict(title="One", observation="row", assessment="test", artifact_ref={}, audit_ids=[1])
+    provider = MockProvider(
+        [
+            LLMResponse("", tool_calls=[ToolCall(t, "create_finding", args) for t in ("a", "b")]),
+            LLMResponse("done"),
+        ]
+    )
+    gen = run_agent_turn("demo_case", "check", provider, CaseStore(), FakeBridge(), control=control)
+    for event in gen:
+        if event["type"] == "usage" and event["step"] == 2:
+            control.add_steering("late")
+    assert len(CaseStore().list_findings("demo_case")) == 1
+    assert "Steering not applied" in CaseStore().list_messages("demo_case")[-1]["content"]
+
+
+def test_compatibility_retry_respects_budget(seeded_env: Path):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs)
+        error = RuntimeError("extra_body")
+        error.status_code = 400
+        raise error
+
+    provider = OpenAIProvider(api_key="dummy", model="mock", enable_gemini_thoughts=True)
+    provider.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fail))
+    )
+    app.state.provider_factory = lambda _: provider
+    req = dict(message="test", limits={"requests": 1})
+    response = TestClient(app).post("/api/cases/demo_case/chat", json=req)
+    assert response.json()["paused"]
+    assert len(calls) == 1
+
+
+def test_retry_exhaustion_pauses_and_resumes(seeded_env: Path, monkeypatch):
+    from app.agent.limits import POOLS, Pool
+
+    pool = Pool()
+    monkeypatch.setitem(POOLS, "openai", pool)
+
+    class Outage:
+        def complete(self, *args):
+            raise QuotaError("too many requests")
+
+    app.state.provider_factory = lambda _: Outage()
+    client = TestClient(app)
+    root = "/api/cases/demo_case/chat"
+    stream = client.post(root + "/stream", json={"message": "check", "limits": {"retries": 0}})
+    assert '"type": "paused"' in stream.text and '"type": "done"' not in stream.text
+    cp = client.get(root + "/checkpoint").json()
+    assert "429" in cp["reason"] and cp["requests"] == 1
+    pool.cooldown = 0
+    app.state.provider_factory = lambda _: MockProvider([LLMResponse("recovered")])
+    resumed = client.post(root + "/stream", json={"resume_id": cp["id"]})
+    assert '"type": "done"' in resumed.text
+    assert [m["content"] for m in CaseStore().list_messages("demo_case")] == ["check", "recovered"]
+
+
+def test_old_citation_hash_and_human_excerpt(seeded_env: Path):
+    client = TestClient(app)
+    store = CaseStore()
+    root = "/api/cases/demo_case/audit/"
+    aid = store.query_artifacts("demo_case", "SELECT * FROM prefetch_entries")["audit_id"]
+    excerpt = store.inspect_extracted_file("demo_case", 1, initiator="human")
+    assert "powershell" in client.get(root + str(excerpt["audit_id"])).json()["result"]["content"]
+    with sqlite3.connect(seeded_env / "demo_case" / "case.sqlite") as db:
+        db.executemany("INSERT INTO audit_log (case_id) VALUES (?)", [("cid-1",)] * 501)
+    assert aid not in [row["id"] for row in store.get_audit_log("demo_case", 500)]
+    assert client.get(root + str(aid)).json()["hash_matches"] is True
+    with sqlite3.connect(seeded_env / "demo_case" / "case.sqlite") as db:
+        db.execute("UPDATE audit_results SET payload='{}' WHERE audit_id=?", (aid,))
+    assert client.get(root + str(aid)).json()["hash_matches"] is False

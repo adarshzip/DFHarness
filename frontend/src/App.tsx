@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { Database, FolderSearch, Plus, ScrollText, Settings, ShieldAlert } from "lucide-react";
 import {
   getAuditLog,
@@ -19,6 +19,7 @@ import type {
   ModelConfig,
   ProviderStatus,
 } from "./api/types";
+import { Review, Coverage } from "./components/Review";
 import { AgentPanel } from "./components/AgentPanel";
 import { ArtifactTables } from "./components/ArtifactTables";
 import { AuditLog } from "./components/AuditLog";
@@ -27,7 +28,7 @@ import { FindingsBoard } from "./components/FindingsBoard";
 import { IntakeModal } from "./components/IntakeModal";
 import { ModelSettingsModal } from "./components/ModelSettingsModal";
 
-type TabId = "evidence" | "artifacts" | "findings" | "audit";
+type TabId = "evidence" | "artifacts" | "findings" | "audit" | "coverage";
 
 const MODEL_STORAGE_KEY = "dfharness_model_config_v1";
 
@@ -67,6 +68,9 @@ function getInitialQueryCase(): string | undefined {
 export function App() {
   const [cases, setCases] = useState<CaseInfo[]>([]);
   const [activeCaseName, setActiveCaseName] = useState<string>("");
+  const currentCase = useRef(activeCaseName);
+  currentCase.current = activeCaseName;
+  const [loadedCase, setLoadedCase] = useState("");
   const [summary, setSummary] = useState<CaseSummary | null>(null);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [extractedFiles, setExtractedFiles] = useState<ExtractedFile[]>([]);
@@ -106,6 +110,8 @@ export function App() {
         listFindings(caseName),
         listMessages(caseName),
       ]);
+      if (currentCase.current !== caseName) return;
+      setLoadedCase(caseName);
       setSummary(sumRes);
       setAuditEntries(auditRes);
       setExtractedFiles(extractedRes);
@@ -135,6 +141,7 @@ export function App() {
   }, [refreshCases]);
 
   useEffect(() => {
+    setHighlightedAuditId(null);
     if (activeCaseName) {
       void refreshActiveCase(activeCaseName);
     }
@@ -147,10 +154,6 @@ export function App() {
 
   function handleJumpToAudit(auditId: number) {
     setHighlightedAuditId(auditId);
-    setActiveTab("audit");
-    if (activeCaseName) {
-      void getAuditLog(activeCaseName, 500, 0).then(setAuditEntries);
-    }
   }
 
   const unverifiedCount = findings.filter((f) => f.status === "unverified").length;
@@ -200,11 +203,7 @@ export function App() {
               SHA-256 {summary.case.image_sha256.slice(0, 16)}
             </span>
           )}
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setShowSettingsModal(true)}
-          >
+          <button type="button" className="btn btn-sm" onClick={() => setShowSettingsModal(true)}>
             <Settings size={13} />
             <span>{modelConfig.provider}</span>
             {(modelConfig.apiKey ||
@@ -227,7 +226,7 @@ export function App() {
         </div>
       )}
 
-      {!activeCaseName || !summary ? (
+      {!activeCaseName || loadedCase !== activeCaseName || !summary ? (
         <div className="pane-body">
           <div className="panel-card" style={{ maxWidth: 560, margin: "40px auto" }}>
             <div className="panel-header">
@@ -294,9 +293,18 @@ export function App() {
                   {auditEntries.filter((e) => e.initiator === "agent").length}
                 </span>
               </button>
+              <button
+                className={"tab-btn " + (activeTab === "coverage" ? "active" : "")}
+                onClick={() => setActiveTab("coverage")}
+              >
+                Coverage
+              </button>
             </nav>
 
             <div className="pane-body">
+              {activeTab === "coverage" && (
+                <Coverage report={summary.coverage} open={handleJumpToAudit} />
+              )}
               {activeTab === "evidence" && (
                 <EvidenceTree
                   caseName={activeCaseName}
@@ -304,7 +312,9 @@ export function App() {
                   extractedFiles={extractedFiles}
                   onSelectAuditId={handleJumpToAudit}
                   onAuditRecorded={() => {
-                    void getAuditLog(activeCaseName, 500, 0).then(setAuditEntries);
+                    void getAuditLog(activeCaseName, 500, 0).then((rows) => {
+                      if (currentCase.current === activeCaseName) setAuditEntries(rows);
+                    });
                   }}
                 />
               )}
@@ -314,7 +324,7 @@ export function App() {
                   caseName={activeCaseName}
                   artifactTables={summary.artifact_tables}
                   onAuditRecorded={() => {
-                    void getAuditLog(activeCaseName, 500, 0).then(setAuditEntries);
+                    void refreshActiveCase(activeCaseName);
                   }}
                 />
               )}
@@ -324,27 +334,35 @@ export function App() {
                   caseName={activeCaseName}
                   findings={findings}
                   onFindingsChanged={() => {
-                    void listFindings(activeCaseName).then(setFindings);
+                    void refreshActiveCase(activeCaseName);
                   }}
                   onSelectAuditId={handleJumpToAudit}
                 />
               )}
 
               {activeTab === "audit" && (
-                <AuditLog
-                  entries={auditEntries}
-                  highlightedAuditId={highlightedAuditId}
-                  onClearHighlight={() => setHighlightedAuditId(null)}
-                />
+                <AuditLog entries={auditEntries} open={handleJumpToAudit} />
               )}
             </div>
           </div>
 
+          {highlightedAuditId !== null && (
+            <Review
+              key={activeCaseName + ":" + highlightedAuditId}
+              caseName={activeCaseName}
+              id={highlightedAuditId}
+              findings={findings}
+              close={() => setHighlightedAuditId(null)}
+              refresh={() => void refreshActiveCase(activeCaseName)}
+              select={handleJumpToAudit}
+            />
+          )}
           <AgentPanel
+            key={activeCaseName}
             caseName={activeCaseName}
             messages={messages}
             modelConfig={modelConfig}
-            onTurnComplete={() => void refreshActiveCase(activeCaseName)}
+            onTurnComplete={() => refreshActiveCase(activeCaseName)}
             onSelectAuditId={handleJumpToAudit}
             onOpenSettings={() => setShowSettingsModal(true)}
             onUpdateModelConfig={handleSaveModelConfig}

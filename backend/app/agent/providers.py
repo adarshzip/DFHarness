@@ -93,8 +93,14 @@ def _format_api_error(exc: Exception) -> str:
     return str(exc)
 
 
+class RetryWithoutThoughts(Exception):
+    """Retry a rejected optional provider parameter through the request budget."""
+
+
 class LLMProvider(ABC):
     """Base interface for cloud and test LLM providers."""
+
+    managed_retries = False
 
     @abstractmethod
     def complete(
@@ -122,7 +128,7 @@ class OpenAIProvider(LLMProvider):
         self.model = model
         self.enable_gemini_thoughts = enable_gemini_thoughts
         self.thinking_level = normalize_thinking_level(thinking_level)
-        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=120)
 
     def complete(
         self,
@@ -198,12 +204,11 @@ class OpenAIProvider(LLMProvider):
         try:
             resp = self.client.chat.completions.create(**kwargs)
         except Exception as exc:
-            formatted = _format_api_error(exc)
             status_code = getattr(exc, "status_code", None)
-            if self.enable_gemini_thoughts and "extra_body" in kwargs and (
-                status_code == 400 or "400" in formatted
-            ):
+            if self.enable_gemini_thoughts and "extra_body" in kwargs and status_code == 400:
                 self.enable_gemini_thoughts = False
+                if self.managed_retries:
+                    raise RetryWithoutThoughts from exc
                 kwargs.pop("extra_body", None)
                 try:
                     resp = self.client.chat.completions.create(**kwargs)
@@ -280,7 +285,7 @@ class AnthropicProvider(LLMProvider):
             self.max_tokens = max_tokens
             self.enable_thinking = enable_thinking
             self.thinking_budget = thinking_budget
-        self.client = Anthropic(api_key=api_key)
+        self.client = Anthropic(api_key=api_key, max_retries=0, timeout=120)
 
     def complete(
         self,
@@ -377,8 +382,11 @@ class AnthropicProvider(LLMProvider):
             resp = self.client.messages.create(**kwargs)
         except Exception as exc:
             formatted = _format_api_error(exc)
-            if "thinking" in kwargs and "thinking" in formatted.lower():
+            if getattr(exc, "status_code", None) == 400 and "thinking" in kwargs and "thinking" in formatted.lower():
                 if self.thinking_level == "default":
+                    self.enable_thinking = False
+                    if self.managed_retries:
+                        raise RetryWithoutThoughts from exc
                     kwargs.pop("thinking", None)
                     try:
                         resp = self.client.messages.create(**kwargs)
