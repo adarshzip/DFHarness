@@ -11,10 +11,10 @@ import {
   ChartNoAxesColumn,
   ListChecks,
   History,
+  X,
   Search,
 } from "lucide-react";
 import {
-  getAuditLog,
   caseRequest,
   getCaseSummary,
   getProviderStatus,
@@ -25,7 +25,6 @@ import {
   openPracticeCase,
 } from "./api/client";
 import type {
-  AuditEntry,
   CaseInfo,
   CaseSummary,
   ChatMessage,
@@ -39,10 +38,10 @@ import { AgentPanel } from "./components/AgentPanel";
 import { ArtifactTables } from "./components/ArtifactTables";
 import { AuditLog } from "./components/AuditLog";
 import { Files, type Target, type Note } from "./components/Files";
-import { usePanels, View, Status, Disclosure } from "./components/Workspace";
+import { IconButton, usePanels, View, Status, Disclosure } from "./components/Workspace";
 import { useEvidence } from "./components/EvidenceTree";
-import { FindingsBoard } from "./components/FindingsBoard";
-import { IntakeModal } from "./components/IntakeModal";
+import { FindingsBoard, useFindingReviews } from "./components/FindingsBoard";
+import { IntakeModal, useIntake } from "./components/IntakeModal";
 import { ModelSettingsModal } from "./components/ModelSettingsModal";
 
 type TabId = "files" | "evidence" | "artifacts" | "findings" | "audit" | "coverage";
@@ -89,7 +88,6 @@ export function App() {
   currentCase.current = activeCaseName;
   const [loadedCase, setLoadedCase] = useState("");
   const [summary, setSummary] = useState<CaseSummary | null>(null);
-  const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [extractedFiles, setExtractedFiles] = useState<ExtractedFile[]>([]);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -104,13 +102,13 @@ export function App() {
   const [modelConfig, setModelConfig] = useState<ModelConfig>(loadInitialModelConfig);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
 
-  const refreshCases = useCallback(async (preferredCase?: string) => {
+  const refreshCases = useCallback(async (preferredCase?: string, autoOpen = true) => {
     try {
       const items = await listCases();
       setCases(items);
       if (preferredCase) {
         setActiveCaseName(preferredCase);
-      } else if (items.length > 0) {
+      } else if (autoOpen && items.length > 0) {
         const firstReal = items.find((c) => !c.is_practice);
         if (firstReal) {
           setActiveCaseName((curr) => curr || firstReal.case_dir_name || firstReal.name);
@@ -125,9 +123,8 @@ export function App() {
     if (!caseName) return;
     setLoadError(null);
     try {
-      const [sumRes, auditRes, extractedRes, findingsRes, msgsRes, saved] = await Promise.all([
+      const [sumRes, extractedRes, findingsRes, msgsRes, saved] = await Promise.all([
         getCaseSummary(caseName),
-        getAuditLog(caseName, 500, 0),
         listExtractedFiles(caseName),
         listFindings(caseName),
         listMessages(caseName),
@@ -137,7 +134,6 @@ export function App() {
       setLoadedCase(caseName);
       setNotes(saved);
       setSummary(sumRes);
-      setAuditEntries(auditRes);
       setExtractedFiles(extractedRes);
       setFindings(findingsRes);
       setMessages(msgsRes);
@@ -173,10 +169,22 @@ export function App() {
 
   function handleSaveModelConfig(next: ModelConfig) {
     setModelConfig(next);
-    sessionStorage.setItem(MODEL_STORAGE_KEY, JSON.stringify(next));
+    try {
+      sessionStorage.setItem(MODEL_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      setLoadError("Settings applied in memory. This browser cannot keep them across reloads.");
+    }
   }
 
+  const monitor = useIntake((name) => {
+    void refreshCases(undefined, false);
+    if (name === currentCase.current) void refreshActiveCase(name);
+  });
   const newCase = () => {
+    if (monitor.ticket) {
+      setShowIntakeModal(true);
+      return;
+    }
     setTargetCase(undefined);
     setShowIntakeModal(true);
   };
@@ -231,10 +239,17 @@ export function App() {
             )}
           </select>
 
-          <button className="btn btn-sm" onClick={newCase} aria-label="New case">
-            <Plus size={14} />
-            <span>New case</span>
-          </button>
+          {activeCaseName &&
+            (monitor.ticket ? (
+              <button className="btn btn-sm intake-link" onClick={() => setShowIntakeModal(true)}>
+                {monitor.status}
+              </button>
+            ) : (
+              <button className="btn btn-sm" onClick={newCase} aria-label="New case">
+                <Plus size={14} />
+                <span>New case</span>
+              </button>
+            ))}
         </div>
         <div className="topbar-right">
           {summary && panels.controls}
@@ -261,9 +276,18 @@ export function App() {
         <div className="empty-workspace">
           <Fingerprint size={36} />
           <h1>{activeCaseName && !loadError ? "Opening case…" : "Start an investigation"}</h1>
-          <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
+          {!activeCaseName && !monitor.ticket && (
+            <p className="muted">Choose a disk image or explore two sample devices.</p>
+          )}
+          <div className="actions start-actions">
             <button className="btn btn-primary" onClick={newCase}>
-              <Plus size={15} /> New case
+              {monitor.ticket ? (
+                monitor.status
+              ) : (
+                <>
+                  <Plus size={15} /> New case
+                </>
+              )}
             </button>
             {!activeCaseName && (
               <button
@@ -281,14 +305,13 @@ export function App() {
           key={summary.case.id}
           caseName={activeCaseName}
           summary={summary}
-          audit={auditEntries}
           files={extractedFiles}
           notes={notes}
           setNotes={setNotes}
           findings={findings}
           panels={panels}
           add={() => {
-            setTargetCase(activeCaseName);
+            if (!monitor.ticket) setTargetCase(activeCaseName);
             setShowIntakeModal(true);
           }}
           refresh={() => refreshActiveCase(activeCaseName)}
@@ -306,11 +329,14 @@ export function App() {
         />
       )}
 
-      {showIntakeModal && (
+      {(showIntakeModal || monitor.ticket) && (
         <IntakeModal
+          monitor={monitor}
+          visible={showIntakeModal}
+          existing={cases.map((c) => c.case_dir_name || c.name)}
           targetCase={targetCase}
           onClose={() => setShowIntakeModal(false)}
-          onSuccess={(newCaseName) => {
+          openCase={(newCaseName) => {
             setShowIntakeModal(false);
 
             void refreshCases(newCaseName);
@@ -335,7 +361,6 @@ type DeskProps = {
   caseName: string;
   summary: CaseSummary;
   files: ExtractedFile[];
-  audit: AuditEntry[];
   findings: Finding[];
   notes: Note[];
   setNotes: (items: Note[]) => void;
@@ -357,7 +382,6 @@ function Desk({
   caseName,
   summary,
   files,
-  audit,
   findings,
   notes,
   setNotes,
@@ -367,7 +391,12 @@ function Desk({
   agent,
 }: DeskProps) {
   const [tab, setTab] = useState<TabId>("evidence");
-  const [citation, setCitation] = useState<number>();
+  const reviews = useFindingReviews(caseName, refresh);
+  const [trail, setTrail] = useState<number[]>([]);
+  const citation = trail.at(-1);
+  function setCitation(id?: number) {
+    setTrail(id == null ? [] : [id]);
+  }
   const [request, setRequest] = useState<{ target: Target | number | Note }>();
   function go(id: TabId) {
     setTab(id);
@@ -389,6 +418,16 @@ function Desk({
     open: setCitation,
     refresh,
   });
+  const [noteError, setNoteError] = useState("");
+  async function removeNote(n: Note) {
+    if (!confirm("Remove “" + n.label + "” from this case?")) return;
+    setNoteError("");
+    try {
+      setNotes(await caseRequest<Note[]>(caseName, "bookmarks/" + n.id, "DELETE"));
+    } catch (e) {
+      setNoteError(String(e));
+    }
+  }
   function group(saved: boolean) {
     const items = notes.filter((n) => (n.kind === "search") === saved);
     const Icon = saved ? Search : Bookmark;
@@ -398,17 +437,21 @@ function Desk({
           <span className="muted">{saved ? "No saved searches" : "No bookmarks"}</span>
         ) : (
           items.map((n) => (
-            <button
-              className="rail-note"
-              key={n.id}
-              title={n.label}
-              onClick={() =>
-                n.kind === "audit" ? setCitation(n.audit_id) : focus(saved ? n : n.file)
-              }
-            >
-              <Icon size={14} />
-              <span>{n.label}</span>
-            </button>
+            <div key={n.id} className="saved-row">
+              <button
+                className="rail-note"
+                title={n.label}
+                onClick={() =>
+                  n.kind === "audit" ? setCitation(n.audit_id) : focus(saved ? n : n.file)
+                }
+              >
+                <Icon size={14} />
+                <span>{n.label}</span>
+              </button>
+              <IconButton label={"Remove " + n.label} onClick={() => void removeNote(n)}>
+                <X size={13} />
+              </IconButton>
+            </div>
           ))
         )}
       </Disclosure>
@@ -425,6 +468,7 @@ function Desk({
             <div className="saved">
               {group(false)}
               {group(true)}
+              {noteError && <p role="alert">{noteError}</p>}
             </div>
           </aside>
         )}
@@ -452,7 +496,6 @@ function Desk({
               summary={summary}
               files={files}
               request={request}
-              notes={notes}
               setNotes={setNotes}
               open={setCitation}
               refresh={refresh}
@@ -469,12 +512,12 @@ function Desk({
             <FindingsBoard
               caseName={caseName}
               findings={findings}
-              onFindingsChanged={refresh}
+              reviews={reviews}
               onSelectAuditId={setCitation}
             />
           </View>
           <View active={tab === "audit"}>
-            <AuditLog entries={audit} open={setCitation} />
+            <AuditLog caseName={caseName} summary={summary} open={setCitation} />
           </View>
           <View active={tab === "coverage"}>
             <Coverage report={summary.coverage} open={setCitation} />
@@ -490,7 +533,9 @@ function Desk({
             focus={focus}
             close={() => setCitation(undefined)}
             refresh={refresh}
-            select={setCitation}
+            reviews={reviews}
+            back={trail.length > 1 ? () => setTrail(trail.slice(0, -1)) : undefined}
+            select={(id) => setTrail([...trail, id])}
           />
         )}
       </div>
@@ -500,12 +545,17 @@ function Desk({
           {summary.evidence.length} {summary.evidence.length === 1 ? "source" : "sources"}
         </span>
         <span>
-          {(summary.artifact_tables.filesystem_entries || 0).toLocaleString()} indexed records
+          {summary.artifact_tables.filesystem_entries == null
+            ? "No filesystem index"
+            : summary.artifact_tables.filesystem_entries.toLocaleString() + " filesystem records"}
         </span>
-        <span>{findings.length} findings</span>
+        <span>
+          {findings.length} {findings.length === 1 ? "finding" : "findings"}
+        </span>
         <button onClick={() => go("audit")}>
           <History size={13} />
-          {summary.audit_log_count.toLocaleString()} audit records
+          {summary.audit_log_count.toLocaleString()}{" "}
+          {summary.audit_log_count === 1 ? "audit record" : "audit records"}
         </button>
         <span>{tab === "evidence" ? source : ""} &nbsp; UTC</span>
       </footer>

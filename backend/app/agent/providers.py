@@ -472,6 +472,18 @@ class MockProvider(LLMProvider):
         return self._responses.pop(0)
 
 
+def _openai_key(name: str, api_key: str | None, base_url: str | None) -> str:
+    if api_key:
+        return api_key
+    # A separate endpoint must never inherit credentials for the default service.
+    if name == "openai_compatible" or base_url:
+        return "local"
+    key = os.environ.get("OPENAI_API_KEY")
+    if not key:
+        raise ValueError("OpenAI API key is required (pass api_key or set OPENAI_API_KEY)")
+    return key
+
+
 def build_provider(
     provider_name: str,
     model: str,
@@ -483,9 +495,7 @@ def build_provider(
     normalized_level = normalize_thinking_level(thinking_level)
     name = provider_name.strip().lower()
     if name in {"openai", "openai_compatible"}:
-        resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
-        if not resolved_key:
-            raise ValueError("OpenAI API key is required (pass api_key or set OPENAI_API_KEY)")
+        resolved_key = _openai_key(name, api_key, base_url)
         return OpenAIProvider(
             api_key=resolved_key,
             model=model,
@@ -554,12 +564,7 @@ def list_provider_models(
     if name in {"openai", "openai_compatible"}:
         from openai import OpenAI
 
-        resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
-        if not resolved_key:
-            if name == "openai_compatible" and base_url:
-                resolved_key = "local"
-            else:
-                raise ValueError("OpenAI API key is required (pass api_key or set OPENAI_API_KEY)")
+        resolved_key = _openai_key(name, api_key, base_url)
         client = OpenAI(api_key=resolved_key, base_url=base_url or None)
         try:
             page = client.models.list()

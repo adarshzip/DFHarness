@@ -74,8 +74,8 @@ export async function startIntakeJob(
   });
 }
 
-export async function getIntakeJob(jobId: string): Promise<IntakeJob> {
-  return requestJson<IntakeJob>(`/cases/intake/jobs/${encodeURIComponent(jobId)}`);
+export async function getIntakeJob(jobId: string, signal?: AbortSignal): Promise<IntakeJob> {
+  return requestJson<IntakeJob>(`/cases/intake/jobs/${encodeURIComponent(jobId)}`, { signal });
 }
 
 export async function getProviderStatus(): Promise<ProviderStatus> {
@@ -117,11 +117,12 @@ export async function getCaseSummary(caseName: string): Promise<CaseSummary> {
 
 export async function getAuditLog(
   caseName: string,
-  limit = 200,
-  offset = 0,
+  params: URLSearchParams,
+  signal: AbortSignal,
 ): Promise<AuditEntry[]> {
   const data = await requestJson<{ entries: AuditEntry[] }>(
-    `/cases/${encodeURIComponent(caseName)}/audit?limit=${limit}&offset=${offset}`,
+    `/cases/${encodeURIComponent(caseName)}/audit?${params}`,
+    { signal },
   );
   return data.entries;
 }

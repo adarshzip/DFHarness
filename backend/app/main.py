@@ -276,10 +276,19 @@ def case_audit_log(
     case_name: str,
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
+    search: str = Query(default="", max_length=1024),
+    initiator: str = "",
+    evidence_id: str = "",
+    nonzero: bool = False,
+    before_id: int | None = Query(default=None, ge=1),
     store: CaseStore = Depends(get_store),
 ) -> dict[str, Any]:
     try:
-        return {"entries": store.get_audit_log(case_name, limit=limit, offset=offset)}
+        entries = store.get_audit_log(
+            case_name, limit=limit, offset=offset, search=search,
+            initiator=initiator, evidence_id=evidence_id, nonzero=nonzero, before_id=before_id,
+        )
+        return {"entries": entries}
     except Exception as exc:
         raise _handle_error(exc) from exc
 

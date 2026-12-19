@@ -46,6 +46,12 @@ Older single-image databases require fresh intake in a new case directory.
 
 1. Choose **New case** for the first disk image. Enter a label, acquisition time with
    timezone and optional examiner notes. The filename is the default label.
+   Check the image size and detected segments, then select **Create case**.
+   **Hide progress** keeps intake running. Select the status button to reopen it.
+   Each tab tracks one job and remembers its ID and start time across reloads.
+   Status retries reconnect to the existing job. Restarting the backend clears
+   its in-memory job list. Check the case before attempting intake again.
+   Review the processing log for partial results.
 2. In **Evidence**, choose **Add evidence** for each additional image. Intake runs
    sequentially per case. Finish or end a paused investigation before adding a device.
    Keep original paths accessible and unchanged. The worker mounts the selected
@@ -145,6 +151,9 @@ Pass `?include_unverified=true` to include unverified leads (rejected leads are 
 Use **Enter** to send a question or steer an active run, **Shift+Enter** for a newline,
 **Ctrl+O** for tool details, and **Escape** to stop. Model notes start collapsed,
 independently of the provider thinking setting. The expand button opens a full-width chat.
+Type `/` and use the arrow keys and Tab to choose a preset. Escape dismisses
+the menu. Select the model name below the prompt to edit model and rate limits.
+Click individual audit numbers in an answer to inspect the recorded operations.
 
 - **Steer** attaches instructions to the next model request. A tool batch already requested
   can finish first. Late instructions are marked unapplied in the saved answer.
@@ -160,7 +169,13 @@ independently of the provider thinking setting. The expand button opens a full-w
 
 ### API capacity and budgets
 
-Open the settings gear and expand **Rate limits & investigation budgets**. Enter the
+Open **Model settings** and choose **Connection** to set a provider, model ID
+and optional tab key. **Fetch models** lists choices without changing the model ID.
+For a custom OpenAI-compatible URL, enter the endpoint's own key. Leaving it
+blank sends the placeholder `local`. The server's OpenAI key is reserved for the
+standard OpenAI provider. Editing the endpoint clears the tab key in the form.
+
+Choose **Limits & budgets** to see the effective local limits. Enter the
 actual project quotas for your model. The Gemini UI starts at a provisional 10 requests
 per minute with an 80% target (8 requests per rolling minute). Other quotas and per-run
 caps start disabled. Zero disables a quota or budget. Zero retries or wait disables
@@ -189,16 +204,30 @@ directory. Live run ownership and quota coordination are process-local.
 
 ### Reviewing evidence
 
-Click an audit number in chat, findings or coverage to open the review drawer. Audit Log
-also accepts any ID in the case, including records outside the latest 500. Supported local
-queries and file checks can be re-run as human operations. Compare the new audit record
-and output hash, examine the rows and limitations, then record a review decision and notes.
-Matching hashes alone cannot verify an inference. Older citations can lack saved results.
+**Findings** searches titles, observations, assessments, sources and saved review
+notes. Select an audit number to inspect the recorded result. Use **Back** to retrace
+linked citations and Escape to return to the workspace. A finding's draft note follows
+it across views and citations until you switch cases or reload. **Save note** records
+the note with the current status. Verify, Reject and Reset also save the draft. Review
+history shows the newest entry first.
 
-Coverage lists index row counts, latest tracked SQL references and nonzero intake exits.
-A reference can be a limited preview or preset query. Missing indexes and untracked sources
-are not proof of absent evidence. JSON and Markdown reports include coverage. JSON also
-includes review history for exported findings.
+**Audit** searches the full case and shows 50 records per page, newest first.
+When new records arrive, use **Show latest records** to refresh the list.
+Filter by initiator, source or nonzero exit code. Enter a record number such as
+`#17` and press Enter to open it directly. You can also open citations from chat
+or Coverage. Re-running a supported check creates a new human audit record.
+Compare hashes and inspect the returned rows before deciding whether the evidence
+supports the assessment. Older records may lack saved results.
+
+**Coverage** shows case-wide table counts and latest tracked queries. Use the
+filter to find indexed tables without a tracked query. Zero rows means an empty
+index. An unavailable index leaves the underlying evidence unknown. A recorded
+query may have sampled only a few rows. Nonzero intake exits link to the original
+commands for review.
+
+**Export case report** uses the whole case regardless of search and status filters.
+Only verified findings are included by default. JSON and Markdown include coverage,
+and JSON includes review history for exported findings.
 
 New SQLite tables are initialized on demand. Checkpoints can contain sensitive conversation,
 provider metadata, tool results and image attachments. API credentials are excluded from
@@ -269,19 +298,21 @@ the indexed file. Each search returns up to 100 rows per page. Dates filter the
 indexed modification day, inclusively. Deleted markers are filename annotations
 from the filesystem listing. They cannot establish successful recovery.
 
-1. Expand **Hash files and verify evidence**. Scan a partition and directory for
+1. In **Indexed files**, choose **Scan directory**. Scan a partition and directory for
    SHA-256 and MIME signatures. The UI scans up to 200 eligible files per action.
    Hash and mismatch filters search completed scans only. Use narrower directories
-   when truncated. Classification is heuristic. Verify rehashes the selected
+   when truncated. Classification is heuristic. In **Evidence**, **Verify file** rehashes the selected
    original file and records the comparison. Investigate any mismatch before
    relying on older indexes or extractions.
-2. Select a path, then **Extract and preview**. This writes the full extraction
+2. Select a result to inspect its path, source, inode and available scan data.
+   Choose **Extract and preview** to read the contents. This writes the full extraction
    into the case, including for large files. Text, hex and strings are paged in
    8 KiB slices. Image preview renders a JPEG with selected EXIF fields for
    supported images up to 32 MiB. Each new manual extraction has a separate path.
 3. Use a label or tags to bookmark a file or audit. **Save search** saves the
-   filters. Reopen or remove these items in **Bookmarks and saved searches**.
-4. Select up to 100 extracted files for **Export ZIP**. The ZIP uses neutral
+   filters. Reopen or remove these items under **Bookmarks** or **Saved searches**
+   in the explorer.
+4. In **Extractions**, select up to 100 files for **Export ZIP**. The ZIP uses neutral
    filenames and contains a manifest mapping each member to the original path,
    source, partition, inode, audit ID and hashes. Export checks the written bytes
    against extraction hashes and cancels on mismatch. Allow temporary disk space

@@ -267,19 +267,41 @@ class CaseStore:
         limit: int = 100,
         offset: int = 0,
         order: str = "desc",
+        *,
+        search: str = "",
+        initiator: str = "",
+        evidence_id: str = "",
+        nonzero: bool = False,
+        before_id: int | None = None,
     ) -> list[dict]:
         order_dir = "ASC" if order.lower() == "asc" else "DESC"
         _, conn = self._open_sqlite(case_name)
         try:
             case_info = self._get_case_row(conn)
+            clauses = ["case_id = ?"]
+            params = [case_info["id"]]
+            if before_id is not None:
+                clauses.append("id < ?")
+                params.append(before_id)
+            if initiator:
+                clauses.append("initiator = ?")
+                params.append(initiator)
+            if evidence_id:
+                clauses.append("COALESCE(evidence_id, 'case') = ?")
+                params.append(evidence_id)
+            if nonzero:
+                clauses.append("exit_code != 0")
+            term = search.strip()
+            if term:
+                clauses.append("""(CAST(id AS TEXT) = ? OR instr(lower(tool_name), lower(?))
+                    OR instr(lower(command_line), lower(?))
+                    OR instr(lower(evidence_id), lower(?))
+                    OR instr(lower(output_sha256), lower(?)))""")
+                params.extend([term.removeprefix("#"), term, term, term, term])
             rows = conn.execute(
-                f"""
-                SELECT * FROM audit_log
-                WHERE case_id = ?
-                ORDER BY id {order_dir}
-                LIMIT ? OFFSET ?
-                """,
-                (case_info["id"], limit, offset),
+                f"""SELECT * FROM audit_log WHERE {" AND ".join(clauses)}
+                    ORDER BY id {order_dir} LIMIT ? OFFSET ?""",
+                (*params, limit, offset),
             ).fetchall()
             return [dict(r) for r in rows]
         finally:

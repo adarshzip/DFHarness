@@ -381,6 +381,26 @@ def test_export_endpoints_and_filtering(seeded_env: Path) -> None:
     assert "duckdb artifacts.duckdb -readonly -c" in sh_resp.text
 
 
+def test_custom_endpoint_keys_are_isolated(monkeypatch):
+    from app.agent.providers import list_provider_models
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("OPENAI_API_KEY", "server-key")
+    url = "http://localhost:11434/v1"
+    assert build_provider("openai", "test").client.api_key == "server-key"
+    for supplied, expected in [(None, "local"), ("endpoint-key", "endpoint-key")]:
+        p = build_provider("openai_compatible", "test", api_key=supplied, base_url=url)
+        assert p.client.api_key == expected
+        with monkeypatch.context() as m:
+            def fake_client(api_key, base_url):
+                assert api_key == expected
+                assert base_url == url
+                return SimpleNamespace(models=SimpleNamespace(list=lambda: SimpleNamespace(data=[])))
+
+            m.setattr("openai.OpenAI", fake_client)
+            assert list_provider_models("openai_compatible", supplied, url) == []
+
+
 def test_gemini_provider_preset() -> None:
     provider = build_provider("gemini", "gemini-2.5-pro", api_key="test-gemini-key")
     assert isinstance(provider, OpenAIProvider)
@@ -1826,3 +1846,32 @@ def test_practice_case_flag_route_target_realloc_and_audit_utf8(seeded_env: Path
         assert aid >= 1
     finally:
         conn.close()
+
+
+def test_case_audit_filters_and_older_pages(seeded_env: Path):
+    with sqlite3.connect(seeded_env / "demo_case" / "case.sqlite") as db:
+        db.executemany(
+            """INSERT INTO audit_log (case_id, evidence_id, initiator, tool_name,
+               command_line, exit_code, output_sha256) VALUES (?,?,?,?,?,?,?)""",
+            [("cid-1", "E001", "human", "scan", "50% done", 1, "ffac")]
+            + [("cid-1", "E002", "agent", "query", "select 1", 0, "acbd")] * 501
+            + [("other", "E001", "human", "scan", "50% done", 1, "ffac")],
+        )
+    client = TestClient(app)
+
+    def ids(**params):
+        response = client.get("/api/cases/demo_case/audit", params=params)
+        assert response.status_code == 200
+        return [entry["id"] for entry in response.json()["entries"]]
+
+    assert ids(limit=2) == [503, 502]
+    assert ids(limit=2, before_id=502) == [501, 500]
+    assert ids(offset=501) == [2, 1]
+    assert ids(search="MMLS") == [1]
+    assert ids(search="#2") == [2]
+    assert ids(search="%") == [2]
+    assert ids(search="FFAC") == [2]
+    assert ids(search="' OR 1=1 --") == []
+    assert ids(evidence_id="case") == [1]
+    assert ids(evidence_id="E001", initiator="human", nonzero=True) == [2]
+    assert ids(evidence_id="E002", nonzero=True) == []

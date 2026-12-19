@@ -1,4 +1,16 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  Bookmark,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  File,
+  FolderSearch,
+  ScanLine,
+  SlidersHorizontal,
+} from "lucide-react";
+import { bytes, timestamp, CopyValue, IconButton } from "./Workspace";
 import { caseRequest, inspectExtractedFile } from "../api/client";
 import type { CaseSummary, ExtractedFile, InspectMode, InspectResult } from "../api/types";
 
@@ -59,13 +71,13 @@ type Scan = {
   truncated: boolean;
   errors: unknown[];
 };
-type Integrity = { audit_id: number; matches: boolean; error?: string };
+
 type Props = {
   caseName: string;
   summary: CaseSummary;
   files: ExtractedFile[];
   request?: { target: Target | number | Note };
-  notes: Note[];
+
   setNotes: (notes: Note[]) => void;
   open: (id: number) => void;
   refresh: () => void;
@@ -75,7 +87,7 @@ export function Files({
   summary,
   files,
   request,
-  notes,
+
   setNotes,
   open,
   refresh,
@@ -97,7 +109,37 @@ export function Files({
   const [target, setTarget] = useState<Target>();
   const handled = useRef<Props["request"]>();
   const initialized = useRef(false);
-  const section = useRef<HTMLDivElement>(null);
+  const desk = useRef<HTMLDivElement>(null);
+  const listPosition = useRef(0);
+  const origin = useRef<HTMLButtonElement | null>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const [extractions, setExtractions] = useState(false);
+  const [panel, setPanel] = useState<"filters" | "scan" | "save" | null>(null);
+  function toggle(next: typeof panel) {
+    setPanel(panel === next ? null : next);
+  }
+  const [selected, setSelected] = useState<Results["rows"][number]>();
+  function resetInspector() {
+    setTarget(undefined);
+    setPreview(undefined);
+    setImage(undefined);
+    setSelected(undefined);
+    setLabel("");
+    setError("");
+    setStatus("");
+  }
+  function scrollTop() {
+    requestAnimationFrame(() => desk.current?.closest(".pane-body")?.scrollTo(0, 0));
+  }
+  function returnToList() {
+    resetInspector();
+    requestAnimationFrame(() => {
+      if (origin.current?.isConnected) {
+        desk.current?.closest(".pane-body")?.scrollTo(0, listPosition.current);
+        origin.current.focus({ preventScroll: true });
+      } else scrollTop();
+    });
+  }
   const [image, setImage] = useState<{
     audit_id: number;
     image_base64: string;
@@ -120,7 +162,12 @@ export function Files({
       await fn();
       refresh();
     } catch (e) {
-      setError(String(e));
+      const detail = String(e);
+      setError(
+        /failed to connect to the docker API/i.test(detail)
+          ? "The forensic worker is offline. Start Docker and retry this operation."
+          : detail
+      );
     } finally {
       setBusy(false);
     }
@@ -141,27 +188,30 @@ export function Files({
   }
   async function inspect(id: number, mode: InspectMode = "text", offset = 0) {
     setImage(undefined);
-    setPreview(undefined);
+    const next = await inspectExtractedFile(caseName, id, mode, offset, 8192);
+    setPreview(next);
     setTarget(undefined);
-    setPreview(await inspectExtractedFile(caseName, id, mode, offset, 8192));
   }
   useEffect(() => {
     if (busy || (initialized.current && request === handled.current)) return;
-    const first = !initialized.current;
+
     initialized.current = true;
     handled.current = request;
     const item = request?.target;
+    resetInspector();
+    origin.current = null;
+    setPanel(null);
+    setExtractions(typeof item === "number");
+    scrollTop();
     void task(async () => {
       if (item && typeof item === "object" && "filters" in item) {
-        setTarget(undefined);
-        setPreview(undefined);
         await search(item.filters);
       } else {
         if (typeof item === "number") await inspect(item);
         else if (item) select(item);
-        if (first && summary.artifact_tables.filesystem_entries) await search();
+        if (typeof item !== "number" && !results && summary.artifact_tables.filesystem_entries)
+          await search();
       }
-      if (request) requestAnimationFrame(() => section.current?.scrollIntoView({ block: "start" }));
     });
   }, [request, busy]);
   async function bookmark(file?: Target) {
@@ -176,16 +226,20 @@ export function Files({
       )
     );
     setLabel("");
+    setPanel(null);
+    setStatus(file ? "File bookmarked" : "Search saved");
+    setAudit(undefined);
   }
   async function extract() {
     if (!target) return;
+    setStatus("");
     const res = await caseRequest<{ extracted_file_id: number }>(
       caseName,
       "files/extract",
       "POST",
       target
     );
-    setIds((old) => [...old, res.extracted_file_id]);
+    setIds((old) => (old.length < 100 ? [...old, res.extracted_file_id] : old));
     await inspect(res.extracted_file_id);
   }
   async function scan() {
@@ -198,7 +252,13 @@ export function Files({
     );
     setAudit(res.audit_id);
     setStatus(
-      res.total_files_scanned +
+      source +
+        " · P" +
+        pid +
+        " · " +
+        prefix +
+        " · " +
+        res.total_files_scanned +
         " hashed · " +
         res.extension_mismatch_count +
         (res.extension_mismatch_count === 1 ? " mismatch · " : " mismatches · ") +
@@ -206,18 +266,7 @@ export function Files({
         " errors" +
         (res.truncated ? " · truncated" : "")
     );
-    await search();
-  }
-  async function verify(eid: string) {
-    setStatus("");
-    setAudit(undefined);
-    const r = await caseRequest<Integrity>(caseName, "sources/" + eid + "/verify", "POST");
-    setStatus(
-      eid +
-        " · " +
-        (r.error || (r.matches ? "SHA-256 matches intake" : "WARNING · SHA-256 mismatch"))
-    );
-    setAudit(r.audit_id);
+    await search(filters);
   }
   async function download() {
     const r = await fetch("/api/cases/" + encodeURIComponent(caseName) + "/files/export", {
@@ -240,247 +289,505 @@ export function Files({
     </button>
   );
   function select(t: Target) {
+    setStatus("");
+    setError("");
     setTarget(t);
     setPreview(undefined);
   }
-  return (
-    <div className="file-desk">
-      <section className="panel-card">
-        <div className="panel-header">
-          <span className="panel-title">Search indexed files</span>
-          {results && chip(results.audit_id)}
+  function rememberOrigin(button: HTMLButtonElement) {
+    origin.current = button;
+    listPosition.current = desk.current?.closest(".pane-body")?.scrollTop ?? 0;
+  }
+  const inspecting = !!target || !!preview;
+  useEffect(() => {
+    if (inspecting) {
+      scrollTop();
+      back.current?.focus({ preventScroll: true });
+    }
+  }, [inspecting]);
+  const extraction = files.find((f) => f.id === preview?.extracted_file_id);
+  const partition = target?.partition_id ?? extraction?.partition_id;
+  const evidence = summary.partitions.find((p) => p.id === partition)?.evidence_id;
+  const dirty = Object.keys(empty).some((key) => {
+    const k = key as keyof Filters;
+    return String(filters[k] ?? "") !== String(applied[k] ?? "");
+  });
+  const advanced = Object.keys(empty).filter(
+    (k) => !["evidence_id", "path"].includes(k) && filters[k as keyof Filters]
+  ).length;
+  const notice = (
+    <>
+      {status && (
+        <div className="file-notice" role="status">
+          {status} {audit && chip(audit)}
         </div>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void task(() => search());
-          }}
-        >
-          <div className="actions">
-            <select
-              className="input"
-              aria-label="Filter by source"
-              value={filters.evidence_id}
-              onChange={(e) => setFilters({ ...filters, evidence_id: e.target.value })}
-            >
-              <option value="">All sources</option>
-              {summary.evidence.map((s) => (
-                <option key={s.evidence_id} value={s.evidence_id}>
-                  {s.evidence_id} · {s.label}
-                </option>
-              ))}
-            </select>
-            <input
-              className="input"
-              style={{ flex: 1 }}
-              placeholder="Filename or path"
-              value={filters.path}
-              onChange={(e) => setFilters({ ...filters, path: e.target.value })}
-            />
-            <button className="btn btn-primary" disabled={busy}>
-              Search
+      )}
+      {busy && (
+        <div role="status" className="muted">
+          Working…
+        </div>
+      )}
+      {error && (
+        <div role="alert" className="error-banner">
+          {error}
+        </div>
+      )}
+    </>
+  );
+  function switchList(next: boolean) {
+    setExtractions(next);
+    setPanel(null);
+    setStatus("");
+    setError("");
+    setLabel("");
+    if (!next && !results && summary.artifact_tables.filesystem_entries) void task(() => search());
+  }
+  return (
+    <div className="file-desk" ref={desk}>
+      <div hidden={inspecting}>
+        <div className="file-toolbar">
+          <div className="segmented">
+            <button aria-pressed={!extractions} disabled={busy} onClick={() => switchList(false)}>
+              Indexed files
             </button>
-            <button className="btn" type="button" onClick={() => void task(() => search(empty))}>
-              Reset
+            <button aria-pressed={extractions} disabled={busy} onClick={() => switchList(true)}>
+              Extractions · {files.length}
             </button>
           </div>
-          <details>
-            <summary>Extension, size, modified dates, hashes and signatures</summary>
-            <div className="file-grid">
-              {(
-                [
-                  ["extension", "Extension"],
-                  ["minimum", "Min bytes"],
-                  ["maximum", "Max bytes"],
-                  ["after", "Modified from"],
-                  ["before", "Through"],
-                  ["sha256", "SHA-256 prefix"],
-                  ["mime", "Detected MIME"],
-                ] as const
-              ).map(([k, title]) => (
-                <label key={k}>
-                  {title}
+          {extractions ? (
+            <button
+              className="btn"
+              disabled={busy || !ids.length}
+              onClick={() => void task(download)}
+            >
+              <Download size={14} />
+              Export ZIP ({ids.length})
+            </button>
+          ) : (
+            <button
+              className="btn btn-sm"
+              aria-expanded={panel === "scan"}
+              onClick={() => {
+                const match = summary.partitions.find(
+                  (p) => p.evidence_id === filters.evidence_id && p.profile !== "unsupported"
+                );
+                if (match && source !== filters.evidence_id) {
+                  setPid(match.id);
+                  setPrefix("/");
+                }
+                toggle("scan");
+              }}
+            >
+              <ScanLine size={15} />
+              Scan directory
+            </button>
+          )}
+        </div>
+        {extractions ? (
+          <>
+            <p className="muted">
+              Select up to 100 files for a ZIP with verified hashes and a manifest.
+            </p>
+            {!inspecting && notice}
+            {!files.length && <p>No files extracted yet.</p>}
+            {files.map((f) => (
+              <div className="extraction-row" key={f.id}>
+                <input
+                  type="checkbox"
+                  aria-label={"Select extraction " + f.id}
+                  checked={ids.includes(f.id)}
+                  disabled={busy || (!ids.includes(f.id) && ids.length >= 100)}
+                  onChange={(e) =>
+                    setIds(e.target.checked ? [...ids, f.id] : ids.filter((i) => i !== f.id))
+                  }
+                />
+                <button
+                  className="file-link"
+                  disabled={busy}
+                  onClick={(e) => {
+                    rememberOrigin(e.currentTarget);
+                    setStatus("");
+                    void task(() => inspect(f.id));
+                  }}
+                >
+                  <span>{f.original_path}</span>
+                  <small>
+                    {f.evidence_id} · P{f.partition_id} · Extraction #{f.id} · {bytes(f.size_bytes)}
+                  </small>
+                </button>
+                {chip(f.audit_id)}
+              </div>
+            ))}
+          </>
+        ) : (
+          <>
+            {panel === "scan" && (
+              <div className="file-options">
+                <strong>Hash and identify files</strong>
+                <div className="actions">
+                  <select
+                    className="input"
+                    aria-label="Scan partition"
+                    value={pid}
+                    onChange={(e) => {
+                      setPid(Number(e.target.value));
+                      setPrefix("/");
+                    }}
+                  >
+                    {summary.partitions
+                      .filter((p) => p.profile !== "unsupported")
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.evidence_id} · p{p.id}
+                        </option>
+                      ))}
+                  </select>
                   <input
                     className="input"
-                    type={
-                      ["after", "before"].includes(k)
-                        ? "date"
-                        : ["minimum", "maximum"].includes(k)
-                          ? "number"
-                          : "text"
-                    }
-                    min="0"
-                    value={filters[k]}
-                    onChange={(e) => setFilters({ ...filters, [k]: e.target.value })}
+                    aria-label="Directory"
+                    value={prefix}
+                    onChange={(e) => setPrefix(e.target.value)}
+                    style={{ flex: 1 }}
                   />
-                </label>
-              ))}
-            </div>
-            <label>
-              <input
-                type="checkbox"
-                checked={filters.deleted}
-                onChange={(e) => setFilters({ ...filters, deleted: e.target.checked })}
-              />{" "}
-              Deleted marker
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={filters.mismatch}
-                onChange={(e) => setFilters({ ...filters, mismatch: e.target.checked })}
-              />{" "}
-              Extension mismatch
-            </label>
-            <p className="muted">
-              Hash and type filters use directory scans only. Blank values mean unscanned.
-            </p>
-          </details>
-        </form>
-        <div className="actions">
-          <input
-            className="input"
-            style={{ flex: 1 }}
-            placeholder="Search name or bookmark tags"
-            value={label}
-            maxLength={160}
-            onChange={(e) => setLabel(e.target.value)}
-          />
-          <button
-            className="btn btn-sm"
-            disabled={!label.trim() || busy}
-            onClick={() => void task(() => bookmark())}
-          >
-            Save search
-          </button>
-        </div>
-        {notes.length > 0 && (
-          <details>
-            <summary>Bookmarks and saved searches ({notes.length})</summary>
-            {notes.map((n) => (
-              <div className="actions" key={n.id}>
-                <button
-                  className="btn btn-sm"
-                  onClick={() =>
-                    n.kind === "search"
-                      ? void task(() => search(n.filters))
-                      : n.kind === "audit"
-                        ? open(n.audit_id)
-                        : select(n.file)
-                  }
+                  <button
+                    className="btn"
+                    disabled={!source || busy}
+                    onClick={() => void task(scan)}
+                  >
+                    Scan up to 200 files
+                  </button>
+                </div>
+              </div>
+            )}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!busy) {
+                  setPanel(null);
+                  setStatus("");
+                  void task(() => search());
+                }
+              }}
+            >
+              <div className="file-query">
+                <select
+                  className="input"
+                  aria-label="Filter by source"
+                  value={filters.evidence_id}
+                  onChange={(e) => setFilters({ ...filters, evidence_id: e.target.value })}
                 >
-                  {n.kind} · {n.label}
+                  <option value="">All sources</option>
+                  {summary.evidence.map((s) => (
+                    <option key={s.evidence_id} value={s.evidence_id}>
+                      {s.evidence_id} · {s.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="input"
+                  style={{ flex: 1 }}
+                  aria-label="Filename or path"
+                  placeholder="Filename or path"
+                  value={filters.path}
+                  onChange={(e) => setFilters({ ...filters, path: e.target.value })}
+                />
+
+                <button
+                  type="button"
+                  className="btn"
+                  aria-expanded={panel === "filters"}
+                  onClick={() => toggle("filters")}
+                >
+                  <SlidersHorizontal size={14} /> Filters{advanced ? " · " + advanced : ""}
                 </button>
-                <button
-                  className="fold"
-                  onClick={() =>
-                    void task(async () =>
-                      setNotes(await caseRequest<Note[]>(caseName, "bookmarks/" + n.id, "DELETE"))
-                    )
-                  }
-                >
-                  Remove
+                <button className="btn btn-primary" disabled={busy}>
+                  Search
                 </button>
               </div>
-            ))}
-          </details>
-        )}
-      </section>
-      <section className="panel-card">
-        <details>
-          <summary>Hash files and verify evidence</summary>
-          <div className="actions">
-            <select
-              className="input"
-              aria-label="Scan partition"
-              value={pid}
-              onChange={(e) => setPid(Number(e.target.value))}
-            >
-              {summary.partitions
-                .filter((p) => p.profile !== "unsupported")
-                .map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.evidence_id} · p{p.id}
-                  </option>
-                ))}
-            </select>
-            <input
-              className="input"
-              aria-label="Directory"
-              value={prefix}
-              onChange={(e) => setPrefix(e.target.value)}
-              style={{ flex: 1 }}
-            />
-            <button className="btn" disabled={!source || busy} onClick={() => void task(scan)}>
-              Scan up to 200 files
-            </button>
-          </div>
-          <p className="muted">
-            Rehash the original selected image file. For split images this checks one segment.
-          </p>
-          <div className="actions">
-            {summary.evidence.map((s) => (
-              <button
-                className="btn btn-sm"
-                key={s.evidence_id}
-                disabled={busy}
-                onClick={() => void task(() => verify(s.evidence_id))}
-              >
-                Verify {s.evidence_id}
-              </button>
-            ))}
-          </div>
-        </details>
-        {status && (
-          <div role="status">
-            {status} {audit && chip(audit)}
-          </div>
-        )}
-        {busy && <p role="status">Working…</p>}
-        {error && <div className="error-banner">{error}</div>}
-      </section>
-      <div ref={section} />
-      {(target || preview) && (
-        <section className="panel-card">
-          {target && (
-            <>
-              <strong>
-                p{target.partition_id} · {target.name} · inode {target.inode}
-              </strong>
-              <p className="muted">
-                Preview saves a full extraction in this case. Deleted content may be missing or
-                overwritten.
-              </p>
+              <div hidden={panel !== "filters"} className="file-options">
+                <div className="file-grid">
+                  {(
+                    [
+                      ["extension", "Extension"],
+                      ["minimum", "Min bytes"],
+                      ["maximum", "Max bytes"],
+                      ["after", "Modified from"],
+                      ["before", "Through"],
+                      ["sha256", "SHA-256 prefix"],
+                      ["mime", "Detected MIME"],
+                    ] as const
+                  ).map(([k, title]) => (
+                    <label key={k}>
+                      {title}
+                      <input
+                        className="input"
+                        type={
+                          ["after", "before"].includes(k)
+                            ? "date"
+                            : ["minimum", "maximum"].includes(k)
+                              ? "number"
+                              : "text"
+                        }
+                        min="0"
+                        value={filters[k]}
+                        onChange={(e) => setFilters({ ...filters, [k]: e.target.value })}
+                      />
+                    </label>
+                  ))}
+                </div>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={filters.deleted}
+                    onChange={(e) => setFilters({ ...filters, deleted: e.target.checked })}
+                  />{" "}
+                  Deleted marker
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={filters.mismatch}
+                    onChange={(e) => setFilters({ ...filters, mismatch: e.target.checked })}
+                  />{" "}
+                  Extension mismatch
+                </label>
+                <p className="muted">Hash, MIME and mismatch filters cover scanned files only.</p>
+              </div>
+            </form>
+            <div className="file-toolbar">
+              <span>
+                {results && (
+                  <>
+                    {results.rows.length} {results.rows.length === 1 ? "file" : "files"}
+                    {results.truncated || page ? " · Page " + (page / 100 + 1) : ""}{" "}
+                    {chip(results.audit_id)}
+                  </>
+                )}
+              </span>
               <div className="actions">
                 <button
-                  className="btn btn-primary"
+                  className="btn btn-sm"
                   disabled={busy}
-                  onClick={() => void task(extract)}
+                  onClick={() => {
+                    setPanel(null);
+                    setStatus("");
+                    void task(() => search(empty));
+                  }}
                 >
-                  Extract and preview
+                  Reset
                 </button>
                 <button
-                  className="btn"
-                  disabled={busy}
-                  onClick={() => void task(() => bookmark(target))}
+                  className="btn btn-sm"
+                  aria-expanded={panel === "save"}
+                  onClick={() => toggle("save")}
                 >
+                  <Bookmark size={13} />
+                  Save search
+                </button>
+                {results && (!!page || results.truncated) && (
+                  <>
+                    <IconButton
+                      label="Previous page"
+                      disabled={busy || dirty || !page}
+                      onClick={() => void task(() => search(applied, page - 100))}
+                    >
+                      <ChevronLeft size={15} />
+                    </IconButton>
+                    <IconButton
+                      label="Next page"
+                      disabled={busy || dirty || !results.truncated}
+                      onClick={() => void task(() => search(applied, page + 100))}
+                    >
+                      <ChevronRight size={15} />
+                    </IconButton>
+                  </>
+                )}
+              </div>
+            </div>
+            {panel === "save" && (
+              <form
+                className="actions"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (label.trim()) void task(() => bookmark());
+                }}
+              >
+                <input
+                  className="input"
+                  autoFocus
+                  style={{ flex: 1 }}
+                  placeholder="Search name"
+                  aria-label="Search name"
+                  value={label}
+                  maxLength={160}
+                  onChange={(e) => setLabel(e.target.value)}
+                />
+                <button className="btn" disabled={busy || !label.trim()}>
+                  Save
+                </button>
+              </form>
+            )}
+            {!inspecting && notice}
+            {results && dirty && (
+              <p className="muted" role="status">
+                Filters changed. Search to update these results.
+              </p>
+            )}
+            {results?.rows.length ? (
+              <div className="file-list">
+                <div className="result-head">
+                  <span>File</span>
+                  <span>Source</span>
+                  <span>Size</span>
+                  <span>Modified · UTC</span>
+                </div>
+                {results.rows.map((row, i) => {
+                  const [eid, partition_id, inode, name, size, date, , mime, mismatch] = row;
+                  const cut = name.lastIndexOf("/") + 1;
+                  return (
+                    <button
+                      className="file-row"
+                      key={i}
+                      title={name}
+                      disabled={busy}
+                      onClick={(e) => {
+                        rememberOrigin(e.currentTarget);
+                        setSelected(row);
+                        setLabel("");
+                        select({ partition_id, inode, name });
+                      }}
+                    >
+                      <span className="file-name">
+                        <File size={15} />
+                        <span>
+                          <bdi>{name.slice(cut)}</bdi>
+                          {(cut > 1 || mime) && (
+                            <small>
+                              {[cut > 1 ? name.slice(0, cut) : "", mime]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </small>
+                          )}
+                          {mismatch && <small className="warning">Extension mismatch</small>}
+                        </span>
+                      </span>
+                      <span>
+                        {eid} · P{partition_id}
+                      </span>
+                      <span title={size + " bytes"}>{size == null ? "—" : bytes(size)}</span>
+                      <span title={date}>{date ? timestamp(date).replace(" UTC", "") : "—"}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              !busy &&
+              !error && (
+                <div className="file-empty">
+                  <FolderSearch size={24} />
+                  {results ? "No matching files" : "No indexed files"}
+                </div>
+              )
+            )}
+          </>
+        )}
+      </div>
+      {inspecting && (
+        <section className="inspector">
+          <button ref={back} className="btn btn-sm" onClick={returnToList} disabled={busy}>
+            <ArrowLeft size={14} /> {extractions ? "Extractions" : "Indexed files"}
+          </button>
+          <h2>{target?.name ?? preview?.original_path}</h2>
+          <div className="muted">
+            {evidence}{" "}
+            {partition != null && (
+              <>
+                · P{partition} · Inode {target?.inode ?? extraction?.inode}
+              </>
+            )}{" "}
+            {preview && (
+              <>
+                {" "}
+                · Extraction #{preview.extracted_file_id} {chip(preview.audit_id)}
+              </>
+            )}
+          </div>
+          {notice}
+          {target && (
+            <>
+              {selected && (
+                <dl>
+                  <dt>Size</dt>
+                  <dd>
+                    {selected[4] == null ? "Unknown" : selected[4].toLocaleString() + " bytes"}
+                  </dd>
+                  <dt>Modified</dt>
+                  <dd>{selected[5] ? timestamp(selected[5]) : "Unknown"}</dd>
+                  <dt>Signature</dt>
+                  <dd>
+                    {selected[7] || "Not available"}{" "}
+                    {selected[8] && <span className="warning">Extension mismatch</span>}{" "}
+                    {selected[9] && chip(selected[9])}
+                  </dd>
+                  {selected[6] && (
+                    <>
+                      <dt>SHA-256</dt>
+                      <dd>
+                        <CopyValue label="SHA-256" value={selected[6]} />
+                      </dd>
+                    </>
+                  )}
+                </dl>
+              )}
+              <p className="muted">
+                Extraction saves the entire file in this case. Deleted content may be missing or
+                overwritten.
+              </p>
+              <button
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void task(extract)}
+              >
+                Extract and preview
+              </button>
+              <form
+                className="actions"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void task(() => bookmark(target));
+                }}
+              >
+                <input
+                  className="input"
+                  style={{ flex: 1 }}
+                  aria-label="Bookmark label"
+                  placeholder="Optional bookmark label"
+                  value={label}
+                  maxLength={160}
+                  onChange={(e) => setLabel(e.target.value)}
+                />
+                <button className="btn" disabled={busy}>
+                  <Bookmark size={14} />
                   Bookmark file
                 </button>
-              </div>
+              </form>
             </>
           )}
           {preview && (
             <>
-              <strong>
-                #{preview.extracted_file_id} · {preview.original_path}
-              </strong>{" "}
-              {chip(preview.audit_id)}
-              <div className="muted mono">SHA-256 · {preview.sha256}</div>
+              <dl>
+                <dt>SHA-256</dt>
+                <dd>
+                  <CopyValue label="SHA-256" value={preview.sha256} />
+                </dd>
+              </dl>
               <div className="actions">
                 {(["text", "hex", "strings"] as const).map((m) => (
                   <button
                     key={m}
-                    className={"btn btn-sm " + (m === preview.mode ? "btn-primary" : "")}
+                    className="btn btn-sm"
+                    aria-pressed={m === preview.mode}
+                    disabled={busy}
                     onClick={() =>
                       void task(() => inspect(preview.extracted_file_id, m, preview.offset))
                     }
@@ -490,10 +797,14 @@ export function Files({
                 ))}
                 <button
                   className="btn btn-sm"
-                  disabled={!preview.offset}
+                  disabled={busy || !preview.offset}
                   onClick={() =>
                     void task(() =>
-                      inspect(preview.extracted_file_id, preview.mode, Math.max(0, preview.offset - 8192))
+                      inspect(
+                        preview.extracted_file_id,
+                        preview.mode,
+                        Math.max(0, preview.offset - 8192)
+                      )
                     )
                   }
                 >
@@ -502,7 +813,7 @@ export function Files({
                 {preview.offset + preview.bytes_read} / {preview.total_size_bytes} bytes
                 <button
                   className="btn btn-sm"
-                  disabled={preview.offset + preview.bytes_read >= preview.total_size_bytes}
+                  disabled={busy || preview.offset + preview.bytes_read >= preview.total_size_bytes}
                   onClick={() =>
                     void task(() =>
                       inspect(preview.extracted_file_id, preview.mode, preview.offset + 8192)
@@ -540,104 +851,13 @@ export function Files({
                   </div>
                 </>
               )}
-              <pre className="pre-box">{preview.content}</pre>
+              <pre className="pre-box" key={preview.mode + preview.offset}>
+                {preview.content}
+              </pre>
             </>
           )}
         </section>
       )}
-      {results && (
-        <section className="panel-card">
-          <div className="actions">
-            <strong>
-              {results.rows.length} {results.rows.length === 1 ? "file" : "files"} · page{" "}
-              {1 + page / 100}
-            </strong>
-            <button
-              className="btn btn-sm"
-              disabled={busy || !page}
-              onClick={() => void task(() => search(applied, page - 100))}
-            >
-              Previous page
-            </button>
-            <button
-              className="btn btn-sm"
-              disabled={busy || !results.truncated}
-              onClick={() => void task(() => search(applied, page + 100))}
-            >
-              Next page
-            </button>
-          </div>
-          <div className="table-wrap" style={{ maxHeight: 340 }}>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  {["Source", "Path", "Bytes", "Modified", "SHA-256", "Type"].map((h) => (
-                    <th key={h}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {results.rows.map(
-                  ([eid, partition_id, inode, name, size, date, sha, mime, mismatch, aid], i) => (
-                    <tr key={i}>
-                      <td>
-                        {eid} p{partition_id}
-                      </td>
-                      <td>
-                        <button
-                          className="fold mono"
-                          onClick={() => select({ partition_id, inode, name })}
-                        >
-                          {name}
-                        </button>
-                      </td>
-                      <td>{size}</td>
-                      <td>{date}</td>
-                      <td title={sha}>
-                        {sha?.slice(0, 12)} {aid && chip(aid)}
-                      </td>
-                      <td>
-                        {mime} {mismatch ? " · mismatch" : ""}
-                      </td>
-                    </tr>
-                  )
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
-      <section className="panel-card">
-        <div className="panel-header">
-          <strong>Extracted files ({files.length})</strong>
-          <button
-            className="btn"
-            disabled={busy || !ids.length || ids.length > 100}
-            onClick={() => void task(download)}
-          >
-            Export ZIP ({ids.length})
-          </button>
-        </div>
-        <p className="muted">
-          Select up to 100 files. Each export includes SHA-256 checks and a JSON manifest.
-        </p>
-        {files.map((f) => (
-          <div key={f.id} className="actions">
-            <input
-              aria-label={"Select extraction " + f.id}
-              type="checkbox"
-              checked={ids.includes(f.id)}
-              onChange={(e) =>
-                setIds(e.target.checked ? [...ids, f.id] : ids.filter((i) => i !== f.id))
-              }
-            />
-            <button className="fold mono" onClick={() => void task(() => inspect(f.id))}>
-              {f.evidence_id} · #{f.id} {f.original_path}
-            </button>
-            {chip(f.audit_id)}
-          </div>
-        ))}
-      </section>
     </div>
   );
 }

@@ -1,7 +1,17 @@
+import type { Root, RootContent } from "mdast";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useEffect, useRef, useState } from "react";
-import { Settings, Minimize2, Maximize2, Trash2 } from "lucide-react";
+import { IconButton } from "./Workspace";
+import {
+  ArrowDown,
+  ChevronRight,
+  ListTree,
+  Settings,
+  Minimize2,
+  Maximize2,
+  Trash2,
+} from "lucide-react";
 import { caseRequest, clearMessages, steerAgentRun, stopAgentRun, streamChat } from "../api/client";
 import {
   THINKING_LEVEL_OPTIONS,
@@ -112,28 +122,58 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
   return [argText, outcome].filter(Boolean).join(" | ");
 }
 
+// Transform prose only. Code, existing links and image URLs stay inert.
+function auditReferences() {
+  return (tree: Root) => {
+    function link(nodes: RootContent[]) {
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        if (node.type === "link" || node.type === "linkReference") continue;
+        if ("children" in node) link(node.children);
+        if (node.type !== "text") continue;
+        const pattern =
+          /\baudits?(?:[_\s]+ids?)?\s*[:=]?\s*#?\d+\b(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)#?\d+\b)*/gi;
+        const parts: RootContent[] = [];
+        let cursor = 0;
+        for (const match of node.value.matchAll(pattern)) {
+          const pos = match.index!;
+          const end = pos + match[0].length;
+          const bracketed = node.value[pos - 1] === "[" && node.value[end] === "]";
+          parts.push({ type: "text", value: node.value.slice(cursor, pos - (bracketed ? 1 : 0)) });
+          for (const [j, id] of (match[0].match(/\d+/g) ?? []).entries()) {
+            if (j) parts.push({ type: "text", value: " " });
+            parts.push({
+              type: "link",
+              url: "#audit-" + id,
+              children: [{ type: "text", value: id }],
+            });
+          }
+          cursor = end + (bracketed ? 1 : 0);
+        }
+        if (cursor) nodes.splice(i, 1, ...parts, { type: "text", value: node.value.slice(cursor) });
+      }
+    }
+    link(tree.children);
+  };
+}
+
 function Answer({ text, select }: { text: string; select: (id: number) => void }) {
-  // Only internal citations are interactive. Never fetch evidence-supplied URLs.
-  const linked = text
-    .split(/(`{3}[\s\S]*?`{3}|`[^`\n]*`)/g)
-    .map((part, i) =>
-      i % 2
-        ? part
-        : part.replace(/\b(audit(?:_id|\s+id)?\s*[:=#]?\s*(\d+))\b/gi, "[$1](#audit-$2)"),
-    )
-    .join("");
   return (
     <div className="answer">
       <Markdown
         skipHtml
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, auditReferences]}
         components={{
           img: ({ alt }) => <span>{alt}</span>,
           a: ({ href, children }) => {
             const match = href?.match(/^#audit-(\d+)$/);
             return match ? (
-              <button className="audit-chip" onClick={() => select(Number(match[1]))}>
-                audit #{match[1]}
+              <button
+                className="audit-chip"
+                aria-label={"Review audit " + match[1]}
+                onClick={() => select(Number(match[1]))}
+              >
+                #{match[1]}
               </button>
             ) : (
               <>{children}</>
@@ -141,7 +181,7 @@ function Answer({ text, select }: { text: string; select: (id: number) => void }
           },
         }}
       >
-        {linked}
+        {text}
       </Markdown>
     </div>
   );
@@ -158,7 +198,8 @@ function Activity({
   verbose: boolean;
   select: (id: number) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(verbose);
+  useEffect(() => setExpanded(verbose), [verbose]);
   const failures = trace.filter((t) => t.result?.error || t.result?.exit_code);
   if (!trace.length && !notes.length) return null;
   return (
@@ -169,15 +210,21 @@ function Activity({
         </div>
       ))}
       <button
-        className="fold"
+        className="fold activity-toggle"
         onClick={() => setExpanded(!expanded)}
-        aria-expanded={expanded || verbose}
+        aria-expanded={expanded}
       >
-        {expanded || verbose ? "▾" : "▸"} {trace.length} tool{" "}
-        {trace.length === 1 ? "call" : "calls"} ·{" "}
-        {trace.reduce((n, t) => n + (t.duration_ms || 0), 0)} ms
+        <ChevronRight size={14} />
+        {trace.length ? (
+          <>
+            {trace.length} tool {trace.length === 1 ? "call" : "calls"} ·{" "}
+            {(trace.reduce((n, t) => n + (t.duration_ms || 0), 0) / 1000).toFixed(1)}s
+          </>
+        ) : (
+          "Model notes"
+        )}
       </button>
-      {(expanded || verbose) && (
+      {expanded && (
         <>
           {trace.map((t, i) => (
             <details className="tool-card" key={i}>
@@ -243,9 +290,14 @@ export function AgentPanel({
   const [requests, setRequests] = useState(0);
   const [tokens, setTokens] = useState(0);
   const [verbose, setVerbose] = useState(false);
+  const [away, setAway] = useState(false);
+  const [option, setOption] = useState(0);
+  const [dismissed, setDismissed] = useState(false);
+  const editor = useRef<HTMLTextAreaElement>(null);
   const [wide, setWide] = useState(false);
   const [trace, setTrace] = useState<ToolTraceEntry[]>([]);
   const [notes, setNotes] = useState<string[]>([]);
+  const [steering, setSteering] = useState(false);
   const [steers, setSteers] = useState<string[]>([]);
   const [queued, setQueued] = useState("");
   const queue = useRef("");
@@ -253,6 +305,24 @@ export function AgentPanel({
   const follow = useRef(true);
   const request = useRef<AbortController | null>(null);
   const active = id || (checkpoint?.active ? checkpoint.id : "");
+  function review(id: number) {
+    setWide(false);
+    onSelectAuditId(id);
+  }
+  const choices =
+    !active && !checkpoint && !dismissed && /^\/\S*$/.test(input)
+      ? QUICK_PROMPTS.filter((q) => q.startsWith(input))
+      : [];
+  function choose(q: string) {
+    setInput(q + " ");
+    setOption(0);
+    editor.current?.focus();
+  }
+  function latest() {
+    follow.current = true;
+    setAway(false);
+    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
   const refresh = () =>
     caseRequest<Checkpoint | null>(caseName, "chat/checkpoint").then(setCheckpoint).catch(fail);
@@ -269,7 +339,7 @@ export function AgentPanel({
     return () => clearTimeout(timer);
   }, [checkpoint, busy]);
   useEffect(() => {
-    if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    if (follow.current) latest();
   }, [messages, trace, prompt, steers, verbose]);
   async function control(action: "stop" | "pause" | "end") {
     const target = active || checkpoint?.id;
@@ -434,8 +504,9 @@ export function AgentPanel({
   }
   async function submit() {
     const text = input.trim();
-    if (!text) return;
+    if (!text || steering) return;
     if (active) {
+      setSteering(true);
       setSteers((s) => [...s, "Queued · " + text]);
       try {
         await steerAgentRun(caseName, active, text);
@@ -443,6 +514,8 @@ export function AgentPanel({
       } catch (e) {
         fail(e);
         setSteers((s) => s.filter((t) => t !== "Queued · " + text));
+      } finally {
+        setSteering(false);
       }
     } else if (!busy && !checkpoint) {
       setInput("");
@@ -454,32 +527,21 @@ export function AgentPanel({
       <div className="agent-header">
         <div>
           <strong>Investigation</strong> <span className="scope">Entire case</span>
-          <div className="mono muted">{modelConfig.model}</div>
         </div>
         <div className="actions">
-          <select
-            className="select"
-            title="Thinking level"
-            aria-label="Thinking level"
-            disabled={busy || !!checkpoint}
-            value={modelConfig.thinkingLevel ?? "default"}
-            onChange={(e) =>
-              onUpdateModelConfig({
-                ...modelConfig,
-                thinkingLevel: e.target.value as ThinkingLevel,
-              })
-            }
+          <IconButton
+            label="Tool details (Ctrl+O)"
+            aria-pressed={verbose}
+            onClick={() => setVerbose(!verbose)}
           >
-            {THINKING_LEVEL_OPTIONS.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.shortLabel}
-              </option>
-            ))}
-          </select>
-          <button className="btn btn-sm" title="Model and rate limits" onClick={onOpenSettings}>
-            <Settings size={14} />
-          </button>
-          <button className="btn btn-sm" title="Toggle full width" onClick={() => setWide(!wide)}>
+            <ListTree size={16} />
+          </IconButton>
+          <button
+            className="btn btn-sm"
+            title="Toggle full width"
+            aria-pressed={wide}
+            onClick={() => setWide(!wide)}
+          >
             {wide ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
           </button>
           <button
@@ -503,14 +565,15 @@ export function AgentPanel({
         onScroll={(e) => {
           const n = e.currentTarget;
           follow.current = n.scrollHeight - n.scrollTop - n.clientHeight < 36;
+          setAway(!follow.current);
         }}
       >
-        {!messages.length && !busy && (
+        {!messages.length && !busy && !checkpoint && !choices.length && (
           <div className="welcome">
             <h3>What should we investigate?</h3>
 
             {QUICK_PROMPTS.map((q) => (
-              <button className="fold" key={q} onClick={() => setInput(q)}>
+              <button className="fold" key={q} onClick={() => choose(q)}>
                 <code>{q}</code> <span>{presets[q]}</span>
               </button>
             ))}
@@ -528,17 +591,22 @@ export function AgentPanel({
                     (t) => [t.step_reasoning, t.step_rationale].filter(Boolean) as string[],
                   )}
                   verbose={verbose}
-                  select={onSelectAuditId}
+                  select={review}
                 />
-                <Answer text={m.content} select={onSelectAuditId} />
+                <Answer text={m.content} select={review} />
               </>
             )}
           </article>
         ))}
+        {!busy && !checkpoint && messages.length > 0 && requests > 0 && (
+          <small className="muted">
+            Last run · {requests} requests · {tokens.toLocaleString()} tokens
+          </small>
+        )}
         {busy && (
           <>
             {prompt && <article className="turn user">{prompt}</article>}
-            <Activity trace={trace} notes={notes} verbose={verbose} select={onSelectAuditId} />
+            <Activity trace={trace} notes={notes} verbose={verbose} select={review} />
             {steers.map((s, i) => (
               <div className="rationale-text" key={i}>
                 {s}
@@ -547,6 +615,12 @@ export function AgentPanel({
           </>
         )}
       </div>
+      {away && (
+        <button className="btn btn-sm jump-latest" onClick={latest}>
+          <ArrowDown size={14} />
+          Latest
+        </button>
+      )}
       <div className="agent-composer">
         {error && (
           <div className="error-banner" role="alert">
@@ -590,8 +664,13 @@ export function AgentPanel({
         {(busy || active) && (
           <div className="live-status-bar" role="status">
             <span>
-              {step} {phase}
+              {step && "Step " + step + " · "} {phase}
               {until > 0 && <Countdown until={until} />}
+              {requests > 0 && (
+                <small>
+                  {requests} requests · {tokens.toLocaleString()} tokens
+                </small>
+              )}
             </span>
             <div className="actions">
               <button
@@ -625,34 +704,76 @@ export function AgentPanel({
             </button>
           </div>
         )}
-        {!active && input.startsWith("/") && (
-          <div className="actions">
-            {QUICK_PROMPTS.filter((q) => q.startsWith(input.trim())).map((q) => (
-              <button key={q} className="fold" onClick={() => setInput(q + " ")}>
-                {q}
+        {choices.length > 0 && (
+          <div
+            className="commands welcome"
+            id="commands"
+            role="listbox"
+            aria-label="Investigation presets"
+          >
+            {choices.map((q, i) => (
+              <button
+                type="button"
+                role="option"
+                id={"preset-" + i}
+                aria-selected={option === i}
+                key={q}
+                className="fold"
+                onClick={() => choose(q)}
+              >
+                <code>{q}</code>
+                <span>{presets[q]}</span>
               </button>
             ))}
-            <span className="muted">
-              {input.startsWith("/verify")
-                ? "Enter a finding number"
-                : input.startsWith("/timeline")
-                  ? "YYYY-MM-DD YYYY-MM-DD · UTC inclusive"
-                  : input.startsWith("/duplicates")
-                    ? "Hashes up to 100 files per volume for the initial comparison"
-                    : "Checks span all evidence sources"}
-            </span>
           </div>
         )}
+        {!active && /^\/(verify|timeline|duplicates)\s/.test(input) && (
+          <span className="muted">
+            {input.startsWith("/verify")
+              ? "Enter a finding number"
+              : input.startsWith("/timeline")
+                ? "YYYY-MM-DD YYYY-MM-DD · UTC inclusive"
+                : "Initial comparison hashes up to 100 files per volume"}
+          </span>
+        )}
         <textarea
+          ref={editor}
+          aria-label={active ? "Steer investigation" : "Investigation prompt"}
+          aria-controls={choices.length ? "commands" : undefined}
+          aria-activedescendant={choices.length ? "preset-" + option : undefined}
           className="textarea"
           rows={2}
           value={input}
           title="Enter to send, Shift+Enter for newline"
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            setOption(0);
+            setDismissed(false);
+            setInput(e.target.value);
+          }}
           placeholder={
             active ? "Steer the next model step…" : "Ask about this case or type / for presets…"
           }
           onKeyDown={(e) => {
+            if (choices.length && !e.nativeEvent.isComposing && !e.shiftKey) {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setDismissed(true);
+                return;
+              }
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                const next =
+                  (option + (e.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length;
+                setOption(next);
+                document.getElementById("preset-" + next)?.scrollIntoView({ block: "nearest" });
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && choices[option] !== input)) {
+                e.preventDefault();
+                choose(choices[option] || choices[0]);
+                return;
+              }
+            }
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               void submit();
@@ -660,16 +781,37 @@ export function AgentPanel({
           }}
         />
         <div className="actions composer-actions">
-          <button className="fold" title="Ctrl+O" onClick={() => setVerbose(!verbose)}>
-            {verbose ? "Compact" : "Details"}
+          <button
+            className="model-choice"
+            title={"Model and rate limits · " + modelConfig.model}
+            onClick={onOpenSettings}
+          >
+            <Settings size={13} />
+            <span>{modelConfig.model}</span>
           </button>
-          <span className="muted mono">
-            {tokens ? requests + " req · " + tokens.toLocaleString() + " tokens" : ""}
-          </span>
+          <select
+            className="select"
+            title="Thinking level"
+            aria-label="Thinking level"
+            disabled={busy || !!checkpoint}
+            value={modelConfig.thinkingLevel ?? "default"}
+            onChange={(e) =>
+              onUpdateModelConfig({
+                ...modelConfig,
+                thinkingLevel: e.target.value as ThinkingLevel,
+              })
+            }
+          >
+            {THINKING_LEVEL_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.shortLabel}
+              </option>
+            ))}
+          </select>
           {busy && active && (
             <button
               className="btn btn-sm"
-              disabled={!input.trim() || !!queued}
+              disabled={steering || !input.trim() || !!queued}
               title="Send after successful completion in this tab"
               onClick={() => {
                 queue.current = input.trim();
@@ -682,10 +824,11 @@ export function AgentPanel({
           )}
           <button
             className="btn btn-primary"
-            disabled={!input.trim() || (!active && (busy || !!checkpoint))}
+            title={active ? "Apply to the next model step" : "Send message"}
+            disabled={steering || !input.trim() || (!active && (busy || !!checkpoint))}
             onClick={() => void submit()}
           >
-            {active ? "Steer" : "Send"} ↵
+            {steering ? "Sending…" : active ? "Steer ↵" : "Send ↵"}
           </button>
         </div>
       </div>

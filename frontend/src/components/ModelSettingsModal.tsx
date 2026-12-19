@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { SetupDialog } from "./SetupDialog";
 import { RefreshCw } from "lucide-react";
 import { fetchProviderModels } from "../api/client";
 import {
@@ -24,284 +25,356 @@ const MODEL_PRESETS: Record<ProviderName, string[]> = {
   openai_compatible: ["qwen2.5-coder", "llama3.3"],
 };
 
-const CUSTOM_OPTION = "__custom__";
-
+const names: Record<ProviderName, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  gemini: "Gemini",
+  openai_compatible: "OpenAI-compatible endpoint",
+};
+const fields = {
+  rpm: "Requests per minute",
+  tpm: "Input tokens per minute",
+  daily: "Requests per 24 hours",
+  utilization: "Quota target (%)",
+  requests: "Requests per run",
+  tokens: "Tokens per run",
+  retries: "Retries per request",
+  wait_seconds: "Max wait per step (seconds)",
+};
+type Field = keyof typeof fields;
+function endpointError(value: string) {
+  try {
+    const url = new URL(value);
+    if ((url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password)
+      return "";
+  } catch {
+    /* Invalid or incomplete endpoint. */
+  }
+  return "Enter an HTTP or HTTPS endpoint without embedded credentials.";
+}
 export function ModelSettingsModal({
   config,
   providerStatus,
   onSave,
   onClose,
 }: ModelSettingsModalProps) {
-  const [provider, setProvider] = useState<ProviderName>(config.provider);
-  const [fetchedModels, setFetchedModels] = useState<string[] | null>(null);
-  const initialOptions = MODEL_PRESETS[config.provider];
-  const [selectedPreset, setSelectedPreset] = useState<string>(
-    initialOptions.includes(config.model) ? config.model : CUSTOM_OPTION,
-  );
-  const [customModel, setCustomModel] = useState<string>(
-    initialOptions.includes(config.model) ? "" : config.model,
-  );
-  const [apiKey, setApiKey] = useState(config.apiKey);
-  const [baseUrl, setBaseUrl] = useState(config.baseUrl);
-  const [limits, setLimits] = useState(config.limits ?? initialLimits(config.provider));
-  const [maxSteps, setMaxSteps] = useState<number>(config.maxSteps ?? 50);
-  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(
-    config.thinkingLevel ?? "default",
-  );
+  const [draft, setDraft] = useState(config);
+  const [others, setOthers] = useState<Partial<Record<ProviderName, ModelConfig>>>({});
+  const [showLimits, setShowLimits] = useState(false);
   const [fetching, setFetching] = useState(false);
-  const [fetchInfo, setFetchInfo] = useState<string | null>(null);
-  const [fetchError, setFetchError] = useState<string | null>(null);
-
-  const activeOptions = fetchedModels ?? MODEL_PRESETS[provider];
-
-  function handleProviderChange(nextProvider: ProviderName) {
-    setProvider(nextProvider);
-    setLimits(initialLimits(nextProvider));
-    setApiKey("");
-    setBaseUrl("");
-    setFetchedModels(null);
-    setFetchInfo(null);
-    setFetchError(null);
-    setSelectedPreset(MODEL_PRESETS[nextProvider][0]);
-    setCustomModel("");
+  const [models, setModels] = useState<string[]>();
+  const [error, setError] = useState("");
+  const { provider, model, baseUrl, apiKey } = draft;
+  const limits = { ...initialLimits(provider), ...draft.limits };
+  const custom = provider === "openai_compatible";
+  const endpoint = custom ? baseUrl.trim() : "";
+  const invalid = custom ? endpointError(endpoint) : "";
+  const configured = custom ? false : providerStatus?.providers[provider];
+  function clearList() {
+    setModels(undefined);
+    setError("");
   }
-
-  async function handleFetchModels() {
+  function changeProvider(next: ProviderName) {
+    setOthers({ ...others, [provider]: draft });
+    setDraft(
+      others[next] ?? {
+        provider: next,
+        model:
+          next === providerStatus?.default_provider
+            ? providerStatus.default_model
+            : MODEL_PRESETS[next][0],
+        apiKey: "",
+        baseUrl: "",
+        thinkingLevel: "default",
+        maxSteps: draft.maxSteps,
+      }
+    );
+    clearList();
+  }
+  async function fetchList() {
     setFetching(true);
-    setFetchError(null);
-    setFetchInfo(null);
+    clearList();
     try {
-      const models = await fetchProviderModels(provider, apiKey, baseUrl);
-      if (models.length === 0) {
-        setFetchError("Provider returned 0 models.");
-        return;
-      }
-      setFetchedModels(models);
-      const currentModel = selectedPreset === CUSTOM_OPTION ? customModel.trim() : selectedPreset;
-      if (currentModel && models.includes(currentModel)) {
-        setSelectedPreset(currentModel);
-      } else {
-        setSelectedPreset(models[0]);
-      }
-      setFetchInfo(`Loaded ${models.length} model(s) from ${provider}.`);
-    } catch (err) {
-      setFetchError(err instanceof Error ? err.message : "Failed to fetch models");
+      const result = await fetchProviderModels(provider, apiKey, endpoint);
+      if (result.length) setModels(result);
+      else setError("No models returned. You can still enter a model ID.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unable to load models");
     } finally {
       setFetching(false);
     }
   }
-
-  function handleSubmit(e: FormEvent) {
+  function submit(e: FormEvent) {
     e.preventDefault();
-    const resolvedModel =
-      selectedPreset === CUSTOM_OPTION ? customModel.trim() || activeOptions[0] : selectedPreset;
-    onSave({
-      provider,
-      model: resolvedModel,
-      apiKey: apiKey.trim(),
-      baseUrl: baseUrl.trim(),
-      maxSteps,
-      limits,
-      thinkingLevel,
-    });
+    if (invalid || !model.trim() || fetching) return;
+    onSave({ ...draft, limits, model: model.trim(), apiKey: apiKey.trim(), baseUrl: endpoint });
     onClose();
   }
-
+  function limit(key: Field) {
+    const quota = key === "rpm" || key === "tpm" || key === "daily";
+    const target = Math.max(1, Math.floor((limits[key] * limits.utilization) / 100));
+    return (
+      <label key={key}>
+        {fields[key]}
+        <input
+          type="number"
+          required
+          min={key === "utilization" ? 1 : 0}
+          max={
+            key === "utilization"
+              ? 100
+              : key === "retries"
+                ? 10
+                : key === "wait_seconds"
+                  ? 3600
+                  : Number.MAX_SAFE_INTEGER
+          }
+          className="input"
+          value={Number.isNaN(limits[key]) ? "" : limits[key]}
+          onChange={(e) =>
+            setDraft({ ...draft, limits: { ...limits, [key]: e.target.valueAsNumber } })
+          }
+        />
+        {quota && (
+          <small>
+            {limits[key] && limits.utilization
+              ? "Effective limit · " + target.toLocaleString()
+              : "No local limit"}
+          </small>
+        )}
+      </label>
+    );
+  }
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <div className="panel-header">
-          <span className="panel-title">Model &amp; API Key Settings</span>
-          <button type="button" className="btn btn-sm" onClick={onClose}>
-            Close
+    <SetupDialog
+      title="Model settings"
+      close={onClose}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            className="btn btn-primary"
+            form="model-form"
+            disabled={fetching || !!invalid || !model.trim()}
+          >
+            Save settings
+          </button>
+        </>
+      }
+    >
+      <form
+        id="model-form"
+        onSubmit={submit}
+        onInvalid={(e) => {
+          const field = e.target as HTMLInputElement;
+          setShowLimits(!!field.closest(".limit-fields"));
+          requestAnimationFrame(() => field.focus());
+        }}
+      >
+        <div className="segmented setup-switch">
+          <button type="button" aria-pressed={!showLimits} onClick={() => setShowLimits(false)}>
+            Connection
+          </button>
+          <button type="button" aria-pressed={showLimits} onClick={() => setShowLimits(true)}>
+            Limits & budgets
           </button>
         </div>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Keys entered here stay in browser sessionStorage for this tab only. Leave blank to use
-          keys configured in <span className="mono">.env</span>.
-        </p>
-        {providerStatus && (
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
-            {(["openai", "anthropic", "gemini"] as const).map((name) => (
-              <span
-                key={name}
-                className={`badge ${
-                  providerStatus.providers[name] ? "badge-verified" : "badge-unverified"
-                }`}
-              >
-                {name}: {providerStatus.providers[name] ? ".env ready" : "not set"}
-              </span>
+        <fieldset hidden={showLimits}>
+          <label htmlFor="model-provider">Provider</label>
+          <select
+            className="select"
+            id="model-provider"
+            disabled={fetching}
+            value={provider}
+            onChange={(e) => changeProvider(e.target.value as ProviderName)}
+          >
+            {Object.entries(names).map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
             ))}
-          </div>
-        )}
-        {fetchError && <div className="error-banner">{fetchError}</div>}
-        <form onSubmit={handleSubmit}>
-          <div className="form-field">
-            <label htmlFor="model-provider">Provider</label>
-            <select
-              id="model-provider"
-              className="select"
-              value={provider}
-              onChange={(e) => handleProviderChange(e.target.value as ProviderName)}
-            >
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="gemini">Gemini (Google AI)</option>
-              <option value="openai_compatible">OpenAI-Compatible Endpoint</option>
-            </select>
-          </div>
-          <div className="form-field">
-            <label htmlFor="model-preset">Model</label>
-            <div style={{ display: "flex", gap: 6 }}>
-              <select
-                id="model-preset"
-                className="select mono"
-                style={{ flex: 1 }}
-                value={selectedPreset}
-                onChange={(e) => setSelectedPreset(e.target.value)}
-              >
-                {activeOptions.map((modelId) => (
-                  <option key={modelId} value={modelId}>
-                    {modelId}
-                  </option>
-                ))}
-                <option value={CUSTOM_OPTION}>Custom model ID...</option>
-              </select>
-              <button
-                type="button"
-                className="btn"
-                disabled={fetching}
-                onClick={() => void handleFetchModels()}
-              >
-                <RefreshCw size={13} />
-                <span>{fetching ? "Fetching..." : "Fetch Models"}</span>
-              </button>
-            </div>
-            {fetchInfo && (
-              <div className="muted mono" style={{ fontSize: 11, marginTop: 4 }}>
-                {fetchInfo}
-              </div>
-            )}
-          </div>
-          {selectedPreset === CUSTOM_OPTION && (
-            <div className="form-field">
-              <label htmlFor="model-custom-name">Custom Model ID</label>
+          </select>
+          {custom && (
+            <>
+              <label htmlFor="model-base-url">Endpoint URL</label>
               <input
-                id="model-custom-name"
                 className="input mono"
-                placeholder="Enter exact model ID"
-                value={customModel}
-                onChange={(e) => setCustomModel(e.target.value)}
-              />
-            </div>
-          )}
-          <div className="form-field">
-            <label htmlFor="model-api-key">API Key (session only)</label>
-            <input
-              id="model-api-key"
-              type="password"
-              className="input mono"
-              placeholder="sk-... or leave blank for server env"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-            />
-          </div>
-          {provider === "openai_compatible" && (
-            <div className="form-field">
-              <label htmlFor="model-base-url">Base URL</label>
-              <input
                 id="model-base-url"
-                className="input mono"
+                type="url"
+                disabled={fetching}
+                required
                 placeholder="http://localhost:11434/v1"
                 value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
+                onChange={(e) => {
+                  setDraft({ ...draft, baseUrl: e.target.value, apiKey: "" });
+                  clearList();
+                }}
               />
-            </div>
+              {invalid && endpoint && <small className="setup-error">{invalid}</small>}
+            </>
           )}
-          <div className="form-field">
-            <label htmlFor="model-thinking-level">Thinking Level</label>
-            <select
-              id="model-thinking-level"
-              className="select"
-              value={thinkingLevel}
-              onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
+          <label htmlFor="model-api-key">
+            API key{" "}
+            <small>
+              {apiKey.trim()
+                ? "Tab override"
+                : custom
+                  ? "Endpoint only"
+                  : configured
+                    ? "Server key available"
+                    : configured === false
+                      ? "No server key"
+                      : "Server status unknown"}
+            </small>
+          </label>
+          <input
+            className="input mono"
+            type="password"
+            id="model-api-key"
+            autoComplete="off"
+            disabled={fetching}
+            value={apiKey}
+            placeholder={
+              custom
+                ? "Optional for local servers"
+                : configured
+                  ? "Leave blank to use the server key"
+                  : "Enter a key for this tab"
+            }
+            onChange={(e) => {
+              setDraft({ ...draft, apiKey: e.target.value });
+              clearList();
+            }}
+          />
+          <small>
+            {custom
+              ? "Blank sends the placeholder “local”. Changing the endpoint clears this key."
+              : "Keys entered here are saved for this tab. Set a shared key in the project’s .env file."}
+          </small>
+          <label htmlFor="model-id">Model ID</label>
+          <div className="setup-line">
+            <input
+              id="model-id"
+              className="input mono"
+              list="model-options"
+              required
+              autoComplete="off"
+              value={model}
+              placeholder="Enter a model ID"
+              onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+            />
+            <datalist id="model-options">
+              {(models ?? MODEL_PRESETS[provider]).map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+            <button
+              className="btn"
+              type="button"
+              onClick={() => void fetchList()}
+              disabled={!!invalid || fetching}
             >
-              {THINKING_LEVEL_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
+              <RefreshCw className={fetching ? "spinning" : ""} size={14} />
+              {fetching ? "Fetching…" : "Fetch models"}
+            </button>
+          </div>
+          {models && (
+            <select
+              aria-label="Fetched models"
+              value=""
+              className="select"
+              onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+            >
+              <option disabled value="">
+                Choose from {models.length} available models
+              </option>
+              {models.map((m) => (
+                <option value={m} key={m}>
+                  {m}
                 </option>
               ))}
             </select>
-            <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-              Maps to reasoning_effort (Gemini/OpenAI) or thinking budget_tokens (Anthropic).
+          )}
+          {error && (
+            <div role="alert" className="error-banner">
+              {error}
             </div>
+          )}
+          <div className="setup-pair">
+            <label>
+              Thinking level
+              <select
+                id="model-thinking-level"
+                className="select"
+                value={draft.thinkingLevel ?? "default"}
+                onChange={(e) =>
+                  setDraft({ ...draft, thinkingLevel: e.target.value as ThinkingLevel })
+                }
+              >
+                {THINKING_LEVEL_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.shortLabel}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Max steps per turn
+              <input
+                className="input"
+                id="model-max-steps"
+                type="number"
+                min={1}
+                max={200}
+                required
+                value={draft.maxSteps ?? ""}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    maxSteps: e.target.value ? Number(e.target.value) : undefined,
+                  })
+                }
+              />
+            </label>
           </div>
-          <div className="form-field">
-            <label htmlFor="model-max-steps">Max Agent Steps per Turn</label>
-            <select
-              id="model-max-steps"
-              className="select mono"
-              value={maxSteps}
-              onChange={(e) => setMaxSteps(Number(e.target.value))}
-            >
-              <option value={25}>25 steps</option>
-              <option value={50}>50 steps (default)</option>
-              <option value={100}>100 steps</option>
-              <option value={200}>200 steps</option>
-            </select>
+        </fieldset>
+        <fieldset hidden={!showLimits} className="limit-fields">
+          <strong>
+            {names[provider]} · {model}
+          </strong>
+          <h3>Provider quotas</h3>
+          <small>
+            {provider === "gemini" ? "The Gemini starting quota is an estimate. " : ""}These limits
+            apply across cases on this server. Zero disables a quota.
+          </small>
+          <div className="setup-pair">
+            {limit("rpm")}
+            {limit("tpm")}
+            {limit("daily")}
+            {limit("utilization")}
           </div>
-          <details className="limits">
-            <summary>Rate limits &amp; investigation budgets</summary>
-            <p className="muted">
-              Set quotas to match your provider. The Gemini starting value is a local estimate. Zero
-              disables a quota or run budget. Token counts are estimates. Retries count as requests.
-            </p>
-            <div className="split-grid">
-              {Object.entries({
-                rpm: "Requests / minute",
-                tpm: "Input tokens / minute",
-                daily: "Requests / 24 hours",
-                utilization: "Quota target (%)",
-                requests: "Requests / run",
-                tokens: "Tokens / run",
-                retries: "Retries per request",
-                wait_seconds: "Max wait (seconds)",
-              }).map(([field, label]) => {
-                const key = field as keyof typeof limits;
-                return (
-                  <label className="form-field" key={key}>
-                    {label}
-                    <input
-                      className="input mono"
-                      type="number"
-                      min={key === "utilization" ? 1 : 0}
-                      max={
-                        key === "utilization"
-                          ? 100
-                          : key === "retries"
-                            ? 10
-                            : key === "wait_seconds"
-                              ? 3600
-                              : undefined
-                      }
-                      value={limits[key]}
-                      onChange={(e) => setLimits({ ...limits, [key]: Number(e.target.value) })}
-                    />
-                  </label>
-                );
-              })}
-            </div>
-          </details>
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="submit" className="btn btn-primary">
-              Save Settings
-            </button>
+          <h3>Investigation budgets</h3>
+          <small>
+            Zero disables a run cap. Retries count as requests. Token counts are estimates.
+          </small>
+          <div className="setup-pair">
+            {limit("requests")}
+            {limit("tokens")}
+            {limit("retries")}
+            {limit("wait_seconds")}
           </div>
-        </form>
-      </div>
-    </div>
+          <small>Set retries or wait time to zero to pause immediately on throttling.</small>
+          <button
+            className="btn btn-sm"
+            type="button"
+            onClick={() => setDraft({ ...draft, limits: initialLimits(provider) })}
+          >
+            Restore default limits
+          </button>
+        </fieldset>
+      </form>
+    </SetupDialog>
   );
 }

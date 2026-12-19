@@ -1,6 +1,10 @@
-import { useState, useEffect } from "react";
-import { caseRequest, updateFindingStatus } from "../api/client";
-import type { Citation, Finding, FindingStatus, CaseSummary } from "../api/types";
+import { useState, useEffect, useRef, useLayoutEffect } from "react";
+import { caseRequest } from "../api/client";
+import type { Citation, Finding, CaseSummary } from "../api/types";
+
+import { ArrowLeft, Bookmark } from "lucide-react";
+import { FindingReview, type useFindingReviews } from "./FindingsBoard";
+import { CopyValue, timestamp } from "./Workspace";
 
 export function Coverage({
   report,
@@ -9,53 +13,88 @@ export function Coverage({
   report: CaseSummary["coverage"];
   open: (id: number) => void;
 }) {
+  const [filter, setFilter] = useState("all");
+  const { sources, intake_errors } = report;
+  const indexed = sources.filter((s) => s.rows !== null);
+  const missing = sources.filter((s) => s.rows === null);
+  const pending = indexed.filter((s) => !s.last_query);
+  const rows =
+    filter === "missing"
+      ? missing
+      : filter === "pending"
+        ? pending
+        : filter === "indexed"
+          ? indexed
+          : [...indexed, ...missing];
   return (
-    <section className="panel-card">
-      <h3>Artifact coverage</h3>
-      <p className="muted">
-        A query reference records activity. Review scope depends on the query. Older queries may be
-        untracked. An unavailable index does not establish absence.
-      </p>
-      {report.intake_errors.length > 0 && (
-        <details className="error-banner">
-          <summary>
-            {report.intake_errors.length} intake commands returned a nonzero exit code
-          </summary>
-          {report.intake_errors.map((id) => (
-            <button key={id} className="audit-chip" onClick={() => open(id)}>
+    <section className="review-page">
+      <div className="review-heading">
+        <h2>Artifact coverage</h2>
+        <span className="muted">Entire case</span>
+      </div>
+      <div className="review-heading">
+        <strong>
+          {indexed.length} of {sources.length} tables indexed
+        </strong>
+        <select
+          aria-label="Coverage filter"
+          className="select"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+        >
+          <option value="all">All tables</option>
+          <option value="indexed">Indexed · {indexed.length}</option>
+          <option value="pending">Indexed without a tracked query · {pending.length}</option>
+          <option value="missing">Not indexed · {missing.length}</option>
+        </select>
+      </div>
+      {intake_errors.length > 0 && (
+        <div className="actions intake-exits">
+          Nonzero intake exits{" "}
+          {intake_errors.map((id) => (
+            <button className="audit-chip" key={id} onClick={() => open(id)}>
               #{id}
             </button>
           ))}
-        </details>
+        </div>
       )}
-      <div className="table-wrap">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>Source</th>
-              <th>Indexed rows</th>
-              <th>Latest tracked query</th>
+      <p className="muted">
+        A tracked query may cover only a sample. An unavailable index cannot establish that evidence
+        is absent.
+      </p>
+      <table className="coverage-list">
+        <thead>
+          <tr>
+            <th>Table</th>
+            <th>Rows</th>
+            <th>Last tracked query</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((s) => (
+            <tr key={s.table}>
+              <td className="mono">{s.table}</td>
+              <td>
+                {s.rows === null ? (
+                  <span className="muted">Not indexed</span>
+                ) : (
+                  s.rows.toLocaleString()
+                )}
+              </td>
+              <td>
+                {s.last_query ? (
+                  <button className="audit-chip" onClick={() => open(s.last_query!)}>
+                    audit #{s.last_query}
+                  </button>
+                ) : (
+                  <span className="muted">{s.rows === null ? "—" : "None recorded"}</span>
+                )}
+              </td>
             </tr>
-          </thead>
-          <tbody>
-            {report.sources.map((s) => (
-              <tr key={s.table}>
-                <td className="mono">{s.table}</td>
-                <td>{s.rows?.toLocaleString() ?? "Not indexed"}</td>
-                <td>
-                  {s.last_query ? (
-                    <button className="audit-chip" onClick={() => open(s.last_query!)}>
-                      audit #{s.last_query}
-                    </button>
-                  ) : (
-                    "No recorded query"
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+          ))}
+        </tbody>
+      </table>
+      {!rows.length && <p className="muted">No tables match this filter.</p>}
     </section>
   );
 }
@@ -138,7 +177,9 @@ function Result({
             </tbody>
           </table>
         </div>
-        <p className="muted">{value.rows.length} returned rows</p>
+        <p className="muted">
+          {value.rows.length} {value.rows.length === 1 ? "row" : "rows"} returned
+        </p>
       </>
     );
   return (
@@ -152,6 +193,8 @@ export function Review({
   caseName,
   id,
   findings,
+  reviews,
+  back,
   close,
   refresh,
   select,
@@ -161,6 +204,8 @@ export function Review({
   caseName: string;
   id: number;
   findings: Finding[];
+  reviews: ReturnType<typeof useFindingReviews>;
+  back?: () => void;
   close: () => void;
   refresh: () => void;
   select: (id: number) => void;
@@ -174,15 +219,14 @@ export function Review({
     matches: boolean;
     result: { audit_id: number };
   }>();
-  const [notes, setNotes] = useState<Record<number, string>>({});
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [bookmarked, setBookmarked] = useState(false);
   const path = "audit/" + id;
-  useEffect(() => {
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
-    };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
-  }, [close]);
+  useLayoutEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
   useEffect(() => {
     void caseRequest<Citation>(caseName, path)
       .then(setCitation)
@@ -200,49 +244,91 @@ export function Review({
       setBusy(false);
     }
   }
-  function review(f: Finding, status: FindingStatus) {
-    void action(async () => {
-      await updateFindingStatus(caseName, f.id, status, notes[f.id] || "");
-      setNotes((n) => ({ ...n, [f.id]: "" }));
-    });
-  }
   const entry = citation?.entry;
+  const linked = findings.filter((f) => f.audit_ids.includes(id));
   return (
-    <div className="modal-backdrop review-backdrop" onClick={close}>
-      <aside
-        className="drawer"
-        role="dialog"
-        aria-label="Review evidence"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="panel-header">
-          <h3>Audit #{id} · Evidence review</h3>
-          <button className="btn" onClick={close}>
+    <dialog
+      ref={dialog}
+      className="modal-backdrop review-backdrop"
+      aria-label="Review evidence"
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) close();
+      }}
+    >
+      <aside className="drawer">
+        <header className="review-heading">
+          {back && (
+            <button className="btn btn-sm" onClick={back}>
+              <ArrowLeft size={14} />
+              Back
+            </button>
+          )}
+          <h2>Audit #{id}</h2>
+          <button className="btn btn-sm" onClick={close}>
             Close
           </button>
         </header>
-        {error && <div className="error-banner">{error}</div>}
+        {error && (
+          <div role="alert" className="error-banner">
+            {error}
+          </div>
+        )}
         {!entry && !error && <p>Loading evidence…</p>}
         {entry && citation && (
           <>
-            <div className="muted mono">
-              {entry.evidence_id || "Case"} · {entry.timestamp_utc} · {entry.initiator} · exit{" "}
-              {entry.exit_code}
+            <h3>{entry.tool_name.replaceAll("_", " ")}</h3>
+            <div className="muted" title={entry.timestamp_utc}>
+              {entry.evidence_id || "Case"} · {entry.initiator} · {timestamp(entry.timestamp_utc)} ·{" "}
+              {entry.duration_ms} ms ·{" "}
+              <span className={entry.exit_code ? "warn" : ""}>Exit {entry.exit_code}</span>
             </div>
-            <pre className="pre-box">{entry.command_line}</pre>
-            <div className="mono muted">Output SHA-256 · {entry.output_sha256}</div>
+            <pre className="pre-box recorded-command">{entry.command_line}</pre>
             <div className="actions">
-              <input
-                className="input"
-                placeholder="Bookmark tags"
-                maxLength={160}
-                value={tag}
-                onChange={(e) => setTag(e.target.value)}
-              />
-              <button
-                className="btn"
-                disabled={!tag.trim() || busy}
-                onClick={() =>
+              {linked.length > 0 && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() =>
+                    dialog.current
+                      ?.querySelector(".finding-review")
+                      ?.scrollIntoView({ block: "start" })
+                  }
+                >
+                  Linked findings · {linked.length}
+                </button>
+              )}
+              {citation.file_id && (
+                <button className="btn btn-sm" onClick={() => focus(citation.file_id!)}>
+                  Inspect file
+                </button>
+              )}
+              {citation.replayable && (
+                <button
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={() =>
+                    void action(async () => {
+                      setComparison(undefined);
+                      setComparison(await caseRequest(caseName, path + "/reproduce", "POST"));
+                    })
+                  }
+                >
+                  Re-run read-only check
+                </button>
+              )}
+            </div>
+            <details className="audit-info">
+              <summary>Output hash and bookmark</summary>
+              <div>Output SHA-256</div>
+              <CopyValue value={entry.output_sha256} label="output SHA-256" />
+              <form
+                className="actions"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (busy || !tag.trim()) return;
                   void action(async () => {
                     await caseRequest(caseName, "bookmarks", "POST", {
                       kind: "audit",
@@ -250,145 +336,83 @@ export function Review({
                       audit_id: id,
                     });
                     setTag("");
-                  })
-                }
+                    setBookmarked(true);
+                  });
+                }}
               >
-                Bookmark audit
-              </button>
-              {citation.file_id && (
-                <button className="btn" onClick={() => focus(citation.file_id!)}>
-                  Inspect file
+                <input
+                  className="input"
+                  aria-label="Bookmark label"
+                  placeholder="Bookmark label"
+                  maxLength={160}
+                  value={tag}
+                  onChange={(e) => {
+                    setBookmarked(false);
+                    setTag(e.target.value);
+                  }}
+                />
+                <button className="btn btn-sm" disabled={busy || !tag.trim()}>
+                  <Bookmark size={14} />
+                  Bookmark audit
                 </button>
+                {bookmarked && <span role="status">Saved</span>}
+              </form>
+            </details>
+            {busy && <p role="status">Working…</p>}
+            <div className="review-heading">
+              <h3>Recorded result</h3>
+              {citation.hash_matches === true && (
+                <span className="success">Saved result matches audit hash</span>
               )}
             </div>
-            <h4>Recorded result</h4>
             {citation.hash_matches === false && (
-              <div className="error-banner">
+              <div role="alert" className="error-banner">
                 Saved result differs from the audited hash. Reproduce this check before relying on
                 it.
               </div>
             )}
-            {citation.hash_matches === true && (
-              <p className="muted">Saved result matches the audited SHA-256.</p>
+            {citation.result != null && (
+              <input
+                className="input highlight-input"
+                aria-label="Highlight exact text"
+                placeholder="Highlight exact text"
+                value={highlight}
+                onChange={(e) => setHighlight(e.target.value)}
+              />
             )}
-            <input
-              className="input"
-              placeholder="Highlight exact text"
-              value={highlight}
-              onChange={(e) => setHighlight(e.target.value)}
-            />
             <Result highlight={highlight} data={citation.result} focus={focus} />
-            <div className="actions">
-              {citation.file_id && (
-                <a
-                  className="btn"
-                  download
-                  href={
-                    "/api/cases/" +
-                    encodeURIComponent(caseName) +
-                    "/extracted/" +
-                    citation.file_id +
-                    "/raw"
-                  }
-                >
-                  Download original extraction
-                </a>
-              )}
-              {citation.replayable && (
-                <button
-                  className="btn"
-                  disabled={busy}
-                  onClick={() =>
-                    void action(async () =>
-                      setComparison(await caseRequest(caseName, path + "/reproduce", "POST")),
-                    )
-                  }
-                >
-                  Re-run read-only check
-                </button>
-              )}
-            </div>
+            {citation.file_id && (
+              <a
+                className="btn btn-sm"
+                download
+                href={
+                  "/api/cases/" +
+                  encodeURIComponent(caseName) +
+                  "/extracted/" +
+                  citation.file_id +
+                  "/raw"
+                }
+              >
+                Download original extraction
+              </a>
+            )}
             {comparison && (
               <>
-                <h4>
+                <h4 role="status" className={comparison.matches ? "success" : "warn"}>
                   {comparison.matches ? "Output hash matched" : "Output hash changed"} ·{" "}
                   <button className="audit-chip" onClick={() => select(comparison.result.audit_id)}>
-                    audit #{comparison.result.audit_id}
+                    Audit #{comparison.result.audit_id}
                   </button>
                 </h4>
-                <Result highlight={highlight} data={comparison.result} />
+                <Result highlight={highlight} data={comparison.result} focus={focus} />
               </>
             )}
-            {findings
-              .filter((f) => f.audit_ids.includes(id))
-              .map((f) => (
-                <section className="panel-card" key={f.id}>
-                  <strong>
-                    Finding #{f.id} · {f.title}
-                  </strong>{" "}
-                  <span className={"badge badge-" + f.status}>{f.status}</span>
-                  <p>
-                    <b>Observation</b> {f.observation}
-                  </p>
-                  <p>
-                    <b>Assessment</b> {f.assessment}
-                  </p>
-                  <pre className="pre-box">{JSON.stringify(f.artifact_ref, null, 2)}</pre>
-                  {f.audit_ids.map((a) => (
-                    <button
-                      key={a}
-                      disabled={a === id}
-                      className="audit-chip"
-                      onClick={() => select(a)}
-                    >
-                      audit #{a}
-                    </button>
-                  ))}
-                  <p className="muted">
-                    A matching result alone does not establish the assessment. Review all citations
-                    before verifying.
-                  </p>
-                  <textarea
-                    className="textarea"
-                    placeholder="Analyst note or limitations"
-                    value={notes[f.id] || ""}
-                    onChange={(e) => setNotes({ ...notes, [f.id]: e.target.value })}
-                  />
-                  <div className="actions">
-                    <button
-                      className="btn"
-                      disabled={busy || !notes[f.id]?.trim()}
-                      onClick={() => review(f, f.status)}
-                    >
-                      Save note
-                    </button>
-                    {(["verified", "rejected", "unverified"] as const).map(
-                      (status, i) =>
-                        status !== f.status && (
-                          <button
-                            key={status}
-                            className="btn"
-                            disabled={busy}
-                            onClick={() => review(f, status)}
-                          >
-                            {["Verify", "Reject", "Reset"][i]}
-                          </button>
-                        ),
-                    )}
-                  </div>
-                  {f.reviews.map((r, i) => (
-                    <p key={i}>
-                      <span className="mono muted">
-                        {r.timestamp_utc} · {r.status}
-                      </span>{" "}
-                      {r.note}
-                    </p>
-                  ))}
-                </section>
-              ))}
+            {linked.map((f) => (
+              <FindingReview key={f.id} finding={f} current={id} reviews={reviews} open={select} />
+            ))}
           </>
         )}
       </aside>
-    </div>
+    </dialog>
   );
 }

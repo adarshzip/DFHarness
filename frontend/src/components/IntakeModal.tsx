@@ -1,278 +1,455 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { FolderOpen } from "lucide-react";
+import { CheckCircle2, FolderOpen, HardDrive, LoaderCircle, TriangleAlert } from "lucide-react";
 import { getIntakeJob, inspectImagePath, pickImageDialog, startIntakeJob } from "../api/client";
-import type { PathInspectResult } from "../api/types";
+import type { IntakeJob, PathInspectResult } from "../api/types";
+import { bytes, Disclosure } from "./Workspace";
+import { SetupDialog } from "./SetupDialog";
 
-interface IntakeModalProps {
-  targetCase?: string;
-  onClose: () => void;
-  onSuccess: (caseName: string) => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes / 1024;
-  let idx = 0;
-  while (value >= 1024 && idx < units.length - 1) {
-    value /= 1024;
-    idx += 1;
+const storageKey = "dfharness_intake_v1";
+type Ticket = { id: string; started: number };
+function restore(): Ticket | undefined {
+  try {
+    const t = JSON.parse(sessionStorage.getItem(storageKey) || "null");
+    if (typeof t?.id === "string" && Number.isFinite(t.started)) return t;
+  } catch {
+    /* Session storage may be unavailable. */
   }
-  return `${value.toFixed(2)} ${units[idx]}`;
+}
+function describe(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }
 
-export function IntakeModal({ targetCase, onClose, onSuccess }: IntakeModalProps) {
-  const [imagePath, setImagePath] = useState("");
-  const [caseName, setCaseName] = useState(targetCase || "");
+// Only the job reference survives reload. Polling never resubmits an image.
+export function useIntake(onFinish: (name: string) => void) {
+  const [ticket, setTicket] = useState(restore);
+  const [job, setJob] = useState<IntakeJob>();
+  const [lost, setLost] = useState("");
+  const [retry, setRetry] = useState(0);
+  const finish = useRef(onFinish);
+  finish.current = onFinish;
+  const running = !!ticket && (!job || job.status === "running");
+  function track(next?: IntakeJob) {
+    const ref = next ? { id: next.job_id, started: Date.now() } : undefined;
+    try {
+      if (ref) sessionStorage.setItem(storageKey, JSON.stringify(ref));
+      else sessionStorage.removeItem(storageKey);
+    } catch {
+      /* Continue tracking in memory. */
+    }
+    setLost("");
+    setTicket(ref);
+    setJob(next);
+  }
+  useEffect(() => {
+    if (job && job.status !== "running") finish.current(job.case_name);
+  }, [job]);
+  useEffect(() => {
+    if (!ticket || !running) return;
+    let stopped = false,
+      failures = 0;
+    let timer: number;
+    let controller: AbortController | undefined;
+    async function poll(id: string) {
+      controller = new AbortController();
+      const timeout = window.setTimeout(() => controller?.abort(), 12000);
+      try {
+        const latest = await getIntakeJob(id, controller.signal);
+        if (stopped) return;
+        failures = 0;
+        setLost("");
+        setJob(latest);
+        if (latest.status !== "running") return;
+      } catch (e) {
+        if (stopped) return;
+        failures++;
+        setLost(controller.signal.aborted ? "Status check timed out." : describe(e));
+      } finally {
+        clearTimeout(timeout);
+      }
+      timer = window.setTimeout(() => void poll(id), Math.min(15000, 1000 * 2 ** failures));
+    }
+    void poll(ticket.id);
+    return () => {
+      stopped = true;
+      controller?.abort();
+      clearTimeout(timer);
+    };
+  }, [ticket, running, retry]);
+  const partial = job?.result?.status === "partial";
+  const status = lost
+    ? "Status unavailable"
+    : running
+      ? "Processing image"
+      : job?.status === "failed"
+        ? "Intake failed"
+        : partial
+          ? "Partially indexed"
+          : "Intake complete";
+  return {
+    ticket,
+    job,
+    lost,
+    running,
+    partial,
+    status,
+    track,
+    reconnect: () => setRetry((n) => n + 1),
+  };
+}
+
+type Props = {
+  visible: boolean;
+  targetCase?: string;
+  existing: string[];
+  onClose: () => void;
+  monitor: ReturnType<typeof useIntake>;
+  openCase: (name: string) => void;
+};
+function Elapsed({ started }: { started: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.floor((now - started) / 1000));
+  return (
+    <span className="mono muted">
+      {Math.floor(seconds / 60)}m {seconds % 60}s
+    </span>
+  );
+}
+function IntakeProgress({
+  monitor,
+  onClose,
+  openCase,
+  canEdit,
+}: { canEdit: boolean } & Pick<Props, "monitor" | "onClose" | "openCase">) {
+  const { job, running, partial, status, lost, ticket, track, reconnect } = monitor;
+  const failed = job?.status === "failed";
+  const logs = job?.logs ?? [];
+  const latest = logs
+    .filter((line) => line.startsWith("[intake] "))
+    .at(-1)
+    ?.slice(9);
+  const result = job?.result;
+  const Icon = lost || partial || failed ? TriangleAlert : running ? LoaderCircle : CheckCircle2;
+  const done = () => {
+    track();
+    onClose();
+  };
+  return (
+    <SetupDialog
+      title={status}
+      subtitle={job?.case_name}
+      close={running ? onClose : done}
+      closeLabel={running ? "Hide progress" : "Close"}
+      footer={
+        <>
+          {running ? (
+            <>
+              {lost && (
+                <button
+                  className="btn"
+                  onClick={() => {
+                    if (confirm("Stop tracking this job? Processing may continue on the server."))
+                      done();
+                  }}
+                >
+                  Stop tracking
+                </button>
+              )}
+              <button className="btn" onClick={onClose}>
+                Hide progress
+              </button>
+              {lost && (
+                <button className="btn btn-primary" onClick={reconnect}>
+                  Check now
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button className="btn" onClick={done}>
+                Close
+              </button>
+              {failed
+                ? canEdit && (
+                    <button className="btn" onClick={() => track()}>
+                      Review details
+                    </button>
+                  )
+                : job && (
+                    <button
+                      className="btn btn-primary"
+                      onClick={() => {
+                        track();
+                        openCase(job.case_name);
+                      }}
+                    >
+                      Open case
+                    </button>
+                  )}
+            </>
+          )}
+        </>
+      }
+    >
+      <div className="intake-state">
+        <Icon
+          className={lost || partial || failed ? "warn" : running ? "spinning" : "success"}
+          size={20}
+        />
+        <div role="status">
+          <strong>{job?.image_path.split("/").at(-1) || "Checking job status"}</strong>
+          {running && !lost && <p>{latest || "Starting worker…"}</p>}
+          {result && (
+            <p>
+              {String(result.evidence_id || "")}{" "}
+              {Array.isArray(result.partitions) &&
+                " · " +
+                  result.partitions.length +
+                  (result.partitions.length === 1 ? " volume" : " volumes")}
+            </p>
+          )}
+        </div>
+        {running && ticket && <Elapsed started={ticket.started} />}
+      </div>
+      {lost && (
+        <div role="alert" className="error-banner">
+          Reconnecting to the existing job. {lost}
+        </div>
+      )}
+      {failed && (
+        <p className="error-banner" role="alert">
+          {/docker.*(connect|daemon)|connect.*docker/i.test(job.error || "")
+            ? "Docker is unavailable. Start Docker before retrying."
+            : job.error || "Intake failed."}
+        </p>
+      )}
+      {partial && (
+        <p className="warn">
+          {String(
+            result?.diagnostic || "Some data could not be indexed. Review the processing log."
+          )}
+        </p>
+      )}
+      <Disclosure title="Processing log" extra={logs.length}>
+        <div className="muted">Job {ticket?.id}</div>
+        <pre className="pre-box">{logs.join("\n") || "No worker output yet."}</pre>
+      </Disclosure>
+    </SetupDialog>
+  );
+}
+
+export function IntakeModal({ visible, targetCase, existing, onClose, monitor, openCase }: Props) {
+  const [imagePath, setPath] = useState("");
+  const [name, setName] = useState<string>();
   const [label, setLabel] = useState("");
   const [acquired, setAcquired] = useState("");
   const [notes, setNotes] = useState("");
-  const caseNameTouched = useRef(false);
-  const pathRequest = useRef(0);
-  const [pathInfo, setPathInfo] = useState<PathInspectResult | null>(null);
+  const [info, setInfo] = useState<PathInspectResult>();
   const [picking, setPicking] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [logs, setLogs] = useState<string[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [pathError, setPathError] = useState("");
+  const trimmed = imagePath.trim();
+  const caseName = targetCase ?? name ?? info?.suggested_case_name ?? "";
+  const resolvedName = caseName.trim() || info?.suggested_case_name || "";
+  const problem =
+    targetCase || !resolvedName
+      ? ""
+      : !/^[a-zA-Z0-9._-]+$/.test(resolvedName) || [".", ".."].includes(resolvedName)
+        ? "Use letters, numbers, periods, hyphens or underscores."
+        : existing.includes(resolvedName)
+          ? "That case already exists. Choose a different name or add evidence from the existing case."
+          : "";
+  const busy = starting || picking;
   useEffect(() => {
+    if (!trimmed || picking || info || monitor.ticket) return;
+    let stale = false;
+    const timer = setTimeout(() => {
+      void inspectImagePath(trimmed)
+        .then((value) => {
+          if (!stale) setInfo(value);
+        })
+        .catch((e) => {
+          if (!stale) setPathError(describe(e));
+        });
+    }, 350);
     return () => {
-      if (pollTimerRef.current !== null) {
-        window.clearInterval(pollTimerRef.current);
-      }
+      stale = true;
+      clearTimeout(timer);
     };
-  }, []);
-
-  async function handleInspect(rawPath: string) {
-    const request = ++pathRequest.current;
-    const trimmed = rawPath.trim();
-    if (!trimmed) {
-      setPathInfo(null);
-      return;
-    }
-    try {
-      const info = await inspectImagePath(trimmed);
-      if (request !== pathRequest.current) return;
-      setPathInfo(info);
-      setImagePath(info.resolved_path);
-      if (!targetCase && !caseNameTouched.current) {
-        setCaseName(info.suggested_case_name);
-      }
-      setError(null);
-    } catch (err) {
-      setPathInfo(null);
-      setError(err instanceof Error ? err.message : "Could not inspect path");
-    }
+  }, [imagePath, trimmed, picking, info, monitor.ticket, attempt]);
+  function changePath(value: string) {
+    setPath(value);
+    setInfo(undefined);
+    setPathError("");
+    setError("");
   }
-
-  async function handleBrowse() {
-    pathRequest.current++;
+  async function browse() {
     setPicking(true);
-    setError(null);
+    setError("");
     try {
       const res = await pickImageDialog();
-      if (!res.cancelled && res.resolved_path) {
-        setImagePath(res.resolved_path);
-        setPathInfo({
-          resolved_path: res.resolved_path,
-          suggested_case_name: res.suggested_case_name || "case_01",
-          segments: res.segments || [],
-          segment_count: res.segment_count || 1,
-          total_size_bytes: res.total_size_bytes || 0,
-        });
-        if (!targetCase && !caseNameTouched.current) {
-          setCaseName(res.suggested_case_name || "case_01");
-        }
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "File picker failed");
+      if (!res.cancelled && res.resolved_path) changePath(res.resolved_path);
+    } catch (e) {
+      setError(describe(e));
     } finally {
       setPicking(false);
     }
   }
-
-  async function handleSubmit(e: FormEvent) {
+  async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!imagePath.trim()) {
-      setError("Image path is required.");
-      return;
-    }
-    setSubmitting(true);
-    setError(null);
-    setLogs([]);
-
+    if (busy || problem || !info) return;
+    setStarting(true);
+    setError("");
     try {
-      const job = await startIntakeJob(imagePath.trim(), caseName.trim() || undefined, {
-        add: Boolean(targetCase),
+      const job = await startIntakeJob(info.resolved_path, resolvedName || undefined, {
+        add: !!targetCase,
         label: label.trim(),
-        acquired_at: acquired.trim(),
         notes: notes.trim(),
+        acquired_at: acquired.trim(),
       });
-      setLogs(job.logs);
-
-      pollTimerRef.current = window.setInterval(() => {
-        void getIntakeJob(job.job_id)
-          .then((latest) => {
-            setLogs(latest.logs);
-            if (latest.status === "completed") {
-              if (pollTimerRef.current !== null) {
-                window.clearInterval(pollTimerRef.current);
-                pollTimerRef.current = null;
-              }
-              setSubmitting(false);
-              onSuccess(latest.case_name);
-            } else if (latest.status === "failed") {
-              if (pollTimerRef.current !== null) {
-                window.clearInterval(pollTimerRef.current);
-                pollTimerRef.current = null;
-              }
-              setSubmitting(false);
-              setError(latest.error || "Intake failed");
-            }
-          })
-          .catch((pollErr) => {
-            if (pollTimerRef.current !== null) {
-              window.clearInterval(pollTimerRef.current);
-              pollTimerRef.current = null;
-            }
-            setSubmitting(false);
-            setError(pollErr instanceof Error ? pollErr.message : "Failed to poll intake job");
-          });
-      }, 1000);
-    } catch (err) {
-      setSubmitting(false);
-      setError(err instanceof Error ? err.message : "Intake failed");
+      monitor.track(job);
+    } catch (e) {
+      setError(describe(e));
+    } finally {
+      setStarting(false);
     }
   }
-
+  if (!visible) return null;
+  if (monitor.ticket)
+    return (
+      <IntakeProgress canEdit={!!info} monitor={monitor} onClose={onClose} openCase={openCase} />
+    );
   return (
-    <div className="modal-backdrop" onClick={submitting ? undefined : onClose}>
-      <div className="modal-card" style={{ width: 540 }} onClick={(e) => e.stopPropagation()}>
-        <div className="panel-header">
-          <span className="panel-title">
-            {targetCase ? "Add evidence to " + targetCase : "Create case"}
-          </span>
-          <button type="button" className="btn btn-sm" onClick={onClose} disabled={submitting}>
-            Close
+    <SetupDialog
+      title={targetCase ? "Add evidence" : "New case"}
+      subtitle={targetCase}
+      close={busy ? undefined : onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose} disabled={busy}>
+            Cancel
           </button>
-        </div>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Select a disk image (.E01, .dd, .raw) or paste its path. Quotes from Finder or Terminal
-          are stripped automatically.
-        </p>
-        {error && <div className="error-banner">{error}</div>}
-        <form onSubmit={handleSubmit}>
-          <div className="form-field">
-            <label htmlFor="intake-image-path">Host Disk Image Path</label>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                id="intake-image-path"
-                className="input mono"
-                style={{ flex: 1 }}
-                placeholder="/path/to/evidence/disk.E01"
-                value={imagePath}
-                onChange={(e) => {
-                  pathRequest.current++;
-                  setPathInfo(null);
-                  setImagePath(e.target.value);
-                }}
-                onBlur={() => {
-                  if (imagePath.trim() && !submitting) {
-                    void handleInspect(imagePath);
-                  }
-                }}
-                disabled={submitting || picking}
-              />
+          <button
+            className="btn btn-primary"
+            form="intake-form"
+            disabled={busy || !!problem || !info}
+          >
+            {starting ? "Starting…" : targetCase ? "Add evidence" : "Create case"}
+          </button>
+        </>
+      }
+    >
+      <form id="intake-form" onSubmit={submit}>
+        <fieldset disabled={busy}>
+          <label htmlFor="intake-image-path">Disk image</label>
+          <div className="setup-line">
+            <input
+              id="intake-image-path"
+              className="input mono"
+              value={imagePath}
+              onChange={(e) => changePath(e.target.value)}
+              placeholder="Paste a local image path"
+            />
+            <button type="button" className="btn" onClick={() => void browse()}>
+              <FolderOpen size={15} />
+              {picking ? "Opening…" : "Browse…"}
+            </button>
+          </div>
+          {pathError ? (
+            <div className="setup-error" role="alert">
+              {pathError}{" "}
               <button
                 type="button"
-                className="btn"
-                onClick={() => void handleBrowse()}
-                disabled={submitting || picking}
+                className="btn btn-sm"
+                onClick={() => {
+                  setPathError("");
+                  setAttempt((n) => n + 1);
+                }}
               >
-                <FolderOpen size={13} />
-                <span>{picking ? "Opening..." : "Browse..."}</span>
+                Retry
               </button>
             </div>
-            {pathInfo && (
-              <div className="muted mono" style={{ fontSize: 11, marginTop: 4 }}>
-                {pathInfo.segment_count} segment(s) | {formatBytes(pathInfo.total_size_bytes)}
-                {pathInfo.segment_count > 1
-                  ? ` (${pathInfo.segments[0]} .. ${pathInfo.segments[pathInfo.segments.length - 1]})`
-                  : ""}
+          ) : info ? (
+            <div className="image-info" role="status">
+              <HardDrive size={17} />
+              <div>
+                <strong>{info.resolved_path.split("/").at(-1)}</strong>
+                <small>
+                  {bytes(info.total_size_bytes)} · {info.segment_count}{" "}
+                  {info.segment_count === 1 ? "segment" : "segments"}
+                </small>
               </div>
-            )}
-          </div>
-          <div className="form-field">
-            <label htmlFor="intake-case-name">Case Name (alphanumeric, ., _, -)</label>
-            <input
-              id="intake-case-name"
-              className="input mono"
-              placeholder="auto-derived from image filename"
-              value={caseName}
-              onChange={(e) => {
-                setCaseName(e.target.value);
-                caseNameTouched.current = true;
-              }}
-              disabled={submitting || !!targetCase}
-            />
-          </div>
-          <div className="form-field">
-            <label htmlFor="source-label">Evidence label</label>
-            <input
-              className="input"
-              id="source-label"
-              value={label}
-              maxLength={160}
-              disabled={submitting}
-              placeholder="e.g. SanDisk USB · defaults to filename"
-              onChange={(e) => setLabel(e.target.value)}
-            />
-          </div>
-          <div className="form-field">
-            <label htmlFor="source-date">Acquisition time and zone (optional)</label>
-            <input
-              className="input"
-              id="source-date"
-              value={acquired}
-              maxLength={80}
-              disabled={submitting}
-              placeholder="YYYY-MM-DD HH:mm UTC"
-              onChange={(e) => setAcquired(e.target.value)}
-            />
-          </div>
-          <div className="form-field">
-            <label htmlFor="source-notes">Examiner notes (optional)</label>
-            <textarea
-              className="input"
-              id="source-notes"
-              rows={2}
-              value={notes}
-              maxLength={2000}
-              disabled={submitting}
-              onChange={(e) => setNotes(e.target.value)}
-            />
-          </div>
-
-          {logs.length > 0 && (
-            <div className="form-field">
-              <label>Worker Progress</label>
-              <pre className="pre-box" style={{ maxHeight: 160 }}>
-                {logs.join("\n")}
-              </pre>
+              <span>Read-only</span>
             </div>
+          ) : (
+            trimmed && <small role="status">Checking path…</small>
           )}
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose} disabled={submitting}>
-              Cancel
-            </button>
-            <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {submitting ? "Running Intake..." : "Start Intake"}
-            </button>
+          {info && info.segment_count > 1 && (
+            <Disclosure title="Image segments">
+              <pre className="pre-box">{info.segments.join("\n")}</pre>
+            </Disclosure>
+          )}
+          {!targetCase && (
+            <>
+              <label htmlFor="intake-case-name">Case name</label>
+              <input
+                id="intake-case-name"
+                className="input"
+                placeholder={info?.suggested_case_name || "Uses the image filename"}
+                value={caseName}
+                aria-invalid={!!problem}
+                onChange={(e) => setName(e.target.value)}
+              />
+              {problem && (
+                <small role="alert" className="setup-error">
+                  {problem}
+                </small>
+              )}
+            </>
+          )}
+          <label htmlFor="source-label">Evidence label</label>
+          <input
+            id="source-label"
+            className="input"
+            maxLength={160}
+            placeholder={info?.resolved_path.split("/").at(-1) || "Defaults to the image filename"}
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+          />
+          <label htmlFor="source-date">
+            Acquisition time and zone <small>Optional</small>
+          </label>
+          <input
+            id="source-date"
+            className="input"
+            maxLength={80}
+            placeholder="YYYY-MM-DD HH:mm UTC"
+            value={acquired}
+            onChange={(e) => setAcquired(e.target.value)}
+          />
+          <label htmlFor="source-notes">
+            Examiner notes <small>Optional</small>
+          </label>
+          <textarea
+            id="source-notes"
+            className="input"
+            maxLength={2000}
+            rows={3}
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+          />
+        </fieldset>
+        {error && (
+          <div role="alert" className="error-banner">
+            {error}
           </div>
-        </form>
-      </div>
-    </div>
+        )}
+      </form>
+    </SetupDialog>
   );
 }

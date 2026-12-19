@@ -1,221 +1,258 @@
 import { useState } from "react";
-import { Check, Download, RotateCcw, X } from "lucide-react";
+import { Check, Download, RotateCcw, Search, X } from "lucide-react";
 import { getExportUrl, updateFindingStatus } from "../api/client";
 import type { Finding, FindingStatus } from "../api/types";
+import { Disclosure, timestamp } from "./Workspace";
 
-interface FindingsBoardProps {
-  caseName: string;
-  findings: Finding[];
-  onFindingsChanged: () => void;
-  onSelectAuditId: (auditId: number) => void;
+const decisions = { verified: "Verify", rejected: "Reject", unverified: "Reset" };
+const statuses = ["all", "unverified", "verified", "rejected"] as const;
+const icons = { verified: Check, rejected: X, unverified: RotateCcw };
+
+// The same finding can appear on the board and in several citation drawers.
+export function useFindingReviews(caseName: string, refresh: () => void) {
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState<number>();
+  const [feedback, setFeedback] = useState<{ id: number; error?: string; message?: string }>();
+  function edit(id: number, note: string) {
+    setDrafts((old) => ({ ...old, [id]: note }));
+    if (feedback?.id === id) setFeedback(undefined);
+  }
+  async function save(f: Finding, status: FindingStatus) {
+    if (busy != null) return;
+    const note = drafts[f.id] || "";
+    setBusy(f.id);
+    setFeedback(undefined);
+    try {
+      await updateFindingStatus(caseName, f.id, status, note);
+      setDrafts((old) => ({ ...old, [f.id]: "" }));
+      await refresh();
+      setFeedback({
+        id: f.id,
+        message: status === f.status ? "Note saved" : "Finding #" + f.id + " · " + status,
+      });
+    } catch (e) {
+      setFeedback({ id: f.id, error: String(e) });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+  return { drafts, busy, feedback, edit, save };
+}
+type Reviews = ReturnType<typeof useFindingReviews>;
+type ItemProps = {
+  finding: Finding;
+  reviews: Reviews;
+  open: (id: number) => void;
+  current?: number;
+};
+
+export function FindingReview({ finding: f, reviews, open, current }: ItemProps) {
+  const note = reviews.drafts[f.id] || "";
+  const feedback = reviews.feedback?.id === f.id ? reviews.feedback : undefined;
+  return (
+    <section className="finding-review">
+      <div className="actions finding-meta">
+        <span className="mono">Finding #{f.id}</span>
+        <span className={"badge badge-" + f.status}>{f.status}</span>
+        {f.sources?.length ? <span>{f.sources.join(" · ")}</span> : null}
+      </div>
+      <h3>{f.title}</h3>
+      <dl>
+        <dt>Observation</dt>
+        <dd>{f.observation}</dd>
+        <dt>Assessment</dt>
+        <dd>{f.assessment}</dd>
+      </dl>
+      <div className="actions references">
+        <span className="muted">{f.audit_ids.length ? "Evidence" : "No citations"}</span>
+        {f.audit_ids.map((id) => (
+          <button
+            className="audit-chip"
+            key={id}
+            aria-current={current === id ? "true" : undefined}
+            disabled={current === id}
+            onClick={() => open(id)}
+          >
+            Audit #{id}
+          </button>
+        ))}
+      </div>
+      {Object.keys(f.artifact_ref || {}).length > 0 && (
+        <Disclosure title="Artifact reference">
+          <pre className="pre-box">{JSON.stringify(f.artifact_ref, null, 2)}</pre>
+        </Disclosure>
+      )}
+      <textarea
+        aria-label={"Review note for finding " + f.id}
+        rows={2}
+        className="textarea"
+        disabled={reviews.busy === f.id}
+        placeholder="Analyst note or limitations"
+        value={note}
+        onChange={(e) => reviews.edit(f.id, e.target.value)}
+      />
+      <div className="actions decisions">
+        <button
+          className="btn btn-sm"
+          disabled={reviews.busy != null || !note.trim()}
+          onClick={() => void reviews.save(f, f.status)}
+        >
+          Save note
+        </button>
+        {statuses.slice(1).map((status) => {
+          if (status === "all" || status === f.status) return null;
+          const Icon = icons[status];
+          return (
+            <button
+              className="btn btn-sm"
+              key={status}
+              disabled={reviews.busy != null}
+              onClick={() => void reviews.save(f, status)}
+            >
+              <Icon size={13} />
+              {decisions[status]}
+            </button>
+          );
+        })}
+      </div>
+      {feedback?.error && (
+        <p className="error-banner" role="alert">
+          {feedback.error}
+        </p>
+      )}
+      {feedback?.message && (
+        <p className="muted" role="status">
+          {feedback.message}
+        </p>
+      )}
+      {f.reviews.length > 0 && (
+        <details className="review-history" open={!!feedback?.message}>
+          <summary>Review history · {f.reviews.length}</summary>
+          {f.reviews.map((r, i) => (
+            <div key={i}>
+              <span className="muted" title={r.timestamp_utc}>
+                {timestamp(r.timestamp_utc)} · {r.status}
+              </span>
+              {r.note && <p>{r.note}</p>}
+            </div>
+          ))}
+        </details>
+      )}
+    </section>
+  );
 }
 
 export function FindingsBoard({
   caseName,
   findings,
-  onFindingsChanged,
+  reviews,
   onSelectAuditId,
-}: FindingsBoardProps) {
-  const [filter, setFilter] = useState<"all" | FindingStatus>("all");
-  const [includeUnverified, setIncludeUnverified] = useState(false);
-  const [busyId, setBusyId] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const visible = filter === "all" ? findings : findings.filter((item) => item.status === filter);
-
-  async function handleStatusChange(findingId: number, status: FindingStatus) {
-    setBusyId(findingId);
-    setError(null);
-    try {
-      await updateFindingStatus(caseName, findingId, status);
-      onFindingsChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update finding");
-    } finally {
-      setBusyId(null);
-    }
-  }
-
+}: {
+  caseName: string;
+  findings: Finding[];
+  reviews: Reviews;
+  onSelectAuditId: (id: number) => void;
+}) {
+  const [filter, setFilter] = useState<(typeof statuses)[number]>("all");
+  const [search, setSearch] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [include, setInclude] = useState(false);
+  const q = search.trim().toLowerCase();
+  const matching = findings.filter(
+    (f) =>
+      !q ||
+      [
+        "#" + f.id,
+        f.title,
+        f.observation,
+        f.assessment,
+        ...(f.sources || []),
+        ...f.reviews.map((r) => r.note),
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(q)
+  );
+  const visible = matching.filter((f) => filter === "all" || f.status === filter);
+  const count = findings.filter(
+    (f) => f.status === "verified" || (include && f.status === "unverified")
+  ).length;
   return (
-    <div>
-      <div className="panel-card">
-        <div className="panel-header" style={{ flexWrap: "wrap" }}>
-          <span className="panel-title">Findings Ledger ({findings.length})</span>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {(["all", "unverified", "verified", "rejected"] as const).map((statusKey) => (
-              <button
-                key={statusKey}
-                type="button"
-                className={`btn btn-sm ${filter === statusKey ? "btn-primary" : ""}`}
-                onClick={() => setFilter(statusKey)}
+    <section className="review-page">
+      <div className="review-heading">
+        <h2>Findings</h2>
+        <button
+          className="btn btn-sm"
+          aria-expanded={exporting}
+          onClick={() => setExporting(!exporting)}
+        >
+          <Download size={14} />
+          Export case report
+        </button>
+      </div>
+      {exporting && (
+        <div className="file-options">
+          <p>
+            {count} of {findings.length} findings across the case · Rejected findings excluded
+          </p>
+          <label>
+            <input
+              type="checkbox"
+              checked={include}
+              onChange={(e) => setInclude(e.target.checked)}
+            />{" "}
+            Include unverified leads
+          </label>
+          <div className="actions">
+            {(["markdown", "json", "reproduce"] as const).map((fmt, i) => (
+              <a
+                key={fmt}
+                className="btn btn-sm"
+                href={getExportUrl(caseName, fmt, include)}
+                download={caseName + ["_report.md", "_report.json", "_reproduce.sh"][i]}
               >
-                {statusKey}
-              </button>
+                {["Markdown", "JSON", "Reproduction script"][i]}
+              </a>
             ))}
           </div>
         </div>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 8,
-            paddingTop: 8,
-            borderTop: "1px solid var(--border)",
-          }}
-        >
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-            <input
-              type="checkbox"
-              checked={includeUnverified}
-              onChange={(e) => setIncludeUnverified(e.target.checked)}
-            />
-            <span className="muted">Include unverified leads in export</span>
-          </label>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <a
-              className="btn btn-sm"
-              style={{ textDecoration: "none" }}
-              href={getExportUrl(caseName, "markdown", includeUnverified)}
-              download={`${caseName}_report.md`}
-            >
-              <Download size={12} />
-              <span>Export MD</span>
-            </a>
-            <a
-              className="btn btn-sm"
-              style={{ textDecoration: "none" }}
-              href={getExportUrl(caseName, "json", includeUnverified)}
-              download={`${caseName}_report.json`}
-            >
-              <Download size={12} />
-              <span>Export JSON</span>
-            </a>
-            <a
-              className="btn btn-sm"
-              style={{ textDecoration: "none" }}
-              href={getExportUrl(caseName, "reproduce", includeUnverified)}
-              download={`${caseName}_reproduce.sh`}
-            >
-              <Download size={12} />
-              <span>Reproduce (.sh)</span>
-            </a>
-          </div>
-        </div>
-      </div>
-
-      {error && <div className="error-banner">{error}</div>}
-
-      {visible.length === 0 ? (
-        <div className="panel-card">
-          <p className="muted" style={{ margin: 0 }}>
-            No findings match the current filter. Ask the agent to investigate artifacts and record
-            leads.
-          </p>
-        </div>
-      ) : (
-        visible.map((finding) => (
-          <div key={finding.id} className="panel-card">
-            <div className="panel-header">
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span className="mono muted">#{finding.id}</span>
-                <span className="panel-title">
-                  {finding.sources?.length ? `${finding.sources.join(" + ")} · ` : ""}
-                  {finding.title}
-                </span>
-                <span className={`badge badge-${finding.status}`}>{finding.status}</span>
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={!finding.audit_ids?.length}
-                  onClick={() => onSelectAuditId(finding.audit_ids[0])}
-                >
-                  Review evidence
-                </button>
-                {finding.status !== "verified" && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busyId === finding.id}
-                    onClick={() => handleStatusChange(finding.id, "verified")}
-                  >
-                    <Check size={12} color="#22c55e" />
-                    <span>Verify</span>
-                  </button>
-                )}
-                {finding.status !== "rejected" && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busyId === finding.id}
-                    onClick={() => handleStatusChange(finding.id, "rejected")}
-                  >
-                    <X size={12} color="#ef4444" />
-                    <span>Reject</span>
-                  </button>
-                )}
-                {finding.status !== "unverified" && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busyId === finding.id}
-                    onClick={() => handleStatusChange(finding.id, "unverified")}
-                  >
-                    <RotateCcw size={12} />
-                    <span>Reset</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="split-grid" style={{ marginBottom: 8 }}>
-              <div>
-                <div className="muted" style={{ fontSize: 11, fontWeight: 600 }}>
-                  OBSERVATION
-                </div>
-                <p style={{ margin: "4px 0 0 0" }}>{finding.observation}</p>
-              </div>
-              <div>
-                <div className="muted" style={{ fontSize: 11, fontWeight: 600 }}>
-                  ASSESSMENT
-                </div>
-                <p style={{ margin: "4px 0 0 0" }}>{finding.assessment}</p>
-              </div>
-            </div>
-
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                flexWrap: "wrap",
-                gap: 8,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                <span className="muted" style={{ fontSize: 11 }}>
-                  Audit Citations:
-                </span>
-                {finding.audit_ids.map((aid) => (
-                  <button
-                    key={aid}
-                    type="button"
-                    className="audit-chip"
-                    onClick={() => onSelectAuditId(aid)}
-                  >
-                    audit #{aid}
-                  </button>
-                ))}
-              </div>
-              <span className="mono muted" style={{ fontSize: 11 }}>
-                {JSON.stringify(finding.artifact_ref)}
-              </span>
-            </div>
-          </div>
-        ))
       )}
-    </div>
+      <label className="review-search">
+        <Search size={15} />
+        <input
+          type="search"
+          className="input"
+          aria-label="Search findings"
+          placeholder="Search findings, sources or review notes"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+      </label>
+      <div className="segmented review-status">
+        {statuses.map((status) => (
+          <button key={status} aria-pressed={filter === status} onClick={() => setFilter(status)}>
+            {status} ·{" "}
+            {status === "all"
+              ? matching.length
+              : matching.filter((f) => f.status === status).length}
+          </button>
+        ))}
+      </div>
+      {reviews.feedback?.message && !visible.some((f) => f.id === reviews.feedback?.id) && (
+        <p role="status" className="muted">
+          {reviews.feedback.message}
+        </p>
+      )}
+      {!visible.length && (
+        <p className="muted">
+          {findings.length
+            ? "No findings match these filters."
+            : "No findings recorded for this case."}
+        </p>
+      )}
+      {visible.map((f) => (
+        <FindingReview key={f.id} finding={f} reviews={reviews} open={onSelectAuditId} />
+      ))}
+    </section>
   );
 }

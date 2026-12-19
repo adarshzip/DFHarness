@@ -304,7 +304,7 @@ export function useEvidence({
         <h2>Image details</h2>
         <dl>
           <dt>Format</dt>
-          <dd>{source.format}</dd>
+          <dd>{source.format || "Unknown"}</dd>
           <dt>File size</dt>
           <dd>
             {bytes(source.image_size_bytes)}{" "}
@@ -365,7 +365,7 @@ export function useEvidence({
             )}
           </dd>
         </dl>
-        {source.format.toUpperCase() === "E01" && (
+        {source.format?.toUpperCase() === "E01" && (
           <p className="muted">Verification covers the selected segment only.</p>
         )}
         {error?.source === source.evidence_id && <p className="error-banner">{error.message}</p>}
