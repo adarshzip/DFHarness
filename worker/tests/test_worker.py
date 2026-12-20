@@ -402,3 +402,49 @@ def test_quick_probe_and_partition_provenance(tmp_path):
     assert query_duckdb_readonly(db,
         "SELECT evidence_id,partition_id FROM prefetch_entries ORDER BY 1"
     )["rows"] == [["E001", 1], ["E002", 2]]
+
+
+def test_directory_scan_short_read_revokes_only_current_hash(tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+    import duckdb
+    from dfworker.tools import hash_and_identify_directory
+
+    with duckdb.connect(str(tmp_path / "artifacts.duckdb")) as d:
+        d.execute("""CREATE TABLE filesystem_entries AS SELECT 1 partition_id,'27' inode,
+                 '/file' AS name,4 size_bytes,'r/r' AS mode""")
+    db = init_case_db(tmp_path / "case.sqlite")
+    db.execute("PRAGMA foreign_keys=OFF")
+    runner = AuditedRunner(db, "test", evidence_id="E001")
+    monkeypatch.setattr(
+        "dfworker.tools.detect_mime_from_header", lambda data: "text/plain"
+    )
+
+    def scan(data, code):
+        proc = SimpleNamespace(
+            stdout=io.BytesIO(data), communicate=lambda: (None, b""), returncode=code
+        )
+        monkeypatch.setattr("dfworker.tools.subprocess.Popen", lambda *a, **kw: proc)
+        return hash_and_identify_directory(
+            runner, tmp_path, tmp_path / "test.img", 1, 0, "/"
+        )
+
+    for bad, code in [(b"x", 0), (b"extra", 0), (b"test", 1)]:
+        first = scan(b"test", 0)
+        assert db.execute("SELECT sha256 FROM file_signatures").fetchone()[
+            0
+        ] == sha256_bytes(b"test")
+        failed = scan(bad, code)
+        assert failed["errors"] and not failed["files"]
+        assert not db.execute("SELECT * FROM file_signatures").fetchall()
+        assert (
+            db.execute(
+                "SELECT exit_code FROM audit_log WHERE id=?", (failed["audit_id"],)
+            ).fetchone()[0]
+            == 1
+        )
+        saved = db.execute(
+            "SELECT payload FROM audit_results WHERE audit_id=?", (first["audit_id"],)
+        ).fetchone()[0]
+        assert json.loads(saved)["files"][0]["sha256"] == sha256_bytes(b"test")
+    db.close()

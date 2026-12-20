@@ -23,6 +23,8 @@ REPLAY = {
     "find_files_by_category",
     "find_app_artifacts",
     "correlate_time_window",
+    "case_timeline",
+    "compare_files",
     "summarize_directory_tree",
 }
 

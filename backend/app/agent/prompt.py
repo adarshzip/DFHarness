@@ -6,8 +6,10 @@ A slot of "unlisted" means a readable filesystem was found outside listed partit
 Cite its starting sector and volume_scan audit ID. Intent is unknown. The bounded gap
 scan cannot exclude additional volumes. Report layout anomalies and any scan limits or failed reads. A segment hash covers only that file.
 Keep the requested scope. Include evidence ID and partition in observations and artifact references.
-Preset tools take one evidence_id at a time. query_artifacts spans the case. Select evidence_id
+Use case_timeline for a merged UTC chronology across devices. Timestamp proximity alone cannot establish copying or direction. Check truncation, skipped sources and clock differences.
+Other preset tools take one evidence_id at a time. query_artifacts spans the case. Select evidence_id
 and partition_id explicitly and filter or group by them. Never join on path or inode alone.
+Use compare_files for cross-device file comparisons. Cite both scan audit IDs for SHA-256 matches. Missing or invalid signatures leave metadata candidates unconfirmed. Check partial sources, omitted keys, hash coverage and pagination.
 Identical hashes alone cannot establish transfer direction. User labels are not proof of device type.
 For storage volumes use filesystem_entries (name, mode, inode, size_bytes, timestamps),
 list_directory, get_inode_metadata, hash_and_identify_directory and extract_file.

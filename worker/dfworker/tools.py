@@ -558,9 +558,14 @@ def hash_and_identify_directory(
             sha256_h.update(chunk)
         _, stderr_bytes = proc.communicate()
 
-        if proc.returncode != 0:
+        if proc.returncode != 0 or mft_size is None or total_read != int(mft_size):
             errors.append(
                 {
+                    "reason": "icat failed"
+                    if proc.returncode
+                    else "Indexed size differs from bytes read",
+                    "indexed_size_bytes": mft_size,
+                    "size_bytes": total_read,
                     "entry_number": str(entry_number),
                     "full_path": full_path,
                     "exit_code": proc.returncode,
@@ -630,13 +635,32 @@ def hash_and_identify_directory(
     )
     # Preserve the exact hashed payload for human and agent scans alike.
     runner.conn.execute("CREATE TABLE IF NOT EXISTS audit_results (audit_id INTEGER PRIMARY KEY, payload TEXT)")
-    runner.conn.execute("INSERT INTO audit_results VALUES (?,?)", (audit_id, json.dumps(payload)))
+    runner.conn.execute(
+        "INSERT INTO audit_results VALUES (?,?)", (audit_id, json.dumps(payload))
+    )
     runner.conn.execute("""CREATE TABLE IF NOT EXISTS file_signatures (
         partition_id INTEGER, inode TEXT, name TEXT, sha256 TEXT, detected_mime TEXT,
         mismatch INTEGER, audit_id INTEGER, PRIMARY KEY(partition_id,inode,name))""")
-    runner.conn.executemany("INSERT OR REPLACE INTO file_signatures VALUES (?,?,?,?,?,?,?)",
-        [(partition_id,f["entry_number"],f["full_path"],f["sha256"],f["detected_mime"],
-          f["extension_mismatch"],audit_id) for f in files])
+    # A failed reread invalidates the current signature, never its audit history.
+    runner.conn.executemany(
+        "DELETE FROM file_signatures WHERE partition_id=? AND inode=? AND name=?",
+        [(partition_id, e["entry_number"], e["full_path"]) for e in errors],
+    )
+    runner.conn.executemany(
+        "INSERT OR REPLACE INTO file_signatures VALUES (?,?,?,?,?,?,?)",
+        [
+            (
+                partition_id,
+                f["entry_number"],
+                f["full_path"],
+                f["sha256"],
+                f["detected_mime"],
+                f["extension_mismatch"],
+                audit_id,
+            )
+            for f in files
+        ],
+    )
     runner.conn.commit()
     payload["audit_id"] = audit_id
     return payload

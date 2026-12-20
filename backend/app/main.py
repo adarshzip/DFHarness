@@ -9,6 +9,8 @@ from typing import Any
 
 from anyio.to_thread import run_sync
 from app import workbench as wb
+from app.timeline import TimelineQuery
+from app.comparison import Comparison
 from app.agent.journal import Journal
 from app.agent.limits import Limits
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -642,6 +644,22 @@ def citation(case_name: str, audit_id: int, store: CaseStore = Depends(get_store
 def reproduce_citation(case_name: str, audit_id: int, store: CaseStore = Depends(get_store)):
     try:
         return reproduce(store, case_name, audit_id)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/files/compare")
+def compare_files(case_name: str, req: Comparison, store: CaseStore = Depends(get_store)):
+    try:
+        return store.compare_files(case_name, initiator="human", **req.model_dump())
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/timeline")
+def case_timeline(case_name: str, req: TimelineQuery, store: CaseStore = Depends(get_store)):
+    try:
+        return store.case_timeline(case_name, initiator="human", **req.model_dump())
     except Exception as exc:
         raise _handle_error(exc) from exc
 

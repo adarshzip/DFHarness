@@ -12,6 +12,7 @@ import mimetypes
 import re
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -19,6 +20,7 @@ from urllib.parse import quote
 import duckdb
 from PIL import Image
 
+from app import comparison, timeline
 from app.segments import load_manifest
 from app.review import TrackedQueries, coverage, ensure_review
 from app.config import REPO_ROOT, get_case_dir, get_cases_dir
@@ -267,6 +269,10 @@ class CaseStore:
                     "SELECT * FROM partitions WHERE case_id = ? ORDER BY id", (case_id,)
                 ).fetchall()
             ]
+            signature_revision = conn.execute(
+                """SELECT COALESCE(MAX(id),0) FROM audit_log
+                   WHERE tool_name IN ('hash_and_identify_directory','verify_image')"""
+            ).fetchone()[0]
             audit_count = conn.execute(
                 "SELECT COUNT(*) FROM audit_log WHERE case_id = ?", (case_id,)
             ).fetchone()[0]
@@ -290,6 +296,7 @@ class CaseStore:
             "coverage": report,
             "extracted_files_count": extracted_count,
             "audit_log_count": audit_count,
+            "signature_revision": signature_revision,
             "findings_count": findings_count,
         }
 
@@ -789,6 +796,37 @@ class CaseStore:
             args_obj={"app_name": app_name, "limit": limit},
             initiator=initiator,
             fn=lambda d_conn: run_find_app_artifacts(d_conn, app_name=app_name, limit=limit),
+        )
+
+    def compare_files(self, case_name: str, initiator="agent", **filters):
+        query = comparison.Comparison(**filters)
+
+        def compare(db):
+            with closing(self._open_sqlite(case_name)[1]) as sql:
+                # Read the signature cache and scan snapshots in a single transaction.
+                sql.execute("BEGIN")
+                return comparison.run(db, sql, query)
+
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="compare_files",
+            command_line=f"compare_files {query.left} {query.right} {query.kind}",
+            args_obj=query.model_dump(),
+            initiator=initiator,
+            fn=compare,
+        )
+
+    def case_timeline(self, case_name: str, initiator="agent", **filters):
+        query = timeline.TimelineQuery(**filters)
+        if query.evidence_id:
+            self.scoped(case_name, query.evidence_id)
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="case_timeline",
+            command_line=f"case_timeline {query.start_utc or 'first'} .. {query.end_utc or 'last'}",
+            args_obj=query.model_dump(),
+            initiator=initiator,
+            fn=lambda db: timeline.run(db, query),
         )
 
     def correlate_time_window(

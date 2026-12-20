@@ -36,6 +36,7 @@ interface AgentPanelProps {
 const presets: Record<string, string> = {
   "/triage": "Overview and coverage",
   "/usb": "Windows device history",
+  "/compare": "Compare indexed files · E001 E002",
   "/duplicates": "Compare file hashes across devices",
   "/deleted": "Find deletion markers",
   "/archives": "Review archive candidates",
@@ -73,7 +74,9 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
     argText = String(args.path_prefix || "");
   } else if (tc.name === "find_app_artifacts") {
     argText = String(args.app_name || "");
-  } else if (tc.name === "correlate_time_window") {
+  } else if (tc.name === "compare_files") {
+    argText = String(args.left) + " / " + String(args.right);
+  } else if (tc.name === "correlate_time_window" || tc.name === "case_timeline") {
     argText = `${String(args.start_utc || "")} .. ${String(args.end_utc || "")}`;
   } else if (tc.name === "find_files_by_category") {
     argText = String(args.category || "");

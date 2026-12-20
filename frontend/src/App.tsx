@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, useRef } from "react";
 import {
+  Clock3,
   Database,
   FolderSearch,
   Plus,
@@ -35,6 +36,7 @@ import type {
 } from "./api/types";
 import { Review, Coverage } from "./components/Review";
 import { AgentPanel } from "./components/AgentPanel";
+import { Timeline } from "./components/Timeline";
 import { ArtifactTables } from "./components/ArtifactTables";
 import { AuditLog } from "./components/AuditLog";
 import { Files, type Target, type Note } from "./components/Files";
@@ -44,7 +46,7 @@ import { FindingsBoard, useFindingReviews } from "./components/FindingsBoard";
 import { IntakeModal, useIntake } from "./components/IntakeModal";
 import { ModelSettingsModal } from "./components/ModelSettingsModal";
 
-type TabId = "files" | "evidence" | "artifacts" | "findings" | "audit" | "coverage";
+type TabId = "timeline" | "files" | "evidence" | "artifacts" | "findings" | "audit" | "coverage";
 
 const MODEL_STORAGE_KEY = "dfharness_model_config_v1";
 
@@ -372,6 +374,7 @@ type DeskProps = {
 const tabs = [
   ["evidence", "Evidence", HardDrive],
   ["files", "Files", FolderSearch],
+  ["timeline", "Timeline", Clock3],
   ["artifacts", "SQL", Database],
   ["findings", "Findings", ListChecks],
   ["audit", "Audit", ScrollText],
@@ -499,6 +502,16 @@ function Desk({
               request={request}
               setNotes={setNotes}
               open={setCitation}
+              refresh={refresh}
+            />
+          </View>
+          <View active={tab === "timeline"}>
+            <Timeline
+              key={summary.evidence.map((s) => s.evidence_id + s.status).join(",")}
+              caseName={caseName}
+              summary={summary}
+              open={setCitation}
+              focus={focus}
               refresh={refresh}
             />
           </View>

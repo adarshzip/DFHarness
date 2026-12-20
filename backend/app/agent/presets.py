@@ -6,6 +6,7 @@ from datetime import date
 TASKS = {
     "/triage": "Summarize filesystem coverage, activity and gaps by device.",
     "/usb": "Assess removable device history. Do not infer a connection from filenames alone.",
+    "/compare": "Compare indexed files across two sources. Cite comparison and scan audit IDs. Separate SHA-256 matches, unverified candidates and conflicts. State coverage and limits. Do not infer copying or direction.",
     "/duplicates": "Compare SHA-256 across devices. Report matches, limits and evidence for direction separately.",
     "/deleted": "Review deleted markers and assess recovery limitations.",
     "/archives": "Check archive candidates and inspect relevant members.",
@@ -38,6 +39,12 @@ def plan(message, summary, store, case):
                 add("get_usb_history", evidence_id=eid)
         if command == "/usb" and not windows:
             task += " No supported Windows connection history available."
+    elif command == "/compare":
+        ids = [s["evidence_id"] for s in summary["evidence"]]
+        pair = [word.upper() for word in message.strip().splitlines()[0].split()[1:]] or ids
+        if len(pair) != 2 or len(set(pair)) != 2 or not set(pair).issubset(ids):
+            raise ValueError("Usage: /compare E001 E002 (two distinct evidence IDs)")
+        add("compare_files", left=pair[0], right=pair[1])
     elif command == "/duplicates":
         for p in parts:
             add(
@@ -72,11 +79,9 @@ def plan(message, summary, store, case):
             start, end = map(date.fromisoformat, words[1:3])
             if end < start:
                 raise ValueError("End date precedes start date")
-            where = " OR ".join(
-                f"try_cast({k}_utc as date) BETWEEN DATE '{start}' AND DATE '{end}'"
-                for k in ("mtime", "crtime", "atime", "ctime")
-            )
-        if "filesystem_entries" in summary["artifact_tables"]:
+            add("case_timeline", start_utc=start.isoformat(), end_utc=end.isoformat())
+            task += " Compare evidence IDs and cite source fields. Similar times alone cannot establish a transfer."
+        elif "filesystem_entries" in summary["artifact_tables"]:
             add(
                 "query_artifacts",
                 sql=f"""SELECT evidence_id,partition_id,inode,name,size_bytes,

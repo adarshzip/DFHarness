@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from app.case_store import CaseStore
+from app.comparison import Comparison
+from app.timeline import TimelineQuery, SOURCES
 from app.worker_bridge import WorkerBridge
 
 AGENT_TOOLS: list[dict[str, Any]] = [
@@ -18,6 +20,35 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {},
         },
+    },
+    {
+        "name": "compare_files",
+        "description": "Compare two evidence IDs using existing directory scan hashes and indexed metadata. Returns 10 pairs per page. Check coverage and skipped keys. Candidate means same basename and size with missing hashes. Equal hashes do not establish transfer direction.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "left": {"type": "string"},
+                "right": {"type": "string"},
+                "kind": {"type": "string", "enum": ["all", "hash", "candidate", "different"]},
+                "search": {"type": "string", "description": "Literal substring in either path"},
+                "offset": {"type": "integer"},
+            },
+            "required": ["left", "right"],
+        },
+    },
+    {
+        "name": "case_timeline",
+        "description": "Merge indexed filesystem and Windows timestamps across devices in UTC. Dates include the whole day. Filter or page through truncated results. Similar times alone do not establish transfer.",
+        "parameters": {"type": "object", "properties": {
+            "start_utc": {"type": "string", "description": "ISO date or timestamp"},
+            "end_utc": {"type": "string", "description": "ISO date or timestamp"},
+            "evidence_id": {"type": "string"},
+            "partition_id": {"type": "integer"},
+            "search": {"type": "string"},
+            "source": {"type": "string", "enum": list(SOURCES)},
+            "offset": {"type": "integer"},
+            "newest": {"type": "boolean"},
+        }},
     },
     {
         "name": "get_triage_overview",
@@ -478,6 +509,12 @@ class AgentToolkit:
                 citations=records,
                 omitted=max(0, len(finding["audit_ids"]) - 20),
             )
+        if name == "compare_files":
+            query = Comparison(**{**arguments, "limit": 10})
+            return self.store.compare_files(self.case_name, **query.model_dump())
+        if name == "case_timeline":
+            query = TimelineQuery(**{**arguments, "limit": 25})
+            return self.store.case_timeline(self.case_name, **query.model_dump())
         if name == "get_case_summary":
             summary = self.store.get_case_summary(self.case_name)
             for source in summary["evidence"]:

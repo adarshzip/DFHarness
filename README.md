@@ -118,7 +118,12 @@ NTFS boot candidates. A volume must fit the gap without overlap,
 match fsstat and allow fls to list its root before indexing. **Unlisted**
 describes the partition table only. It does not establish intentional hiding.
 
-In **Evidence**, open the audit number beside an unlisted volume to review
+In **Evidence**, the map scales volumes to the logical disk size. Select a
+volume to browse it, or open **Sector ranges** for exact inclusive bounds,
+including ranges too small to see. Unlisted volumes replace the corresponding
+portion of a gap. Red marks overlapping claims. Older scans may show sampled
+gaps and unknown space, or omit the map when disk geometry is missing.
+Open the scan audit number beside **Volumes** to review
 the scan windows, rejected candidates and supporting command IDs. See the
 processing log for skipped ranges and incomplete reads. Quick scan can miss
 volumes deep inside gaps. Both modes can miss damaged or encrypted volumes,
@@ -324,6 +329,30 @@ Escape exits full-width chat or dismisses an open side panel. Switching views wi
 the directory, filters and SQL draft. Select a shortened path or hash to expand
 it. The copy button always copies the full value.
 
+### Timeline
+
+Open **Timeline** for the newest 50 indexed timestamps across the case. Each
+page is a local, audited query. Filter by UTC time, evidence, volume, artifact
+or literal text. Expand an event to inspect its source table, timestamp field,
+indexed value and record identifiers. **Inspect file** opens a regular file
+in Files. **All devices ±5 min** clears the other filters and shows nearby
+activity in chronological order. Return to restore the previous query and page.
+
+The timeline includes filesystem creation, modification, metadata change and
+access times, MFT, USN, Prefetch, event logs, Registry key writes, shortcuts,
+Jump Lists and browser history and downloads when indexed. Multiple fields
+can describe the same activity. Times without an offset are interpreted as
+UTC. Device clocks, FAT timestamp precision and timezone assumptions can
+affect comparisons. Proximity alone cannot establish a transfer or its direction.
+Missing, invalid and unscoped timestamps are excluded. Check **Coverage** for
+absent tables and partial intake. Opening the audit number lets you verify
+the snapshot and replay the query against the same case sources.
+
+The local API accepts `POST /api/cases/{case_name}/timeline` with optional
+`start_utc`, `end_utc`, `evidence_id`, `partition_id`, `source` (table name),
+`search`, `newest`, `offset` and `limit` (1–100). Dates cover whole UTC days.
+The agent tool returns 25 events per call and flags additional results.
+
 ### SQL results
 
 Selecting an artifact table loads a read-only query into the editor. Use **Run SQL**
@@ -363,6 +392,39 @@ from the filesystem listing. They cannot establish successful recovery.
    against extraction hashes and cancels on mismatch. Allow temporary disk space
    and browser memory for the entire ZIP. Handle exported files as untrusted.
 
+### Compare files across sources
+
+Open **Files → Compare**, choose two evidence IDs and select **Compare files**.
+The comparison reads the case index and existing scan snapshots. It does not
+send a model request or mount the original evidence. Each pair includes both
+paths, volume IDs, inodes, sizes, UTC timestamps and available scan citations.
+
+- **SHA-256 match** means equal recorded hashes and byte counts, even after a
+  rename. The comparison checks each hash against its saved scan and audit
+  digest, source, partition, path, inode and byte count.
+- **Name and size only** means the basenames match ignoring case, sizes agree
+  and one or both hashes are unavailable. Use **Scan parent directory** to
+  open the scan form, run the scan, then compare again.
+- **Same name, different content** means the indexed sizes or recorded hashes
+  differ. A shared name and timestamp can occur even with different contents.
+
+Modification times help prioritize review within each category. Neither a
+match nor timestamp order establishes copying, direction or physical device
+identity. Check original media integrity separately. The comparison uses
+saved records, and renamed files can be missed if hash coverage is incomplete.
+A failed source verification blocks comparison until resolved.
+
+Coverage counts eligible nonempty regular file records, excluding deleted
+markers and the same filesystem internals excluded by directory scans. The
+view reports partial intake, invalid signatures and keys omitted because a
+single name or hash would produce over 10,000 pairs. Each page has its own
+audit ID. Replay uses current scans, so later scans can change the result.
+
+The endpoint is `POST /api/cases/{case_name}/files/compare` with `left`
+and `right` evidence IDs, optional `kind` (`all`, `hash`, `candidate` or
+`different`), literal `search` text in either path, `offset` and `limit`
+(1–50). Rebuild older workers for the length check on new directory scans.
+
 ## Chat presets
 
 Type `/` in a new chat turn. The following checks run locally before the first
@@ -374,11 +436,12 @@ span the case, independently of the selected browser source.
 | --- | --- |
 | `/triage` | Per-device summaries and available Windows triage |
 | `/usb` | Windows connection history where supported |
+| `/compare E001 E002` | Compare saved hashes and metadata, 10 pairs per call. IDs can be omitted in two-source cases. |
 | `/duplicates` | Up to 100 files per volume, grouped by matching SHA-256 across devices |
 | `/deleted` | Indexed deletion markers |
 | `/archives` | Archive extension candidates |
 | `/media` | Image and video extension candidates |
-| `/timeline 2024-02-01 2024-02-04` | Files with an indexed timestamp in the inclusive UTC date range |
+| `/timeline 2024-02-01 2024-02-04` | Cross-device filesystem and Windows events in the inclusive UTC date range |
 | `/verify 1` | Finding 1 and excerpts from its first 20 citations. The analyst retains review authority. |
 
 The initial filesystem queries return at most 80 rows. The model can request

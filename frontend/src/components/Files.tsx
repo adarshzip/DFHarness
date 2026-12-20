@@ -10,6 +10,7 @@ import {
   ScanLine,
   SlidersHorizontal,
 } from "lucide-react";
+import { CompareFiles } from "./CompareFiles";
 import { bytes, timestamp, CopyValue, IconButton } from "./Workspace";
 import { caseRequest, inspectExtractedFile } from "../api/client";
 import type { CaseSummary, ExtractedFile, InspectMode, InspectResult } from "../api/types";
@@ -113,6 +114,7 @@ export function Files({
   const listPosition = useRef(0);
   const origin = useRef<HTMLButtonElement | null>(null);
   const back = useRef<HTMLButtonElement>(null);
+  const [comparing, setComparing] = useState(false);
   const [extractions, setExtractions] = useState(false);
   const [panel, setPanel] = useState<"filters" | "scan" | "save" | null>(null);
   function toggle(next: typeof panel) {
@@ -201,6 +203,7 @@ export function Files({
     resetInspector();
     origin.current = null;
     setPanel(null);
+    setComparing(false);
     setExtractions(typeof item === "number");
     scrollTop();
     void task(async () => {
@@ -335,6 +338,7 @@ export function Files({
     </>
   );
   function switchList(next: boolean) {
+    setComparing(false);
     setExtractions(next);
     setPanel(null);
     setStatus("");
@@ -347,14 +351,31 @@ export function Files({
       <div hidden={inspecting}>
         <div className="file-toolbar">
           <div className="segmented">
-            <button aria-pressed={!extractions} disabled={busy} onClick={() => switchList(false)}>
+            <button
+              aria-pressed={!extractions && !comparing}
+              disabled={busy}
+              onClick={() => switchList(false)}
+            >
               Indexed files
+            </button>
+            <button
+              aria-pressed={comparing}
+              disabled={busy}
+              onClick={() => {
+                setComparing(true);
+                setExtractions(false);
+                setPanel(null);
+                setStatus("");
+                setError("");
+              }}
+            >
+              Compare
             </button>
             <button aria-pressed={extractions} disabled={busy} onClick={() => switchList(true)}>
               Extractions · {files.length}
             </button>
           </div>
-          {extractions ? (
+          {comparing ? null : extractions ? (
             <button
               className="btn"
               disabled={busy || !ids.length}
@@ -383,7 +404,31 @@ export function Files({
             </button>
           )}
         </div>
-        {extractions ? (
+        {comparing ? (
+          <CompareFiles
+            key={
+              summary.signature_revision +
+              "-" +
+              summary.evidence.map((s) => s.evidence_id + s.status).join(",")
+            }
+            sources={summary.evidence}
+            caseName={caseName}
+            open={open}
+            refresh={refresh}
+            inspect={(file, button) => {
+              rememberOrigin(button);
+              setSelected(undefined);
+              select({ partition_id: file.partition_id, inode: file.inode, name: file.name });
+            }}
+            scan={(file) => {
+              switchList(false);
+              setPid(file.partition_id);
+              setPrefix(file.name.slice(0, file.name.lastIndexOf("/")) || "/");
+              setPanel("scan");
+              scrollTop();
+            }}
+          />
+        ) : extractions ? (
           <>
             <p className="muted">
               Select up to 100 files for a ZIP with verified hashes and a manifest.
@@ -695,7 +740,8 @@ export function Files({
       {inspecting && (
         <section className="inspector">
           <button ref={back} className="btn btn-sm" onClick={returnToList} disabled={busy}>
-            <ArrowLeft size={14} /> {extractions ? "Extractions" : "Indexed files"}
+            <ArrowLeft size={14} />{" "}
+            {comparing ? "Compare" : extractions ? "Extractions" : "Indexed files"}
           </button>
           <h2>{target?.name ?? preview?.original_path}</h2>
           <div className="muted">

@@ -24,6 +24,7 @@ import type {
   ExtractedFile,
   ListDirResult,
 } from "../api/types";
+import { PartitionMap } from "./PartitionMap";
 import type { Target } from "./Files";
 import { bytes, CopyValue, Disclosure, IconButton, Status, timestamp } from "./Workspace";
 
@@ -294,7 +295,22 @@ export function useEvidence({
       </div>
       {source.diagnostic && <div className="notice">{source.diagnostic}</div>}
       <section className="property-block">
-        <h2>Volumes</h2>
+        <div className="row-between">
+          <h2>Volumes</h2>
+          {scan && (
+            <span className="muted">
+              {scan.mode === "deep" ? "Deep scan" : "Quick scan"} {chip(scan.audit_id)}
+            </span>
+          )}
+        </div>
+        {scan && (
+          <PartitionMap
+            scan={scan}
+            parts={parts}
+            open={open}
+            browse={(p) => navigate({ source: source.evidence_id, pid: p.id, path: [] })}
+          />
+        )}
         {scan?.anomalies?.map((message, i) => (
           <p className="notice" key={i}>
             {message} {chip(scan.audit_id)}
@@ -307,23 +323,6 @@ export function useEvidence({
           scan.probe_limit_reached) ? (
           <p className="notice">Gap scan incomplete. {chip(scan.audit_id)}</p>
         ) : null}
-        {scan?.mode === "deep" &&
-          scan.sectors_read != null &&
-          scan.gap_sectors != null &&
-          scan.gap_count > 0 && (
-            <p className="muted">
-              Deep scan · {scan.sectors_read.toLocaleString("en-US")} of{" "}
-              {scan.gap_sectors.toLocaleString("en-US")} gap sectors read {chip(scan.audit_id)}
-            </p>
-          )}
-        {parts
-          .filter((p) => p.slot === "unlisted")
-          .map((p) => (
-            <p key={p.id} className="notice">
-              P{p.id} · {p.fs_type} at sector {p.start_sector.toLocaleString("en-US")} is absent
-              from the partition table. {scan && chip(scan.audit_id)}
-            </p>
-          ))}
         {!parts.length && <span className="muted">No readable volumes</span>}
         {parts.map((p) => (
           <button
@@ -333,7 +332,7 @@ export function useEvidence({
             onClick={() => navigate({ source: source.evidence_id, pid: p.id, path: [] })}
           >
             <Layers size={17} />
-            <span>
+            <span className={p.slot === "unlisted" ? "warn" : undefined}>
               {p.slot === "unlisted" ? "Unlisted P" : "Partition "}
               {p.id}
             </span>
@@ -452,6 +451,15 @@ export function useEvidence({
             {scan.gap_count} {scan.gap_count === 1 ? "gap" : "gaps"}
             {scan.mode !== "deep" &&
               " · up to " + scan.edge_sectors.toLocaleString("en-US") + " sectors per edge"}
+            {scan.mode === "deep" &&
+              scan.sectors_read != null &&
+              scan.gap_sectors != null &&
+              scan.gap_count > 0 &&
+              " · " +
+                scan.sectors_read.toLocaleString("en-US") +
+                " of " +
+                scan.gap_sectors.toLocaleString("en-US") +
+                " gap sectors read"}
             {scan.read_limit_reached && " · read limit reached"}
             {scan.skipped_gaps > 0 && " · skipped gaps: " + scan.skipped_gaps}
             {scan.failed_reads > 0 && " · incomplete reads: " + scan.failed_reads}

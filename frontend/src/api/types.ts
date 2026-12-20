@@ -70,6 +70,7 @@ export interface CaseSummary {
   artifact_tables: Record<string, number>;
   extracted_files_count: number;
   audit_log_count: number;
+  signature_revision?: number;
   findings_count: number;
 }
 

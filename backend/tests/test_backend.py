@@ -1877,3 +1877,288 @@ def test_case_audit_filters_and_older_pages(seeded_env: Path):
     assert ids(evidence_id="case") == [1]
     assert ids(evidence_id="E001", initiator="human", nonzero=True) == [2]
     assert ids(evidence_id="E002", nonzero=True) == []
+
+
+def test_case_timeline_sources_filters_and_replay(seeded_env):
+    from app.agent import presets
+    from app.agent.tools import AgentToolkit
+    from app.review import audit_detail, reproduce
+
+    folder = seeded_env / "demo_case"
+    with sqlite3.connect(folder / "case.sqlite") as db:
+        db.execute(
+            "INSERT INTO evidence VALUES ('E002','cid-1','USB','/tmp/u','/evidence/u','abc',1024,'ready','')"
+        )
+        db.execute("""INSERT INTO partitions (case_id,evidence_id,profile,slot,start_sector,fs_type)
+            VALUES ('cid-1','E002','storage','unlisted',4096,'FAT32')""")
+    with duckdb.connect(str(folder / "artifacts.duckdb")) as db:
+        db.execute("""CREATE TABLE filesystem_entries AS SELECT 'E002' evidence_id,
+            2 partition_id, '83-1' inode, '/file.txt' AS name, 'r/r' AS mode,
+            '2025-08-18T00:00:00Z' crtime_utc, '2025-08-18T23:59:59.123456Z' mtime_utc,
+            'invalid' ctime_utc, NULL atime_utc""")
+        db.execute("""CREATE TABLE evtx_records AS SELECT 'E001' evidence_id, 1 partition_id,
+            'System' Channel, 72 EventRecordId, 42 EventId, '2025-08-17T21:01:00-03:00' TimeCreated""")
+        db.execute("""CREATE TABLE browser_downloads AS SELECT 'E001' evidence_id, 1 partition_id,
+            'file.txt' target_path, TIMESTAMP '2025-08-18 00:02:00' start_time_utc,
+            TIMESTAMP '2025-08-19 00:00:00' end_time_utc""")
+        db.execute("CREATE TABLE usn_journal (UpdateTimestamp VARCHAR)")
+    client = TestClient(app)
+    url = "/api/cases/demo_case/timeline"
+    args = dict(start_utc="2025-08-18", end_utc="2025-08-18")
+    page = client.post(url, json={**args, "limit": 2}).json()
+    assert page["truncated"] and page["skipped"] == ["usn_journal"]
+    assert [e["evidence_id"] for e in page["events"]] == ["E002", "E001"]
+    assert page["events"][1]["time_utc"] == "2025-08-18T00:01:00.000000Z"
+    assert "EventRecordId=72" in page["events"][1]["reference"]
+    other = client.post(url, json={**args, "offset": 2}).json()
+    assert [e["field"] for e in other["events"]] == ["start_time_utc", "mtime_utc"]
+    assert not other["truncated"]
+    usb = client.post(
+        url, json={**args, "partition_id": 2, "search": "FILE.txt", "newest": True}
+    ).json()
+    assert [e["event"] for e in usb["events"]] == ["Modified", "Created"]
+    assert usb["events"][0]["inode"] == "83-1"
+    assert not client.post(url, json={"search": "%' OR 1=1 --"}).json()["events"]
+    assert client.post(url, json={"limit": 101}).status_code == 422
+    assert (
+        client.post(
+            url, json={"start_utc": "2025-01-02", "end_utc": "2025-01-01"}
+        ).status_code
+        == 400
+    )
+    store = CaseStore()
+    saved = audit_detail(store, "demo_case", page["audit_id"])
+    assert saved["hash_matches"] and saved["replayable"]
+    assert "evtx_records" in json.loads(saved["entry"]["args_json"])["indexed_sources"]
+    assert reproduce(store, "demo_case", page["audit_id"])["matches"]
+    plan = presets.plan(
+        "/timeline 2025-08-18 2025-08-18",
+        store.get_case_summary("demo_case"),
+        store,
+        "demo_case",
+    )
+    call = plan["tool_calls"][-1]
+    assert call["name"] == "case_timeline"
+    result = AgentToolkit("demo_case", store, FakeBridge()).execute(
+        call["name"], call["arguments"]
+    )
+    assert result["events"] == page["events"] + other["events"]
+
+
+def test_timeline_supported_index_shapes(seeded_env):
+    from app.timeline import SOURCES
+
+    with duckdb.connect(str(seeded_env / "demo_case" / "artifacts.duckdb")) as db:
+        for table, (times, titles, refs) in SOURCES.items():
+            fields = [
+                f"""TIMESTAMP '2026-01-02 12:34:56.567' AS "{field}" """
+                for field in times
+            ]
+            fields += [f"""'example' AS "{col}" """ for col in titles + refs]
+            db.execute(
+                f"""CREATE TABLE {table} AS SELECT 'E001' evidence_id, 1 partition_id, {",".join(fields)}"""
+            )
+    store = CaseStore()
+    result = store.case_timeline("demo_case")
+    assert {(r["source"], r["field"]) for r in result["events"]} == {
+        (table, field) for table, (times, _, _) in SOURCES.items() for field in times
+    }
+    assert all(e["time_utc"] == "2026-01-02T12:34:56.567000Z" for e in result["events"])
+    assert [
+        e["source"]
+        for e in store.case_timeline("demo_case", source="usn_journal")["events"]
+    ] == ["usn_journal"]
+
+
+@pytest.fixture
+def comparison_case(seeded_env):
+    folder = seeded_env / "demo_case"
+    with sqlite3.connect(folder / "case.sqlite") as db:
+        db.execute(
+            "INSERT INTO evidence VALUES ('E002','cid-1','USB','/usb','/usb','xyz',99,'partial','')"
+        )
+        db.execute(
+            "INSERT INTO partitions (case_id,evidence_id,profile,slot) VALUES ('cid-1','E002','storage','unlisted')"
+        )
+    with duckdb.connect(str(folder / "artifacts.duckdb")) as db:
+        db.execute("""CREATE TABLE filesystem_entries(evidence_id VARCHAR,partition_id BIGINT,
+            inode VARCHAR,name VARCHAR,size_bytes BIGINT,mode VARCHAR,mtime_utc VARCHAR,crtime_utc VARCHAR)""")
+        for n in [1, 2]:
+            for inode, path, size in [
+                ("1", "/alpha" if n == 1 else "/renamed", 4),
+                ("2", "/f/test.txt" if n == 1 else "/TEST.TXT", 5),
+                ("3", "/same.bin", 4),
+                ("4", "/different-size", n),
+                ("5", "/empty", 0),
+                ("6", "/old (deleted)", 10),
+                ("7", "/entry ($FILE_NAME)", 60),
+            ]:
+                db.execute(
+                    "INSERT INTO filesystem_entries VALUES (?,?,?,?,?,'r/r',?,NULL)",
+                    [
+                        f"E00{n}",
+                        n,
+                        inode,
+                        path,
+                        size,
+                        "2024-01-01T01:00:00+01:00"
+                        if n == 1
+                        else "2024-01-01T00:00:06Z",
+                    ],
+                )
+        db.execute(
+            "INSERT INTO filesystem_entries VALUES ('E002',1,'1','/alpha',4,'r/r',NULL,NULL)"
+        )
+    return folder
+
+
+def save_scans(folder):
+    with sqlite3.connect(folder / "case.sqlite") as db:
+        db.execute("""CREATE TABLE file_signatures(partition_id INTEGER,inode TEXT,name TEXT,
+            sha256 TEXT,detected_mime TEXT,mismatch INTEGER,audit_id INTEGER,PRIMARY KEY(partition_id,inode,name))""")
+        for pid in (1, 2):
+            eid = f"E00{pid}"
+            entries = [
+                dict(
+                    entry_number=inode,
+                    full_path=path,
+                    size_bytes=4,
+                    indexed_size_bytes=4,
+                    sha256=hashlib.sha256(data).hexdigest(),
+                )
+                for inode, path, data in [
+                    ("1", "/alpha" if pid == 1 else "/renamed", b"same"),
+                    ("3", "/same.bin", b"left" if pid == 1 else b"diff"),
+                ]
+            ]
+            payload = dict(evidence_id=eid, partition_id=pid, files=entries)
+            aid = CaseStore(eid)._log_audit(
+                db,
+                "cid-1",
+                "human",
+                "hash_and_identify_directory",
+                "scan",
+                {},
+                0,
+                json.dumps(payload).encode(),
+                1,
+            )
+            for f in entries:
+                db.execute(
+                    "INSERT INTO file_signatures VALUES (?,?,?,?,NULL,0,?)",
+                    [pid, f["entry_number"], f["full_path"], f["sha256"], aid],
+                )
+
+
+def test_compare_files_coverage_audit_and_presets(comparison_case):
+    from app.agent import presets
+    from app.agent.tools import AgentToolkit
+    from app.review import audit_detail, reproduce
+
+    store = CaseStore()
+    name = "demo_case"
+    q = dict(left="E001", right="E002")
+    result = store.compare_files(name, **q)
+    assert [p["kind"] for p in result["pairs"]] == [
+        "candidate",
+        "candidate",
+        "different",
+    ]
+    assert result["coverage"]["E002"] == dict(eligible=4, hashed=0)
+    assert result["partial_sources"] == ["E002"]
+    assert all(p["modified_delta_seconds"] == 6 for p in result["pairs"])
+    save_scans(comparison_case)
+    assert not reproduce(store, name, result["audit_id"])["matches"]
+    client = TestClient(app)
+    url = "/api/cases/demo_case/files/compare"
+    assert client.post(url, json={**q, "right": "E001"}).status_code == 400
+    assert client.post(url, json={**q, "right": "E999"}).status_code == 400
+    assert client.post(url, json={**q, "limit": 51}).status_code == 422
+    full = client.post(url, json=q).json()
+    assert [p["kind"] for p in full["pairs"]] == [
+        "hash",
+        "candidate",
+        "different",
+        "different",
+    ]
+    assert full["coverage"]["E001"] == dict(eligible=4, hashed=2)
+    assert full["pairs"][0]["right"]["name"] == "/renamed"
+    assert full["pairs"][1]["right"]["name"] == "/TEST.TXT"
+    for i, pair in enumerate(full["pairs"]):
+        page = client.post(url, json={**q, "limit": 1, "offset": i}).json()
+        assert page["pairs"] == [pair] and page["truncated"] == (i < 3)
+        assert (
+            pair in client.post(url, json={**q, "kind": pair["kind"]}).json()["pairs"]
+        )
+    assert (
+        client.post(url, json={**q, "search": "NaMeD"}).json()["pairs"]
+        == full["pairs"][:1]
+    )
+    assert not client.post(url, json={**q, "search": "%' OR 1=1 --"}).json()["pairs"]
+    detail = audit_detail(store, name, full["audit_id"])
+    assert (
+        detail["hash_matches"] and reproduce(store, name, full["audit_id"])["matches"]
+    )
+    assert json.loads(detail["entry"]["args_json"])["indexed_sources"] == [
+        "filesystem_entries"
+    ]
+    call = presets.plan("/compare", store.get_case_summary(name), store, name)[
+        "tool_calls"
+    ][-1]
+    assert call["name"] == "compare_files"
+    with pytest.raises(ValueError):
+        presets.plan(
+            "/compare E001 E002 E003", store.get_case_summary(name), store, name
+        )
+    assert presets.plan(
+        "/compare e002 e001", store.get_case_summary(name), store, name
+    )["tool_calls"][-1]["arguments"] == {"left": "E002", "right": "E001"}
+    assert (
+        AgentToolkit(name, store, FakeBridge()).execute(
+            call["name"], call["arguments"]
+        )["pairs"]
+        == full["pairs"]
+    )
+
+
+def test_compare_files_rejects_unreliable_hashes(comparison_case):
+    save_scans(comparison_case)
+    store = CaseStore()
+
+    def compare():
+        return store.compare_files("demo_case", left="E001", right="E002")
+
+    with sqlite3.connect(comparison_case / "case.sqlite") as db:
+        db.execute(
+            "UPDATE file_signatures SET audit_id=1 WHERE partition_id=2 AND inode='1'"
+        )
+        db.execute(
+            "UPDATE file_signatures SET sha256=? WHERE partition_id=2 AND inode='3'",
+            ["0" * 64],
+        )
+        db.commit()
+        result = compare()
+        assert result["invalid_signatures"] == 2
+        assert not any(p["kind"] == "hash" for p in result["pairs"])
+        db.execute(
+            "UPDATE audit_results SET payload='{}' WHERE audit_id IN (SELECT audit_id FROM file_signatures WHERE partition_id=1)"
+        )
+        db.commit()
+        assert compare()["invalid_signatures"] == 4
+        CaseStore("E001")._log_audit(
+            db, "cid-1", "human", "verify_image", "verify", {}, 1, b"{}", 1
+        )
+        with pytest.raises(ValueError, match="verification failed"):
+            compare()
+
+
+def test_comparison_bounds_fanout(comparison_case):
+    with duckdb.connect(str(comparison_case / "artifacts.duckdb")) as db:
+        for n in (1, 2):
+            db.execute(
+                """INSERT INTO filesystem_entries SELECT ?,?,i,'/'||i||'/common.txt',7,'r/r',NULL,NULL
+                 FROM range(101) t(i)""",
+                [f"E00{n}", n],
+            )
+    result = CaseStore().compare_files("demo_case", left="E001", right="E002")
+    assert result["skipped_keys"] == 1 and len(result["pairs"]) == 3
