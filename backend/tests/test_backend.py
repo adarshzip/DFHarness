@@ -1948,6 +1948,7 @@ def test_case_timeline_sources_filters_and_replay(seeded_env):
 def test_timeline_supported_index_shapes(seeded_env):
     from app.timeline import SOURCES
 
+    assert "SourceModified" not in SOURCES["lnk_entries"][0]
     with duckdb.connect(str(seeded_env / "demo_case" / "artifacts.duckdb")) as db:
         for table, (times, titles, refs) in SOURCES.items():
             fields = [
@@ -2162,3 +2163,72 @@ def test_comparison_bounds_fanout(comparison_case):
             )
     result = CaseStore().compare_files("demo_case", left="E001", right="E002")
     assert result["skipped_keys"] == 1 and len(result["pairs"]) == 3
+
+
+def test_recover_intake_checks_container_and_evidence(tmp_path, monkeypatch):
+    import uuid
+    from app.intake_jobs import IntakeJobManager
+
+    monkeypatch.setenv("DFHARNESS_CASES_DIR", str(tmp_path))
+    case = tmp_path / "Example"
+    case.mkdir()
+    job = str(uuid.uuid4())
+    with sqlite3.connect(case / "case.sqlite") as db:
+        db.executescript("""
+            CREATE TABLE intake_jobs(job_id TEXT, evidence_id TEXT);
+            CREATE TABLE cases(status TEXT);
+            INSERT INTO cases VALUES ('ingesting');
+            CREATE TABLE partitions(evidence_id TEXT);
+            INSERT INTO partitions VALUES ('E001');
+            CREATE TABLE evidence(evidence_id TEXT, status TEXT, diagnostic TEXT, host_path TEXT);
+            INSERT INTO evidence VALUES ('E001','ingesting','','/file.img'),('E002','ready','','/other.img');
+        """)
+        db.execute("INSERT INTO intake_jobs VALUES (?,'E001')", (job,))
+    manager = IntakeJobManager()
+    monkeypatch.setattr(
+        "app.intake_jobs.subprocess.check_output",
+        lambda *a, **k: f"dfharness-intake-{job}\n",
+    )
+    assert manager.cancel_job(job)["stopping"]
+    assert (case / f".stop-{job}").exists()
+    monkeypatch.setattr("app.intake_jobs.subprocess.check_output", lambda *a, **k: "")
+    assert manager.get_job(job)["error"] == "Worker interrupted"
+    with sqlite3.connect(case / "case.sqlite") as db:
+        assert db.execute("SELECT status FROM cases").fetchone() == ("partial",)
+        assert db.execute(
+            "SELECT status FROM evidence ORDER BY evidence_id"
+        ).fetchall() == [("partial",), ("ready",)]
+
+
+def test_usb_partition_events_keep_provenance_and_zero_capacity():
+    from app.forensic_queries import run_get_usb_history
+
+    with duckdb.connect() as db:
+        db.execute("""CREATE TABLE evtx_records(
+            evidence_id VARCHAR, partition_id INT, Channel VARCHAR, EventId INT,
+            EventRecordId INT, TimeCreated VARCHAR, Payload VARCHAR)""")
+        for i, bus in enumerate(("7", "7", "11")):
+            fields = [
+                {"@Name": k, "#text": v}
+                for k, v in (
+                    ("Capacity", str(i)),
+                    ("SerialNumber", "example"),
+                    ("BusType", bus),
+                )
+            ]
+            db.execute(
+                "INSERT INTO evtx_records VALUES (?, ?, 'Microsoft-Windows-Partition/Diagnostic', 1006, 42, ?, ?)",
+                [
+                    f"E00{i + 1}",
+                    i + 1,
+                    f"2023-01-0{i + 1}",
+                    json.dumps({"EventData": {"Data": fields}}),
+                ],
+            )
+        result = run_get_usb_history(db)
+        rows = result["partition_events"]
+        assert [(r["evidence_id"], r["Capacity"]) for r in rows] == [
+            ("E002", "1"),
+            ("E001", "0"),
+        ]
+        assert "cannot establish disconnect" in result["interpretation"]

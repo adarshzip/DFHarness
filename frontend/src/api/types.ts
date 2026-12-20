@@ -268,6 +268,7 @@ export interface PickImageResult extends Partial<PathInspectResult> {
 }
 
 export interface IntakeJob {
+  stopping?: boolean;
   job_id: string;
   case_name: string;
   image_path: string;

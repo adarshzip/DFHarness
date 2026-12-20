@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import json
+import os
 import re
 import sqlite3
 import sys
+import time
 import uuid
 from contextlib import closing
-from functools import partial
 from pathlib import Path
-from urllib.parse import quote
 
+import duckdb
+
+from dfworker.application_intake import index_applications
+from dfworker.applications import parse_browser_history_db as parse_browser_history_db
 from dfworker.audit import AuditedRunner, sha256_file, utc_now_iso
 from dfworker.db import ingest_csv_to_duckdb, init_case_db, list_duckdb_tables
 from dfworker.tools import (
@@ -32,7 +37,6 @@ from dfworker.tools import (
     run_rbcmd,
     run_recmd,
     run_sbecmd,
-    run_srumecmd,
 )
 
 SUPPORTED_FS = {"NTFS", "FAT12", "FAT16", "FAT32", "exFAT"}
@@ -52,116 +56,6 @@ def _epoch_to_iso(epoch_str: str) -> str:
     if val <= 0:
         return ""
     return dt.datetime.fromtimestamp(val, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _webkit_to_iso(webkit_us: int | None) -> str:
-    if not webkit_us or webkit_us <= 0:
-        return ""
-    unix_us = webkit_us - 11644473600000000
-    if unix_us <= 0:
-        return ""
-    try:
-        return dt.datetime.fromtimestamp(unix_us / 1_000_000, tz=dt.timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
-    except (OverflowError, OSError, ValueError):
-        return ""
-
-
-def _prtime_to_iso(prtime_us: int | None) -> str:
-    if not prtime_us or prtime_us <= 0:
-        return ""
-    try:
-        return dt.datetime.fromtimestamp(prtime_us / 1_000_000, tz=dt.timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
-    except (OverflowError, OSError, ValueError):
-        return ""
-
-
-def parse_browser_history_db(
-    db_path: Path,
-    browser: str,
-    username: str,
-) -> tuple[list[list], list[list]]:
-    """Read Chrome/Edge/Brave History or Firefox places.sqlite read-only into row lists."""
-    history_rows: list[list] = []
-    download_rows: list[list] = []
-    if not db_path.is_file():
-        return history_rows, download_rows
-
-    uri = f"file:{quote(str(db_path.resolve()))}?mode=ro&immutable=1"
-    conn = sqlite3.connect(uri, uri=True)
-    try:
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        if "urls" in tables:
-            for url, title, visit_count, typed_count, last_visit in conn.execute(
-                "SELECT url, title, visit_count, typed_count, last_visit_time FROM urls"
-            ):
-                history_rows.append(
-                    [
-                        browser,
-                        username,
-                        url or "",
-                        title or "",
-                        visit_count or 0,
-                        typed_count or 0,
-                        _webkit_to_iso(last_visit),
-                    ]
-                )
-        if "downloads" in tables:
-            cols = {
-                row[1]
-                for row in conn.execute("PRAGMA table_info(downloads)").fetchall()
-            }
-            path_col = "target_path" if "target_path" in cols else ("current_path" if "current_path" in cols else "''")
-            tab_col = "tab_url" if "tab_url" in cols else "''"
-            ref_col = "referrer" if "referrer" in cols else "''"
-            total_col = "total_bytes" if "total_bytes" in cols else "0"
-            recv_col = "received_bytes" if "received_bytes" in cols else "0"
-            start_col = "start_time" if "start_time" in cols else "0"
-            end_col = "end_time" if "end_time" in cols else "0"
-            for target_path, tab_url, referrer, total_b, recv_b, st, et in conn.execute(
-                f"SELECT {path_col}, {tab_col}, {ref_col}, {total_col}, {recv_col}, {start_col}, {end_col} FROM downloads"
-            ):
-                download_rows.append(
-                    [
-                        browser,
-                        username,
-                        target_path or "",
-                        tab_url or "",
-                        referrer or "",
-                        total_b or 0,
-                        recv_b or 0,
-                        _webkit_to_iso(st),
-                        _webkit_to_iso(et),
-                    ]
-                )
-        if "moz_places" in tables:
-            for url, title, visit_count, typed, last_visit in conn.execute(
-                "SELECT url, title, visit_count, typed, last_visit_date FROM moz_places"
-            ):
-                history_rows.append(
-                    [
-                        browser,
-                        username,
-                        url or "",
-                        title or "",
-                        visit_count or 0,
-                        typed or 0,
-                        _prtime_to_iso(last_visit),
-                    ]
-                )
-    except sqlite3.Error:
-        pass
-    finally:
-        conn.close()
-    return history_rows, download_rows
 
 
 def bodyfile_to_csv(bodyfile_path: Path, csv_path: Path, partition_id: int) -> int:
@@ -309,7 +203,45 @@ def _extract_and_record(
     if not info.get("ok"):
         return False
     _record_extracted(conn, case_id, partition_id, inode, original_path, info)
+    runner.extracted_count += 1
+    if runner.extracted_count % 50 == 0:
+        _log_progress(f"{runner.evidence_id} · {runner.extracted_count} files extracted")
     return True
+
+
+def setupapi_usb_sections(source: Path, output: Path) -> None:
+    """Keep local SetupAPI timestamps and line numbers for manual verification."""
+    with source.open("rb") as fh:
+        encoding = "utf-16" if fh.read(2) in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        source.open(encoding=encoding, errors="replace") as lines,
+        output.open("w", encoding="utf-8", newline="") as out,
+    ):
+        writer = csv.writer(out)
+        writer.writerow(["SourceFile", "HeaderLine", "EndLine", "Section", "StartLocal", "EndLocal"])
+        section = start = ""
+        for number, raw in enumerate(lines, 1):
+            line = raw.strip()
+            if re.match(r">>>\s*\[", line):
+                section = line if "usb" in line.lower() else ""
+                first = number
+                start = ""
+            elif section and line.startswith(">>>") and "Section start " in line:
+                start = line.split("Section start ", 1)[1]
+            elif section and line.startswith("<<<") and "Section end " in line:
+                if start:
+                    writer.writerow(
+                        [
+                            source.name,
+                            first,
+                            number,
+                            section,
+                            start,
+                            line.split("Section end ", 1)[1],
+                        ]
+                    )
+                section = start = ""
 
 
 def _process_ntfs_partition(
@@ -322,7 +254,55 @@ def _process_ntfs_partition(
     case_dir: Path,
     duckdb_path: Path,
 ) -> None:
-    ingest = partial(ingest_csv_to_duckdb, evidence_id=runner.evidence_id, partition_id=partition_id)
+    def ingest(db, table, files, append):
+        runner.check_cancelled()
+        started = time.monotonic()
+        info = {
+            "partition": partition_id,
+            "table": table,
+            "files": [str(f) for f in files],
+        }
+        try:
+            if not files and table in {
+                "mft_entries",
+                "usn_journal",
+                "evtx_records",
+                "registry_entries",
+            }:
+                raise csv.Error("Parser produced no CSV")
+            rows = ingest_csv_to_duckdb(
+                db,
+                table,
+                files,
+                append=append,
+                evidence_id=runner.evidence_id,
+                partition_id=partition_id,
+            )
+            info["rows"] = rows
+            message = f"{rows} rows indexed"
+        except (
+            duckdb.InvalidInputException,
+            duckdb.ConversionException,
+            csv.Error,
+            UnicodeError,
+        ) as exc:
+            # Preserve raw CSVs for review. Never discard individual malformed records.
+            message = (
+                f"CSV import failed ({type(exc).__name__})"
+                if files
+                else "Parser produced no CSV"
+            )
+            info["error"] = message
+        runner.record_custom(
+            "index_csv",
+            f"index_csv p{partition_id} {table}",
+            info,
+            int("error" in info),
+            message.encode(),
+            int((time.monotonic() - started) * 1000),
+        )
+        _log_progress(f"Partition p{partition_id}: {table} · {message}")
+
     part_extract_dir = case_dir / "extracted" / f"p{partition_id}"
     parsed_dir = case_dir / "parsed" / f"p{partition_id}"
     start_sector = part.start_sector
@@ -384,12 +364,10 @@ def _process_ntfs_partition(
     # 4. Extract per-user hives, LNKs, Jump Lists, Browser DBs, and PowerShell history
     lnk_dir = part_extract_dir / "lnk"
     jumplist_dir = part_extract_dir / "jumplists"
-    browser_dir = part_extract_dir / "browsers"
     ps_dir = part_extract_dir / "powershell"
-    browser_history_rows: list[list] = []
-    browser_download_rows: list[list] = []
 
     _, users_entries = _resolve_dir_inode(runner, image_path, start_sector, ["Users"])
+    _log_progress(f"Partition p{partition_id}: extracting registry and user artifacts...")
     for user_entry in users_entries:
         if user_entry.deleted or not user_entry.is_dir:
             continue
@@ -475,60 +453,6 @@ def _process_ntfs_partition(
                         jumplist_dir / f"{username}_{_safe_filename(jl.name)}",
                     )
 
-        # Chromium Browser History (Chrome, Edge, Brave)
-        for browser_name, rel_segments in (
-            ("Chrome", ["Users", user_entry.name, "AppData", "Local", "Google", "Chrome", "User Data", "Default"]),
-            ("Edge", ["Users", user_entry.name, "AppData", "Local", "Microsoft", "Edge", "User Data", "Default"]),
-            ("Brave", ["Users", user_entry.name, "AppData", "Local", "BraveSoftware", "Brave-Browser", "User Data", "Default"]),
-        ):
-            _, prof_entries = _resolve_dir_inode(runner, image_path, start_sector, rel_segments)
-            hist = _find_entry(prof_entries, "history", require_dir=False)
-            if hist:
-                dest_db = browser_dir / f"{username}_{browser_name}_History"
-                if _extract_and_record(
-                    conn,
-                    runner,
-                    case_id,
-                    partition_id,
-                    image_path,
-                    start_sector,
-                    hist.inode,
-                    f"/{'/'.join(rel_segments)}/{hist.name}",
-                    dest_db,
-                ):
-                    h_rows, d_rows = parse_browser_history_db(dest_db, browser_name, user_entry.name)
-                    browser_history_rows.extend(h_rows)
-                    browser_download_rows.extend(d_rows)
-
-        # Firefox places.sqlite across Profiles/*
-        _, ff_profiles = _resolve_dir_inode(
-            runner,
-            image_path,
-            start_sector,
-            ["Users", user_entry.name, "AppData", "Roaming", "Mozilla", "Firefox", "Profiles"],
-        )
-        for ff_prof in ff_profiles:
-            if ff_prof.deleted or not ff_prof.is_dir or ff_prof.name in {".", ".."}:
-                continue
-            _, ff_files = list_directory(runner, image_path, start_sector, inode=ff_prof.inode)
-            places = _find_entry(ff_files, "places.sqlite", require_dir=False)
-            if places:
-                dest_db = browser_dir / f"{username}_Firefox_{_safe_filename(ff_prof.name)}_places.sqlite"
-                if _extract_and_record(
-                    conn,
-                    runner,
-                    case_id,
-                    partition_id,
-                    image_path,
-                    start_sector,
-                    places.inode,
-                    f"/Users/{user_entry.name}/AppData/Roaming/Mozilla/Firefox/Profiles/{ff_prof.name}/{places.name}",
-                    dest_db,
-                ):
-                    h_rows, d_rows = parse_browser_history_db(dest_db, "Firefox", user_entry.name)
-                    browser_history_rows.extend(h_rows)
-                    browser_download_rows.extend(d_rows)
-
         # PowerShell ConsoleHost_history.txt
         _, ps_entries = _resolve_dir_inode(
             runner,
@@ -549,26 +473,6 @@ def _process_ntfs_partition(
                 f"/Users/{user_entry.name}/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/{ps_hist.name}",
                 ps_dir / f"{username}_ConsoleHost_history.txt",
             )
-
-    if browser_history_rows:
-        bh_csv = parsed_dir / "browsers" / "browser_history.csv"
-        bh_csv.parent.mkdir(parents=True, exist_ok=True)
-        with bh_csv.open("w", encoding="utf-8", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow(["browser", "username", "url", "title", "visit_count", "typed_count", "last_visit_utc"])
-            w.writerows(browser_history_rows)
-        ingest(duckdb_path, "browser_history", [bh_csv], append=True)
-
-    if browser_download_rows:
-        bd_csv = parsed_dir / "browsers" / "browser_downloads.csv"
-        bd_csv.parent.mkdir(parents=True, exist_ok=True)
-        with bd_csv.open("w", encoding="utf-8", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow(
-                ["browser", "username", "target_path", "tab_url", "referrer", "total_bytes", "received_bytes", "start_time_utc", "end_time_utc"]
-            )
-            w.writerows(browser_download_rows)
-        ingest(duckdb_path, "browser_downloads", [bd_csv], append=True)
 
     if hive_dir.exists() and any(hive_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Registry hives with RECmd...")
@@ -621,7 +525,9 @@ def _process_ntfs_partition(
     _, logs_entries = _resolve_dir_inode(
         runner, image_path, start_sector, ["Windows", "System32", "winevt", "Logs"]
     )
-    for entry in logs_entries:
+    for position, entry in enumerate(logs_entries, 1):
+        if position == 1 or position % 25 == 0:
+            _log_progress(f"Partition p{partition_id}: event log directory entry {position}/{len(logs_entries)}")
         if not entry.deleted and not entry.is_dir and entry.name.lower().endswith(".evtx"):
             _extract_and_record(
                 conn,
@@ -639,12 +545,32 @@ def _process_ntfs_partition(
         _, csvs = run_evtxecmd(runner, evtx_dir, parsed_dir / "evtx")
         ingest(duckdb_path, "evtx_records", csvs, append=True)
 
+    _, inf = _resolve_dir_inode(runner, image_path, start_sector, ["Windows", "INF"])
+    sections = []
+    for entry in inf:
+        if entry.deleted or entry.is_dir or not re.fullmatch(
+            r"setupapi\.dev(?:\.\d{8}_\d{6})?\.log", entry.name, re.I
+        ):
+            continue
+        source = part_extract_dir / "setupapi" / entry.name
+        if _extract_and_record(
+            conn, runner, case_id, partition_id, image_path, start_sector, entry.inode,
+            f"/Windows/INF/{entry.name}", source,
+        ):
+            output = parsed_dir / "setupapi" / (entry.name + ".csv")
+            setupapi_usb_sections(source, output)
+            sections.append(output)
+    if sections:
+        ingest(duckdb_path, "setupapi_usb_sections", sections, append=True)
+
     # 7. Extract Prefetch (.pf)
     pf_dir = part_extract_dir / "prefetch"
     _, pf_entries = _resolve_dir_inode(
         runner, image_path, start_sector, ["Windows", "Prefetch"]
     )
-    for entry in pf_entries:
+    for position, entry in enumerate(pf_entries, 1):
+        if position == 1 or position % 25 == 0:
+            _log_progress(f"Partition p{partition_id}: prefetch directory entry {position}/{len(pf_entries)}")
         if not entry.deleted and not entry.is_dir and entry.name.lower().endswith(".pf"):
             _extract_and_record(
                 conn,
@@ -689,42 +615,6 @@ def _process_ntfs_partition(
         _log_progress(f"Partition p{partition_id}: parsing Recycle Bin with RBCmd...")
         _, rb_csvs = run_rbcmd(runner, rb_dir, parsed_dir / "recycle_bin")
         ingest(duckdb_path, "recycle_bin_entries", rb_csvs, append=True)
-
-    # 9. Extract SRUM (SRUDB.dat)
-    _, sru_entries = _resolve_dir_inode(
-        runner, image_path, start_sector, ["Windows", "System32", "sru"]
-    )
-    srudb = _find_entry(sru_entries, "srudb.dat", require_dir=False)
-    if srudb:
-        sru_dest = part_extract_dir / "srum" / "SRUDB.dat"
-        if _extract_and_record(
-            conn,
-            runner,
-            case_id,
-            partition_id,
-            image_path,
-            start_sector,
-            srudb.inode,
-            "/Windows/System32/sru/SRUDB.dat",
-            sru_dest,
-        ):
-            _log_progress(f"Partition p{partition_id}: parsing SRUM database with SrumECmd...")
-            software_hive = hive_dir / "system_SOFTWARE"
-            _, srum_csvs = run_srumecmd(
-                runner,
-                sru_dest,
-                parsed_dir / "srum",
-                software_hive=software_hive if software_hive.is_file() else None,
-            )
-            for csv_file in srum_csvs:
-                lname = csv_file.name.lower()
-                if "appresourceuse" in lname:
-                    ingest(duckdb_path, "srum_app_usage", [csv_file], append=True)
-                elif "networkusage" in lname:
-                    ingest(duckdb_path, "srum_network_usage", [csv_file], append=True)
-                elif "networkconnection" in lname:
-                    ingest(duckdb_path, "srum_network_connections", [csv_file], append=True)
-
 
 def _profile(runner, image_path, part):
     if part.fs_type not in SUPPORTED_FS:
@@ -805,6 +695,35 @@ def _index_partition(conn, runner, case_id, part, image_path, case_dir):
         (profile, detail, pid),
     )
     conn.commit()
+    if complete:
+
+        def extract(inode, original, dest):
+            return _extract_and_record(
+                conn,
+                runner,
+                case_id,
+                pid,
+                image_path,
+                part.start_sector,
+                inode,
+                original,
+                dest,
+            )
+
+        if not index_applications(
+            runner,
+            db,
+            pid,
+            case_dir,
+            image_path,
+            part.start_sector,
+            extract,
+            _log_progress,
+        ):
+            complete = False
+            detail += ". Review application_sources for skipped stores or parser errors"
+            conn.execute("UPDATE partitions SET diagnostic=? WHERE id=?", (detail, pid))
+            conn.commit()
     if profile == "windows":
         _process_ntfs_partition(
             conn, runner, case_id, pid, part, image_path, case_dir, db
@@ -883,10 +802,33 @@ def run_intake(
                 now,
             ),
         )
+        job = os.environ.get("DFHARNESS_INTAKE_JOB")
+        if job:
+            job = str(uuid.UUID(job))
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS intake_jobs (job_id TEXT PRIMARY KEY, evidence_id TEXT UNIQUE)"
+            )
+            conn.execute("INSERT INTO intake_jobs VALUES (?,?)", (job, eid))
+            # Persist segment provenance before processing, even if the API restarts.
+            manifest = case_dir / f".segments-{job}"
+            if manifest.exists():
+                conn.execute("""CREATE TABLE IF NOT EXISTS evidence_segments (
+                    evidence_id TEXT, position INTEGER, name TEXT, mounted TEXT, size INTEGER,
+                    mtime_ns TEXT, PRIMARY KEY(evidence_id,position))""")
+                conn.executemany(
+                    "INSERT INTO evidence_segments VALUES (?,?,?,?,?,?)",
+                    [
+                        (eid, i, s["name"], s["mounted"], s["size"], s["mtime_ns"])
+                        for i, s in enumerate(json.loads(manifest.read_text()), 1)
+                    ],
+                )
         conn.commit()
         runner = AuditedRunner(conn, case_id, evidence_id=eid)
+        if job:
+            runner.cancel_file = case_dir / f".stop-{job}"
         status, diagnostic = "failed", ""
         try:
+            runner.check_cancelled()
             _log_progress(f"{eid} Computing SHA-256 of {image_path.name}...")
             digest = sha256_file(image_path)
             conn.execute(
@@ -898,6 +840,7 @@ def run_intake(
                 _index_partition(conn, runner, case_id, p, image_path, case_dir)
                 for p in parts
             ]
+            runner.check_cancelled()
             errors = conn.execute(
                 """SELECT COUNT(*) FROM audit_log WHERE evidence_id=? AND exit_code!=0
                 AND tool_name!='mmls'""",
@@ -907,11 +850,19 @@ def run_intake(
             if not parts:
                 diagnostic = "No readable volumes detected. Unsupported, encrypted or damaged image possible."
             elif errors:
-                diagnostic = f"{errors} commands returned errors beyond partition discovery. Review the audit log."
+                tools = conn.execute(
+                    "SELECT DISTINCT tool_name FROM audit_log WHERE evidence_id=? AND exit_code!=0 AND tool_name!='mmls' ORDER BY tool_name",
+                    (eid,),
+                )
+                diagnostic = f"{errors} command errors ({', '.join(row[0] for row in tools)}). Review the audit log."
             elif not all(indexed):
                 diagnostic = "One or more volumes were not fully indexed"
         except Exception as exc:
             diagnostic = str(exc)
+            # Once indexing has begun, retain the partial source and prevent
+            # accidental double-counting through a second import of this path.
+            if conn.execute("SELECT 1 FROM partitions WHERE evidence_id=?", (eid,)).fetchone():
+                status = "partial"
             raise
         finally:
             conn.execute(

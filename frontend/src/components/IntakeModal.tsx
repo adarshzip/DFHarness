@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { CheckCircle2, FolderOpen, HardDrive, LoaderCircle, TriangleAlert } from "lucide-react";
-import { getIntakeJob, inspectImagePath, pickImageDialog, startIntakeJob } from "../api/client";
+import {
+  stopIntakeJob,
+  getIntakeJob,
+  inspectImagePath,
+  pickImageDialog,
+  startIntakeJob,
+} from "../api/client";
 import type { IntakeJob, PathInspectResult } from "../api/types";
 import { bytes, Disclosure } from "./Workspace";
 import { SetupDialog } from "./SetupDialog";
@@ -79,9 +85,13 @@ export function useIntake(onFinish: (name: string) => void) {
   const status = lost
     ? "Status unavailable"
     : running
-      ? "Processing image"
+      ? job?.stopping
+        ? "Stopping intake"
+        : "Processing image"
       : job?.status === "failed"
-        ? "Intake failed"
+        ? job.error === "Intake stopped by user"
+          ? "Intake stopped"
+          : "Intake failed"
         : partial
           ? "Partially indexed"
           : "Intake complete";
@@ -147,6 +157,26 @@ function IntakeProgress({
         <>
           {running ? (
             <>
+              {job && !lost && !job.stopping && (
+                <button
+                  className="btn"
+                  onClick={async () => {
+                    if (
+                      !confirm(
+                        "Stop after the current operation? Indexed records will remain in the case. Use a new case for a clean rerun."
+                      )
+                    )
+                      return;
+                    try {
+                      await stopIntakeJob(job.job_id);
+                    } catch {
+                      alert("Could not request a stop. Check the job status and try again.");
+                    }
+                  }}
+                >
+                  Stop intake
+                </button>
+              )}
               {lost && (
                 <button
                   className="btn"
@@ -201,7 +231,13 @@ function IntakeProgress({
         />
         <div role="status">
           <strong>{job?.image_path.split("/").at(-1) || "Checking job status"}</strong>
-          {running && !lost && <p>{latest || "Starting worker…"}</p>}
+          {running && !lost && (
+            <p>
+              {job?.stopping
+                ? "Waiting for the current operation to finish…"
+                : latest || "Starting worker…"}
+            </p>
+          )}
           {result && (
             <p>
               {String(result.evidence_id || "")}{" "}

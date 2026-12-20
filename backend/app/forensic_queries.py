@@ -44,6 +44,10 @@ _APP_ARTIFACT_EXTENSIONS: tuple[str, ...] = (
     ".xml",
     ".csv",
     ".dat",
+    ".pst",
+    ".ost",
+    ".mbox",
+    ".eml",
 )
 
 
@@ -283,7 +287,25 @@ def run_find_app_artifacts(
                 evtx_params,
             )
 
+    indexed = {}
+    for table, keys in (
+        ("application_sources", ["source_path"]),
+        ("application_databases", ["source_path", "table_name"]),
+        ("windows_activity", ["app_id"]),
+        ("srum_app_usage", ["ExeInfo"]),
+        ("srum_app_timeline", ["ExeInfo"]),
+    ):
+        if table in tables and set(keys) <= _get_columns(d_conn, table):
+            predicate = " OR ".join(
+                f"contains(lower(CAST({key} AS VARCHAR)),lower(?))" for key in keys
+            )
+            indexed[table] = _fetch_dicts(
+                d_conn,
+                f"SELECT * FROM {table} WHERE {predicate} LIMIT ?",
+                [cleaned] * len(keys) + [limit],
+            )
     return {
+        **indexed,
         "app_name": cleaned,
         "artifact_files": artifact_files,
         "folders": folders,
@@ -435,28 +457,20 @@ def run_correlate_time_window(
                 ("TargetIDAbsolutePath", "NULL"),
                 ("DriveType", "NULL"),
                 ("VolumeLabel", "NULL"),
-                ("SourceModified", "NULL"),
                 ("TargetModified", "NULL"),
             ],
         )
-        ts_checks: list[str] = []
-        ts_params: list[Any] = []
-        for col_name in ("SourceModified", "TargetModified"):
-            if col_name in lnk_cols:
-                ts_checks.append(
-                    f"TRY_CAST({col_name} AS TIMESTAMP) BETWEEN CAST(? AS TIMESTAMP) AND CAST(? AS TIMESTAMP)"
-                )
-                ts_params.extend([start_naive, end_naive])
-        if ts_checks:
+        if "TargetModified" in lnk_cols:
             result["lnk_entries"] = _safe_fetch_dicts(
                 d_conn,
                 f"""
                 SELECT {lnk_select}
                 FROM lnk_entries
-                WHERE {" OR ".join(ts_checks)}
+                WHERE TRY_CAST(TargetModified AS TIMESTAMP)
+                      BETWEEN CAST(? AS TIMESTAMP) AND CAST(? AS TIMESTAMP)
                 LIMIT ?
                 """,
-                [*ts_params, limit_per_source],
+                [start_naive, end_naive, limit_per_source],
             )
 
     if "jumplist_entries" in tables:
@@ -485,6 +499,35 @@ def run_correlate_time_window(
             [start_naive, end_naive, limit_per_source],
         )
 
+    # Share event definitions with the workbench. Match any supported
+    # timestamp on each record, retaining original fields and source IDs.
+    from app.timeline import SOURCES
+
+    for table in (
+        "browser_visits",
+        "mail_messages",
+        "outlook_items",
+        "windows_activity",
+        "srum_network_usage",
+        "srum_network_connections",
+        "srum_app_usage",
+        "srum_app_timeline",
+    ):
+        if table not in tables:
+            continue
+        cols = _get_columns(d_conn, table)
+        fields = [field for field in SOURCES[table][0] if field in cols]
+        if not fields:
+            continue
+        matches = " OR ".join(
+            f'TRY_CAST("{field}" AS TIMESTAMPTZ) BETWEEN ?::TIMESTAMPTZ AND ?::TIMESTAMPTZ'
+            for field in fields
+        )
+        result[table] = _fetch_dicts(
+            d_conn,
+            f'SELECT * FROM {table} WHERE {matches} ORDER BY "{fields[0]}" LIMIT ?',
+            [start_tz, end_tz] * len(fields) + [limit_per_source],
+        )
     if "browser_history" in tables:
         result["browser_history"] = _safe_fetch_dicts(
             d_conn,
@@ -630,6 +673,8 @@ def run_get_usb_history(
         reg_select = _select_existing_cols(
             reg_cols,
             [
+                ("evidence_id", "NULL"),
+                ("partition_id", "NULL"),
                 ("HiveType", "NULL"),
                 ("KeyPath", "NULL"),
                 ("ValueName", "NULL"),
@@ -667,6 +712,8 @@ def run_get_usb_history(
         lnk_select = _select_existing_cols(
             lnk_cols,
             [
+                ("evidence_id", "NULL"),
+                ("partition_id", "NULL"),
                 ("SourceFile", "NULL"),
                 ("LocalPath", "NULL"),
                 ("TargetIDAbsolutePath", "NULL"),
@@ -695,6 +742,8 @@ def run_get_usb_history(
         jl_select = _select_existing_cols(
             jl_cols,
             [
+                ("evidence_id", "NULL"),
+                ("partition_id", "NULL"),
                 ("AppIdDescription", "NULL"),
                 ("LocalPath", "NULL"),
                 ("Path", "NULL"),
@@ -724,6 +773,8 @@ def run_get_usb_history(
         mft_select = _select_existing_cols(
             mft_cols,
             [
+                ("evidence_id", "NULL"),
+                ("partition_id", "NULL"),
                 ("EntryNumber", "NULL"),
                 ("SequenceNumber", "NULL"),
                 ("ParentPath", "NULL"),
@@ -746,7 +797,58 @@ def run_get_usb_history(
             [limit],
         )
 
+    sections = []
+    if "setupapi_usb_sections" in tables:
+        sections = _fetch_dicts(
+            d_conn,
+            """
+            SELECT evidence_id, partition_id, SourceFile, HeaderLine, EndLine, Section, StartLocal, EndLocal
+            FROM setupapi_usb_sections ORDER BY StartLocal DESC LIMIT ?
+        """,
+            [limit],
+        )
+    events = []
+    if "evtx_records" in tables:
+        cols = _get_columns(d_conn, "evtx_records")
+        if {"Channel", "EventId", "EventRecordId", "TimeCreated", "Payload"} <= cols:
+            source = _select_existing_cols(
+                cols,
+                [
+                    ("evidence_id", "NULL"),
+                    ("partition_id", "NULL"),
+                    ("SourceFile", "NULL"),
+                ],
+            )
+            events = _fetch_dicts(
+                d_conn,
+                f"""
+                WITH records AS (
+                    SELECT {source}, EventRecordId, TimeCreated,
+                        try_cast(Payload AS STRUCT(EventData STRUCT(Data STRUCT("@Name" VARCHAR, "#text" VARCHAR)[]))) AS data
+                    FROM evtx_records
+                    WHERE Channel='Microsoft-Windows-Partition/Diagnostic' AND try_cast(EventId AS INTEGER)=1006
+                ), fields AS (
+                    SELECT evidence_id, partition_id, SourceFile, EventRecordId, TimeCreated,
+                        unnest(data.EventData.Data) AS field
+                    FROM records
+                )
+                SELECT evidence_id, partition_id, SourceFile, EventRecordId, TimeCreated,
+                    max(field."#text") FILTER (field."@Name"='SerialNumber') AS SerialNumber,
+                    max(field."#text") FILTER (field."@Name"='Model') AS Model,
+                    max(field."#text") FILTER (field."@Name"='Capacity') AS Capacity
+                FROM fields GROUP BY ALL
+                HAVING max(field."#text") FILTER (field."@Name"='BusType')='7'
+                ORDER BY TimeCreated DESC LIMIT ?
+            """,
+                [limit],
+            )
     return {
+        "setupapi_sections": sections,
+        "partition_events": events,
+        "interpretation": (
+            "Partition event 1006 reports disk state. Zero capacity alone does not prove physical removal. "
+            "SetupAPI section end records the end of a processing step and cannot establish disconnect time."
+        ),
         "usbstor": usbstor,
         "mounted_devices": mounted_devices,
         "removable_lnk_files": removable_lnk_files,

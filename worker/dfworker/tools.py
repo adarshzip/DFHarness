@@ -288,7 +288,15 @@ def list_directory(
     cmd.append(str(image_path))
     if inode:
         cmd.append(inode)
-    res = runner.run("fls", cmd)
+    cache = getattr(runner, "directory_cache", None)
+    reuse = cache is not None and runner.initiator == "intake" and not recursive
+    key = tuple(cmd)
+    if reuse and key in cache:
+        res = cache[key]
+    else:
+        res = runner.run("fls", cmd)
+        if reuse and res.exit_code == 0 and len(cache) < 128 and len(res.stdout) <= 512_000:
+            cache[key] = res
     entries = (
         parse_fls_lines(res.stdout.decode("utf-8", errors="replace"))
         if res.exit_code == 0
@@ -976,22 +984,4 @@ def run_rbcmd(runner: AuditedRunner, recycle_dir: Path, out_dir: Path) -> tuple[
     dll = EZTOOLS_ROOT / "RBCmd" / "RBCmd.dll"
     cmd = ["dotnet", str(dll), "-d", str(recycle_dir), "-q", "--csv", str(out_dir)]
     res = runner.run("RBCmd", cmd, output_path=out_dir)
-    return res, _collect_csvs(out_dir)
-
-
-def run_srumecmd(
-    runner: AuditedRunner,
-    sru_file: Path,
-    out_dir: Path,
-    software_hive: Path | None = None,
-) -> tuple[CommandResult, list[Path]]:
-    """Run SrumECmd against an extracted SRUDB.dat and optional SOFTWARE hive."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path("/tmp/srum_temp")
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    dll = EZTOOLS_ROOT / "SrumECmd" / "SrumECmd.dll"
-    cmd = ["dotnet", str(dll), "-f", str(sru_file), "--csv", str(out_dir), "--temp", str(temp_dir)]
-    if software_hive is not None and software_hive.is_file():
-        cmd.extend(["-r", str(software_hive)])
-    res = runner.run("SrumECmd", cmd, output_path=out_dir)
     return res, _collect_csvs(out_dir)

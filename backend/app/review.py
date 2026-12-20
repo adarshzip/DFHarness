@@ -10,7 +10,8 @@ import duckdb
 BASELINE = """filesystem_entries mft_entries usn_journal registry_entries shimcache_entries
 shellbag_entries lnk_entries jumplist_entries amcache_entries evtx_records prefetch_entries
 prefetch_timeline recycle_bin_entries srum_app_usage srum_network_usage srum_network_connections
-browser_history browser_downloads""".split()
+browser_history browser_downloads browser_visits mail_messages outlook_items application_sources
+application_databases windows_activity srum_app_timeline""".split()
 
 REPLAY = {
     "query_artifacts",

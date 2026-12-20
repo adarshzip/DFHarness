@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
+from contextlib import closing
 import threading
 import uuid
 from pathlib import Path
@@ -16,6 +18,7 @@ from app.case_store import CaseStore
 from app.config import (
     WORKER_IMAGE,
     get_case_dir,
+    get_cases_dir,
     sanitize_image_path,
     suggest_case_name,
     validate_case_name,
@@ -105,7 +108,15 @@ class IntakeJobManager:
 
         def execute():
             try:
-                self._run_worker(job_id, resolved_image, case_dir, case_name, options, mounts, mapping)
+                self._run_worker(
+                    job_id,
+                    resolved_image,
+                    case_dir,
+                    case_name,
+                    options,
+                    mounts,
+                    mapping,
+                )
             finally:
                 self.runs.remove(control.run_id)
 
@@ -145,6 +156,10 @@ class IntakeJobManager:
             "--rm",
             "--network",
             "none",
+            "--name",
+            f"dfharness-intake-{job_id}",
+            "-e",
+            f"DFHARNESS_INTAKE_JOB={job_id}",
             *mounts,
             "-v",
             f"{case_dir}:/case",
@@ -165,8 +180,12 @@ class IntakeJobManager:
             job_id, f"[host] Starting worker intake for {resolved_image.name}..."
         )
         if mapping:
-            self._append_log(job_id, f"[intake] Mounting {len(mapping)} EWF segments read-only")
+            self._append_log(
+                job_id, f"[intake] Mounting {len(mapping)} EWF segments read-only"
+            )
         try:
+            if mapping:
+                (case_dir / f".segments-{job_id}").write_text(json.dumps(mapping))
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -196,14 +215,29 @@ class IntakeJobManager:
                     or stdout_data.strip()
                     or f"exit code {proc.returncode}"
                 )
+                # A killed container cannot run the worker's final status update.
+                try:
+                    recovered = self._recover_job(job_id)
+                except (OSError, subprocess.SubprocessError, sqlite3.Error):
+                    recovered = None
+                if recovered and recovered["status"] == "running":
+                    with self._lock:
+                        self._jobs.pop(job_id, None)
+                    return
                 with self._lock:
                     self._jobs[job_id]["status"] = "failed"
-                    self._jobs[job_id]["error"] = detail
+                    self._jobs[job_id]["error"] = (
+                        "Intake stopped by user"
+                        if "InterruptedError: Intake stopped by user" in detail
+                        else detail
+                    )
                 return
 
             parsed = json.loads(stdout_data)
             if mapping:
-                segments.save_manifest(case_dir, parsed["evidence_id"], mapping)
+                with closing(sqlite3.connect(case_dir / "case.sqlite")) as db:
+                    if not segments.load_manifest(db, parsed["evidence_id"]):
+                        segments.save_manifest(case_dir, parsed["evidence_id"], mapping)
                 parsed["segments"] = mapping
             with self._lock:
                 self._jobs[job_id]["status"] = "completed"
@@ -213,16 +247,98 @@ class IntakeJobManager:
                 self._jobs[job_id]["status"] = "failed"
                 self._jobs[job_id]["error"] = str(exc)
 
+        finally:
+            for prefix in ("segments", "stop"):
+                (case_dir / f".{prefix}-{job_id}").unlink(missing_ok=True)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        job_id = str(uuid.UUID(job_id))
+        snapshot = self.get_job(job_id)
+        with self._lock:
+            job = self._jobs.get(job_id, snapshot)
+            if job["status"] == "running":
+                folder = get_case_dir(job["case_name"])
+                (folder / f".stop-{job_id}").touch()
+                job["stopping"] = True
+        return self.get_job(job_id)
+
+    def _recover_job(self, job_id: str) -> dict[str, Any]:
+        try:
+            job_id = str(uuid.UUID(job_id))
+        except ValueError as exc:
+            raise FileNotFoundError("Unknown intake job") from exc
+        for path in get_cases_dir().glob("*/case.sqlite"):
+            if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+                continue
+            with closing(sqlite3.connect(path)) as db:
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_jobs'"
+                ).fetchone():
+                    continue
+                db.row_factory = sqlite3.Row
+                row = db.execute(
+                    """SELECT e.* FROM intake_jobs j JOIN evidence e USING(evidence_id)
+                                    WHERE job_id=?""",
+                    (job_id,),
+                ).fetchone()
+                if not row:
+                    continue
+                if row["status"] == "ingesting":
+                    name = f"dfharness-intake-{job_id}"
+                    # Fail closed when Docker cannot confirm the container is gone.
+                    names = subprocess.check_output(
+                        ["docker", "ps", "--format", "{{.Names}}"],
+                        text=True,
+                        timeout=10,
+                    ).splitlines()
+                    if name not in names:
+                        with db:
+                            db.execute(
+                                """UPDATE evidence SET diagnostic='Worker interrupted',
+                                status=CASE WHEN EXISTS(SELECT 1 FROM partitions WHERE evidence_id=?)
+                                THEN 'partial' ELSE 'failed' END
+                                WHERE evidence_id=? AND status='ingesting'""",
+                                (row["evidence_id"], row["evidence_id"]),
+                            )
+                            db.execute("""UPDATE cases SET status='partial' WHERE status='ingesting'
+                                AND NOT EXISTS(SELECT 1 FROM evidence WHERE status='ingesting')""")
+                        row = db.execute(
+                            "SELECT * FROM evidence WHERE evidence_id=?",
+                            (row["evidence_id"],),
+                        ).fetchone()
+                running = row["status"] == "ingesting"
+                failed = row["status"] == "failed" or row["diagnostic"] in (
+                    "Worker interrupted",
+                    "Intake stopped by user",
+                )
+                return dict(
+                    job_id=job_id,
+                    case_name=path.parent.name,
+                    image_path=row["host_path"],
+                    status="running"
+                    if running
+                    else "failed"
+                    if failed
+                    else "completed",
+                    stopping=(path.parent / f".stop-{job_id}").exists(),
+                    logs=["[intake] Reconnected to worker"],
+                    error=row["diagnostic"] if failed else None,
+                    result=None if running or failed else dict(row),
+                )
+        raise FileNotFoundError(f"Intake job not found: {job_id}")
+
     def get_job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
-                raise FileNotFoundError(f"Intake job not found: {job_id}")
+        if job is None:
+            return self._recover_job(job_id)
+        with self._lock:
             return {
                 "job_id": job["job_id"],
                 "case_name": job["case_name"],
                 "image_path": job["image_path"],
                 "status": job["status"],
+                "stopping": job.get("stopping", False),
                 "logs": list(job["logs"]),
                 "result": job["result"],
                 "error": job["error"],

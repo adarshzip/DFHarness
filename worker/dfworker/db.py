@@ -116,15 +116,23 @@ def init_case_db(sqlite_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _csv_has_data_rows(csv_path: Path) -> bool:
-    """Return True if a CSV file contains at least one header and one data row."""
-    if not csv_path.exists() or csv_path.stat().st_size == 0:
-        return False
-    with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-        reader = csv.reader(fh)
+def _csv_row_count(csv_path: Path) -> int:
+    """Count logical records independently of DuckDB's dialect inference."""
+    if not csv_path.is_file():
+        raise csv.Error(f"Missing parser output: {csv_path.name}")
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh, strict=True)
         header = next(reader, None)
-        first_row = next(reader, None)
-        return header is not None and first_row is not None
+        if not header:
+            return 0
+        count = 0
+        for row in reader:
+            if not row:
+                continue
+            if len(row) != len(header):
+                raise csv.Error(f"Wrong field count at line {reader.line_num}")
+            count += 1
+        return count
 
 
 def _validate_table_name(table_name: str) -> str:
@@ -147,11 +155,17 @@ def ingest_csv_to_duckdb(
 ) -> int:
     """Load one or more CSV files into a DuckDB table and return total rows loaded."""
     safe_table = _validate_table_name(table_name)
-    valid_files = [str(p) for p in csv_files if _csv_has_data_rows(p)]
+    # Event payloads can exceed Python's default 128 KiB field limit.
+    csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
+    counts = [(str(p), _csv_row_count(p)) for p in csv_files]
+    valid_files = [path for path, rows in counts if rows]
+    expected = sum(rows for _, rows in counts)
     if not valid_files:
         return 0
 
-    types_clause = ""
+    # Amcache exports several schemas with overlapping field names (e.g.
+    # IsActive is boolean in device containers and numeric elsewhere).
+    types_clause = ", all_varchar=true" if safe_table == "amcache_entries" else ""
     if types_override:
         pairs: list[str] = []
         for col, sql_type in types_override.items():
@@ -173,7 +187,7 @@ def ingest_csv_to_duckdb(
             > 0
         )
 
-        read_expr = f"read_csv_auto(?, header=true, union_by_name=true, ignore_errors=true{types_clause})"
+        read_expr = f"read_csv_auto(?, header=true, union_by_name=true, delim=',', quote=chr(34), escape=chr(34), sample_size=-1{types_clause})"
         projection = "*"
         if evidence_id:
             if not re.fullmatch(r"E[0-9]+", evidence_id):
@@ -182,24 +196,40 @@ def ingest_csv_to_duckdb(
             if safe_table != "filesystem_entries":
                 projection += f"{int(partition_id)} AS partition_id, "
             projection += "*"
+        conn.execute("BEGIN")
         if append and table_exists:
-            before_count = conn.execute(
-                f"SELECT COUNT(*) FROM {safe_table}"
-            ).fetchone()[0]
+            # Infer each device separately. A later device can introduce columns
+            # or text in a previously numeric field. Keep both sources readable.
             conn.execute(
-                f"INSERT INTO {safe_table} BY NAME SELECT {projection} FROM {read_expr}",
+                f"CREATE TEMP TABLE incoming_rows AS SELECT {projection} FROM {read_expr}",
                 [valid_files],
             )
-            after_count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[
-                0
-            ]
-            return after_count - before_count
-
-        conn.execute(
-            f"CREATE OR REPLACE TABLE {safe_table} AS SELECT {projection} FROM {read_expr}",
-            [valid_files],
-        )
-        return conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
+            existing = {
+                name.lower(): kind
+                for name, kind, *_ in conn.execute(f"DESCRIBE {safe_table}").fetchall()
+            }
+            for name, kind, *_ in conn.execute("DESCRIBE incoming_rows").fetchall():
+                col = '"' + name.replace('"', '""') + '"'
+                prior = existing.get(name.lower())
+                if prior is None:
+                    conn.execute(f"ALTER TABLE {safe_table} ADD COLUMN {col} {kind}")
+                elif prior != kind and prior != "VARCHAR":
+                    conn.execute(
+                        f"ALTER TABLE {safe_table} ALTER COLUMN {col} TYPE VARCHAR"
+                    )
+            count = conn.execute(
+                f"INSERT INTO {safe_table} BY NAME SELECT * FROM incoming_rows"
+            ).fetchone()[0]
+        else:
+            conn.execute(
+                f"CREATE OR REPLACE TABLE {safe_table} AS SELECT {projection} FROM {read_expr}",
+                [valid_files],
+            )
+            count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
+        if count != expected:
+            raise csv.Error(f"Expected {expected} records, imported {count}")
+        conn.execute("COMMIT")
+        return count
     finally:
         conn.close()
 

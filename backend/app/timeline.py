@@ -43,7 +43,7 @@ SOURCES = {
     ),
     "lnk_entries": (
         {
-            "SourceModified": "Shortcut modified",
+            # SourceModified is the extracted copy timestamp in LECmd output.
             "TargetModified": "Target modified (LNK)",
         },
         ["LocalPath", "TargetIDAbsolutePath"],
@@ -54,15 +54,72 @@ SOURCES = {
         ["AppIdDescription", "LocalPath", "Path"],
         ["SourceFile"],
     ),
+    "browser_visits": (
+        {"visit_utc": "Browser visit"},
+        ["url", "title"],
+        ["browser", "username", "profile", "visit_id", "source_path", "source_inode"],
+    ),
+    "outlook_items": (
+        {
+            "created_utc": "Outlook item created",
+            "modified_utc": "Outlook item modified",
+        },
+        ["item_class", "subject"],
+        ["folder", "record_id", "source_path", "source_inode"],
+    ),
+    "mail_messages": (
+        {
+            "submit_utc": "Mail submitted",
+            "delivery_utc": "Mail delivered",
+            "header_date_utc": "Mail header date",
+        },
+        ["sender", "recipients", "subject"],
+        [
+            "folder",
+            "item_class",
+            "record_id",
+            "message_id",
+            "source_path",
+            "source_inode",
+        ],
+    ),
+    "windows_activity": (
+        {"start_utc": "Activity start", "end_utc": "Activity end"},
+        ["app_id", "activity_type"],
+        ["activity_id", "source_path", "source_inode"],
+    ),
+    "srum_network_usage": (
+        {"TimeStamp": "SRUM network sample"},
+        ["ExeInfo", "UserSid"],
+        ["AutoIncId", "BytesSent", "BytesRecvd", "source_path", "source_inode"],
+    ),
+    "srum_network_connections": (
+        {
+            "ConnectStartTime": "SRUM connection start",
+            "TimeStamp": "SRUM connection sample",
+        },
+        ["InterfaceLuid", "L2ProfileId"],
+        ["AutoIncId", "ConnectedTime", "source_path", "source_inode"],
+    ),
+    "srum_app_usage": (
+        {"TimeStamp": "SRUM resource sample"},
+        ["ExeInfo", "UserSid"],
+        ["AutoIncId", "source_path", "source_inode"],
+    ),
+    "srum_app_timeline": (
+        {"TimeStamp": "SRUM activity sample", "EndTime": "SRUM interval end"},
+        ["ExeInfo", "UserSid"],
+        ["AutoIncId", "source_path", "source_inode"],
+    ),
     "browser_history": (
         {"last_visit_utc": "Last visit"},
         ["url", "title"],
-        ["browser", "username"],
+        ["browser", "username", "profile", "source_path", "source_inode"],
     ),
     "browser_downloads": (
         {"start_time_utc": "Download started", "end_time_utc": "Download ended"},
         ["target_path", "tab_url"],
-        ["browser", "username"],
+        ["browser", "username", "profile", "source_path", "source_inode"],
     ),
 }
 

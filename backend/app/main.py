@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import uuid
 from typing import Any
 
 from anyio.to_thread import run_sync
@@ -248,6 +249,17 @@ def start_case_intake(
 ) -> dict[str, Any]:
     try:
         return manager.start_job(req.image_path, req.case_name, **req.model_dump(exclude={"case_name", "image_path"}))
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/intake/jobs/{job_id}/stop")
+def stop_case_intake_job(
+    job_id: uuid.UUID,
+    manager: IntakeJobManager = Depends(get_intake_manager),
+) -> dict[str, Any]:
+    try:
+        return manager.cancel_job(str(job_id))
     except Exception as exc:
         raise _handle_error(exc) from exc
 

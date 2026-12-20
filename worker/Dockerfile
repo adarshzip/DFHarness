@@ -28,7 +28,7 @@ RUN curl -fsSL https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-inst
 
 # Download and unpack EZ Tools into normalized /opt/eztools/<Tool> directories
 RUN mkdir -p /opt/eztools /tmp/ez_dl \
-    && for tool in MFTECmd PECmd LECmd JLECmd AmcacheParser AppCompatCacheParser SBECmd RBCmd SrumECmd; do \
+    && for tool in MFTECmd PECmd LECmd JLECmd AmcacheParser AppCompatCacheParser SBECmd RBCmd; do \
         curl -fsSL "https://download.ericzimmermanstools.com/net/${tool}.zip" -o "/tmp/ez_dl/${tool}.zip" \
         && mkdir -p "/opt/eztools/${tool}" \
         && unzip -q "/tmp/ez_dl/${tool}.zip" -d "/opt/eztools/${tool}"; \
@@ -43,7 +43,7 @@ RUN mkdir -p /opt/eztools /tmp/ez_dl \
 
 # Python environment for DuckDB ingestion and worker CLI
 RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir duckdb pytest
+    && /opt/venv/bin/pip install --no-cache-dir duckdb pytest libpff-python==20261030 dissect.esedb==3.18
 
 COPY dfworker /opt/dfworker/dfworker
 COPY tests /opt/dfworker/tests

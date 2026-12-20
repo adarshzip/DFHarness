@@ -74,6 +74,10 @@ export async function startIntakeJob(
   });
 }
 
+export async function stopIntakeJob(jobId: string): Promise<IntakeJob> {
+  return requestJson<IntakeJob>(`/cases/intake/jobs/${encodeURIComponent(jobId)}/stop`, { method: "POST" });
+}
+
 export async function getIntakeJob(jobId: string, signal?: AbortSignal): Promise<IntakeJob> {
   return requestJson<IntakeJob>(`/cases/intake/jobs/${encodeURIComponent(jobId)}`, { signal });
 }

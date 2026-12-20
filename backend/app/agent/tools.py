@@ -89,7 +89,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "name": "find_app_artifacts",
         "description": (
             "Locate an application's logs, databases, config files, folder layout, Prefetch runs, "
-            "Registry entries, and EVTX records in one call while filtering out cache directories."
+            "Registry entries, EVTX, indexed SQLite schemas, Windows activity and SRUM records."
         ),
         "parameters": {
             "type": "object",
@@ -110,7 +110,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "name": "correlate_time_window",
         "description": (
             "Build a multi-source UTC timeline slice across usn_journal, mft_entries, prefetch_timeline, "
-            "evtx_records, lnk_entries, jumplist_entries, browser_history, and browser_downloads."
+            "evtx_records, lnk_entries, jumplist_entries, browser visits and downloads, email, Windows activity and SRUM."
         ),
         "parameters": {
             "type": "object",
@@ -161,7 +161,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "name": "get_usb_history",
         "description": (
             "Consolidate USBSTOR and MountedDevices Registry keys, removable-drive LNK and Jump List "
-            "entries, and setupapi.dev.log MFT locations for USB device and volume correlation."
+            "entries, partition events, SetupAPI installation intervals and log locations."
         ),
         "parameters": {
             "type": "object",
@@ -197,7 +197,8 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "registry_entries, shimcache_entries, shellbag_entries, evtx_records, "
             "prefetch_entries, prefetch_timeline, lnk_entries, jumplist_entries, "
             "amcache_entries, recycle_bin_entries, browser_history, browser_downloads, "
-            "srum_app_usage, srum_network_usage, and srum_network_connections. "
+            "browser_visits, mail_messages, outlook_items, application_sources, application_databases, windows_activity, "
+            "srum_app_usage, srum_app_timeline, srum_network_usage and srum_network_connections. "
             "Use DESCRIBE <table> or SHOW TABLES to inspect columns before querying."
         ),
         "parameters": {

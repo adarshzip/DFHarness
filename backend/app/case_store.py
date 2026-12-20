@@ -11,11 +11,12 @@ import json
 import mimetypes
 import re
 import sqlite3
+import shutil
+import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import duckdb
 from PIL import Image
@@ -1197,21 +1198,44 @@ class CaseStore:
             if not host_path.is_file():
                 raise FileNotFoundError(f"Extracted file missing on disk: {host_path}")
 
-            uri = f"file:{quote(str(host_path))}?mode=ro&immutable=1"
-            ext_conn = sqlite3.connect(uri, uri=True)
-            try:
-                cursor = ext_conn.execute(stripped)
-                columns = [desc[0] for desc in (cursor.description or [])]
-                fetched = cursor.fetchmany(limit + 1)
-                truncated = len(fetched) > limit
-                rows = [[_serialize_value(cell) for cell in r] for r in fetched[:limit]]
-            finally:
-                ext_conn.close()
+            wal = s_conn.execute(
+                """SELECT id, local_path FROM extracted_files WHERE case_id=? AND partition_id=?
+                   AND original_path=? AND local_path=? ORDER BY id DESC LIMIT 1""",
+                (
+                    case_info["id"],
+                    row["partition_id"],
+                    row["original_path"] + "-wal",
+                    row["local_path"] + "-wal",
+                ),
+            ).fetchone()
+            with tempfile.TemporaryDirectory() as scratch:
+                uri = host_path.as_uri() + "?mode=ro&immutable=1"
+                if wal:
+                    # SQLite can create shared memory while reading a WAL. Work on
+                    # private copies so neither registered extraction changes.
+                    wal_path = self._resolve_extracted_host_path(
+                        case_dir, wal["local_path"]
+                    )
+                    snapshot = Path(scratch) / "store"
+                    shutil.copyfile(host_path, snapshot)
+                    shutil.copyfile(wal_path, Path(scratch) / "store-wal")
+                    uri = snapshot.as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as ext_conn:
+                    ext_conn.execute("PRAGMA trusted_schema=OFF")
+                    ext_conn.execute("PRAGMA query_only=ON")
+                    cursor = ext_conn.execute(stripped)
+                    columns = [desc[0] for desc in (cursor.description or [])]
+                    fetched = cursor.fetchmany(limit + 1)
+                    truncated = len(fetched) > limit
+                    rows = [
+                        [_serialize_value(cell) for cell in r] for r in fetched[:limit]
+                    ]
 
             duration_ms = int((time.monotonic() - started) * 1000)
             payload: dict[str, Any] = {
                 "extracted_file_id": extracted_file_id,
                 "original_path": row["original_path"],
+                "wal_file_id": wal["id"] if wal else None,
                 "columns": columns,
                 "rows": rows,
                 "row_count": len(rows),
@@ -1223,7 +1247,12 @@ class CaseStore:
                 initiator=initiator,
                 tool_name="query_extracted_sqlite",
                 command_line=f"sqlite[ro,id={extracted_file_id}]: {stripped} (limit={limit})",
-                args_obj={"extracted_file_id": extracted_file_id, "sql": stripped, "limit": limit},
+                args_obj={
+                    "extracted_file_id": extracted_file_id,
+                    "wal_file_id": payload["wal_file_id"],
+                    "sql": stripped,
+                    "limit": limit,
+                },
                 exit_code=0,
                 output_bytes=json.dumps(payload).encode("utf-8"),
                 duration_ms=duration_ms,

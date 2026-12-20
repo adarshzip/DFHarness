@@ -14,7 +14,15 @@ const sources: Record<string, string> = {
   prefetch_timeline: "Prefetch",
   lnk_entries: "Shortcuts",
   jumplist_entries: "Jump Lists",
-  browser_history: "Browser history",
+  browser_history: "Last visits by URL",
+  browser_visits: "Browser visits",
+  mail_messages: "Email",
+  outlook_items: "Other Outlook items",
+  windows_activity: "Windows activity",
+  srum_network_usage: "Network usage (SRUM)",
+  srum_network_connections: "Connections (SRUM)",
+  srum_app_usage: "App resources (SRUM)",
+  srum_app_timeline: "App activity (SRUM)",
   browser_downloads: "Downloads",
 };
 const initial = {

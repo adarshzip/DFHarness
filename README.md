@@ -49,9 +49,23 @@ Older single-image databases require fresh intake in a new case directory.
    Check the image size and detected segments, then select **Create case**.
    **Hide progress** keeps intake running. Select the status button to reopen it.
    Each tab tracks one job and remembers its ID and start time across reloads.
-   Status retries reconnect to the existing job. Restarting the backend clears
-   its in-memory job list. Check the case before attempting intake again.
-   Review the processing log for partial results.
+   **Stop intake** requests a stop between operations. A running parser or hash
+   may take time to finish. After indexing starts, the case keeps partial results
+   and blocks duplicate imports of that path. Use a fresh case for a clean rerun.
+   After a backend restart, polling reconnects to registered jobs through the
+   case database. Keep the same Docker context. If Docker confirms the worker
+   has disappeared, polling marks the interrupted attempt failed or partial.
+   Earlier progress lines are held in memory only. Rebuild the worker before
+   using these controls with an updated backend.
+
+   Review partial results in the audit log. CSV imports check logical record
+   counts and roll back a mismatched table import. Filter for `index_csv` to
+   see parser outputs and counts. The Linux worker reads SRUDB.dat directly
+   and retains the extracted database for verification.
+
+   USB history includes partition diagnostics and SetupAPI installation
+   intervals when available. SetupAPI times are local. A section end records
+   the end of installation processing. Verify removal independently.
 2. In **Evidence**, choose **Add evidence** for each additional image. Intake runs
    sequentially per case. Finish or end a paused investigation before adding a device.
    Keep original paths accessible and unchanged. For split EWF select the first
@@ -329,6 +343,52 @@ Escape exits full-width chat or dismisses an open side panel. Switching views wi
 the directory, filters and SQL draft. Select a shortened path or hash to expand
 it. The copy button always copies the full value.
 
+### Application artifacts
+
+Rebuild the worker and use a fresh intake to populate these tables. Existing
+case indexes remain unchanged. Application discovery runs after filesystem
+indexing on every supported volume, including removable storage. It considers
+live regular files and uses the source path, inode, evidence ID and partition
+ID for verification. Partial results stay visible when another store fails.
+
+| Table | Use |
+| --- | --- |
+| `application_sources` | Inspect parser status, row counts and matching SQLite WAL inodes. |
+| `application_databases` | Find SQLite tables and column names across apps, including unfamiliar ones. Schema discovery alone says nothing about the contents of a table. |
+| `browser_visits` | Inspect individual URL visits by profile, ID and UTC time, including repeat visits. Embedded WebView2 requests may be automatic. |
+| `browser_history`, `browser_downloads` | Check URL summaries and Chromium downloads. A URL summary can repeat a visit already on the timeline. |
+| `mail_messages` | Check PST and OST email, EML and MBOX headers. Check submission, delivery and header dates separately. An undated or unzoned header has no inferred UTC time. |
+| `outlook_items` | Inspect other Outlook classes, including appointments. Item creation and modification times do not establish the scheduled time. |
+| `windows_activity` | Check Windows activity identifiers, application metadata and start and end times. |
+| `srum_app_usage`, `srum_app_timeline` | Compare Windows resource samples and activity intervals. |
+| `srum_network_usage`, `srum_network_connections` | Check SRUM byte counters, profile IDs and connection intervals. A sample time alone cannot establish a transfer or identify the file. |
+
+Use **Timeline** to filter events, or query coverage in SQL.
+
+```sql
+SELECT evidence_id, partition_id, family, status, count(*) AS stores
+FROM application_sources
+GROUP BY ALL ORDER BY 1, 2, 3, 4
+```
+
+SQLite discovery checks History, History.db, places.sqlite, ActivitiesCache.db
+and files ending in .db, .sqlite or .sqlite3. Known Chromium, Firefox and Safari
+schemas are read across profiles. SQLite snapshots include a matching live
+`-wal` when present. Manual SQLite queries use the registered pair on a
+temporary copy. Generic stores get a schema inventory. Use the original inode
+for further extraction and review. No application is launched. Mail bodies and
+attachments are excluded from the index. Temporary store copies may contain
+sensitive data during processing. Protect the case directory accordingly.
+
+Automatic limits apply separately on each volume. Intake checks up to 32 Outlook
+stores (4 GiB each), 32 MBOX files (1 GiB), 500 EML files (32 MiB), 8 SRUM stores
+(1 GiB), 128 named browser or activity stores (1 GiB), 256 generic .db and
+256 generic .sqlite or .sqlite3 files (64 MiB each). The size includes any
+paired WAL. Skipped, oversized, unreadable and unsupported stores are recorded
+in `application_sources`. Generic .db files without a SQLite signature are
+marked `non_sqlite`. These checks do not cover deleted stores, archives, renamed
+stores outside the discovery patterns or encrypted databases.
+
 ### Timeline
 
 Open **Timeline** for the newest 50 indexed timestamps across the case. Each
@@ -340,7 +400,7 @@ activity in chronological order. Return to restore the previous query and page.
 
 The timeline includes filesystem creation, modification, metadata change and
 access times, MFT, USN, Prefetch, event logs, Registry key writes, shortcuts,
-Jump Lists and browser history and downloads when indexed. Multiple fields
+Jump Lists, browser activity, email, Outlook items, Windows activity and SRUM when indexed. Multiple fields
 can describe the same activity. Times without an offset are interpreted as
 UTC. Device clocks, FAT timestamp precision and timezone assumptions can
 affect comparisons. Proximity alone cannot establish a transfer or its direction.

@@ -448,3 +448,76 @@ def test_directory_scan_short_read_revokes_only_current_hash(tmp_path, monkeypat
         ).fetchone()[0]
         assert json.loads(saved)["files"][0]["sha256"] == sha256_bytes(b"test")
     db.close()
+
+
+def test_csv_strict_import_and_schema_changes(tmp_path):
+    import duckdb
+
+    db = tmp_path / "index.duckdb"
+    src = tmp_path / "example.csv"
+    src.write_text("Name,Value\n" + "x,1\n" * 22000 + '"a,b",late\n"two\nlines",2\n')
+    assert ingest_csv_to_duckdb(db, "items", [src]) == 22002
+    src.write_text('Name,Value,Extra\n"one, more",3,true\n')
+    assert ingest_csv_to_duckdb(db, "items", [src], append=True) == 1
+    src.write_text("Name,Value\nx,3\nx,4,unexpected\n")
+    import csv
+
+    with pytest.raises(csv.Error):
+        ingest_csv_to_duckdb(db, "items", [src], append=True)
+    with duckdb.connect(str(db), read_only=True) as con:
+        assert con.execute("SELECT count(*), count(Extra) FROM items").fetchone() == (
+            22003,
+            1,
+        )
+        assert con.execute("SELECT Name FROM items WHERE Value='late'").fetchone() == (
+            "a,b",
+        )
+
+
+def test_intake_stop_before_hash(tmp_path, monkeypatch):
+    from dfworker import intake
+    import uuid
+
+    job = str(uuid.uuid4())
+    monkeypatch.setenv("DFHARNESS_INTAKE_JOB", job)
+    src = tmp_path / "sample.img"
+    src.write_bytes(b"a")
+    (tmp_path / f".stop-{job}").touch()
+    with pytest.raises(InterruptedError):
+        intake.run_intake(src, tmp_path, "test")
+    with sqlite3.connect(tmp_path / "case.sqlite") as db:
+        assert db.execute("SELECT status FROM cases").fetchone() == ("partial",)
+        assert db.execute(
+            "SELECT job_id,status FROM intake_jobs JOIN evidence USING(evidence_id)"
+        ).fetchone() == (job, "failed")
+
+
+def test_setupapi_keeps_install_spans_separate(tmp_path):
+    import csv
+    from dfworker.intake import setupapi_usb_sections
+
+    source = tmp_path / "setupapi.dev.log"
+    output = tmp_path / "sections.csv"
+    source.write_text(
+        ">>> [USB incomplete]\n>>> Section start t0\n"
+        ">>> [Other]\n>>> Section start t1\n<<< Section end t2\n"
+        ">>>  [USBSTOR, sample]\n>>>  Section start t3\n<<<  Section end t4\n",
+        encoding="utf-16",
+    )
+    setupapi_usb_sections(source, output)
+    with output.open() as fh:
+        assert list(csv.reader(fh))[1:] == [
+            ["setupapi.dev.log", "6", "8", ">>>  [USBSTOR, sample]", "t3", "t4"]
+        ]
+
+
+def test_amcache_mixed_schema(tmp_path):
+    one = tmp_path / "containers.csv"
+    two = tmp_path / "drivers.csv"
+    one.write_text("IsActive,Name\nTrue,example\n")
+    two.write_text("IsActive,Version\n3,001\n")
+    db = tmp_path / "db"
+    assert ingest_csv_to_duckdb(db, "amcache_entries", [one, two]) == 2
+    assert query_duckdb_readonly(
+        db, "SELECT Version FROM amcache_entries WHERE Version IS NOT NULL"
+    )["rows"] == [["001"]]

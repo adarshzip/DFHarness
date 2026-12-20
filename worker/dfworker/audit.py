@@ -80,6 +80,13 @@ class AuditedRunner:
         self.case_id = case_id
         self.initiator = initiator
         self.evidence_id = evidence_id
+        self.extracted_count = 0
+        self.cancel_file: Path | None = None
+        self.directory_cache: dict[tuple[str, ...], CommandResult] = {}
+
+    def check_cancelled(self) -> None:
+        if self.cancel_file and self.cancel_file.exists():
+            raise InterruptedError("Intake stopped by user")
 
     def record_custom(
         self,
@@ -130,6 +137,7 @@ class AuditedRunner:
         If hash_file is provided and exists after execution, output_sha256 hashes that
         file; otherwise it hashes stdout.
         """
+        self.check_cancelled()
         started = time.monotonic()
         timestamp_utc = utc_now_iso()
 
