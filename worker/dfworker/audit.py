@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import shlex
 import sqlite3
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+
+from dfworker.storage import FULL_MESSAGE, check_space, full_message
 
 
 def utc_now_iso() -> str:
@@ -81,6 +85,7 @@ class AuditedRunner:
         self.initiator = initiator
         self.evidence_id = evidence_id
         self.extracted_count = 0
+        self.intake_dir: Path | None = None
         self.cancel_file: Path | None = None
         self.directory_cache: dict[tuple[str, ...], CommandResult] = {}
 
@@ -123,6 +128,31 @@ class AuditedRunner:
         self.conn.commit()
         return int(cur.lastrowid)
 
+    def _stream(
+        self, cmd: list[str], stdout_to_file: Path
+    ) -> tuple[subprocess.Popen, bytes]:
+        """Drain stderr concurrently while copying stdout in bounded chunks."""
+        with stdout_to_file.open("wb") as out_fh, ThreadPoolExecutor(1) as pool:
+            with subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            ) as proc:
+                assert proc.stderr is not None and proc.stdout is not None
+                errors = pool.submit(proc.stderr.read)
+                try:
+                    since_check = 0
+                    while chunk := proc.stdout.read(1 << 20):
+                        out_fh.write(chunk)
+                        since_check += len(chunk)
+                        if self.intake_dir and since_check >= 32 << 20:
+                            check_space(stdout_to_file.parent)
+                            since_check = 0
+                    out_fh.flush()
+                except BaseException:
+                    proc.kill()
+                    raise
+                stderr_bytes = errors.result()
+        return proc, stderr_bytes
+
     def run(
         self,
         tool_name: str,
@@ -141,14 +171,25 @@ class AuditedRunner:
         started = time.monotonic()
         timestamp_utc = utc_now_iso()
 
+        if self.intake_dir:
+            check_space(self.intake_dir)
         if stdout_to_file is not None:
             stdout_to_file.parent.mkdir(parents=True, exist_ok=True)
-            with stdout_to_file.open("wb") as out_fh:
-                proc = subprocess.run(
-                    cmd, stdout=out_fh, stderr=subprocess.PIPE, check=False
+            # Own the writes so even a tool ignoring a short write cannot
+            # report success for a truncated listing or extracted file.
+            try:
+                proc, stderr_bytes = self._stream(cmd, stdout_to_file)
+            except OSError as exc:
+                self.record_custom(
+                    tool_name,
+                    shlex.join(cmd),
+                    cmd,
+                    1,
+                    str(exc).encode(),
+                    int((time.monotonic() - started) * 1000),
                 )
+                raise
             stdout_bytes = b""
-            stderr_bytes = proc.stderr
             target_hash_path = hash_file or stdout_to_file
             output_path = output_path or stdout_to_file
         else:
@@ -188,6 +229,10 @@ class AuditedRunner:
         self.conn.commit()
         audit_id = int(cur.lastrowid)
 
+        if self.intake_dir:
+            if proc.returncode and full_message(stderr_bytes.decode(errors="replace")):
+                raise OSError(errno.ENOSPC, FULL_MESSAGE)
+            check_space(self.intake_dir)
         return CommandResult(
             audit_id=audit_id,
             exit_code=proc.returncode,

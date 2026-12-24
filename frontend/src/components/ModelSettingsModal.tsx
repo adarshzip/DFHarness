@@ -38,6 +38,7 @@ const fields = {
   utilization: "Quota target (%)",
   requests: "Requests per run",
   tokens: "Tokens per run",
+  request_bytes: "Bytes per request",
   retries: "Retries per request",
   wait_seconds: "Max wait per step (seconds)",
 };
@@ -362,9 +363,11 @@ export function ModelSettingsModal({
           <div className="setup-pair">
             {limit("requests")}
             {limit("tokens")}
+            {limit("request_bytes")}
             {limit("retries")}
             {limit("wait_seconds")}
           </div>
+          <small>Requests include history, tools and images. Oversized requests use shorter history and evidence references, then pause if still too large.</small>
           <small>Set retries or wait time to zero to pause immediately on throttling.</small>
           <button
             className="btn btn-sm"

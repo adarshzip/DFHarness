@@ -14,6 +14,7 @@ import duckdb
 
 from dfworker.applications import SCHEMAS
 from dfworker.db import ingest_csv_to_duckdb
+from dfworker.storage import storage_failure
 
 # Limits are per volume and per family so large generic stores cannot crowd
 # out browser history or mail. Skipped stores remain visible in the inventory.
@@ -190,7 +191,7 @@ def index_applications(
                 runner.record_custom(
                     "application_source",
                     f"p{pid} {family} {status}",
-                    dict(inode=inode, path=name, reason=status),
+                    dict(partition=pid, family=family, inode=inode, path=name, reason=status),
                     1,
                     status.encode(),
                     0,
@@ -223,10 +224,13 @@ def index_applications(
                 evidence_id=eid,
                 partition_id=pid,
                 types_override=types,
+                import_info=info,
             )
             info["rows"] = count
             message = f"{count} rows indexed"
         except (duckdb.Error, csv.Error, UnicodeError) as exc:
+            if storage_failure(exc):
+                raise
             complete = False
             message = f"Import failed ({type(exc).__name__})"
             info["error"] = message

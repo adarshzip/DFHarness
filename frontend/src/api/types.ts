@@ -39,6 +39,7 @@ export interface Evidence {
   intake_errors: { id: number; tool_name: string; exit_code: number }[];
   diagnostic: string;
   image_path: string;
+  media_status: "available" | "unavailable" | "changed" | "verify";
   image_sha256: string;
   image_size_bytes: number;
   created_at_utc: string;
@@ -60,12 +61,31 @@ export interface Partition {
 }
 
 export interface CaseSummary {
+  active_intake?: { job_id: string; started_at: string };
   case: CaseInfo;
   evidence: Evidence[];
   partitions: Partition[];
   coverage: {
     sources: { table: string; rows: number | null; last_query: number | null }[];
     intake_errors: number[];
+    partitions: {
+      evidence_id: string;
+      partition_id: number;
+      profile: string;
+      unrecorded_triage_inputs?: string[];
+      application_issues: Record<string, { count: number; audit_id: number }>;
+      imports: {
+        table: string;
+        rows: number | null;
+        audit_id: number;
+        parser_audit_id?: number;
+        parser_exit?: number;
+        omitted?: number;
+        rejected?: number;
+        missing_fields?: string[];
+        status: "indexed" | "empty" | "partial" | "no_output" | "parser_failed" | "import_failed" | "unknown";
+      }[];
+    }[];
   };
   artifact_tables: Record<string, number>;
   extracted_files_count: number;
@@ -120,6 +140,12 @@ export interface InspectResult {
 
 export type FindingStatus = "unverified" | "verified" | "rejected";
 
+export interface ReviewReplay {
+  original_id: number;
+  replay_id: number;
+  matches: boolean;
+}
+
 export interface Finding {
   sources?: string[];
   id: number;
@@ -130,7 +156,7 @@ export interface Finding {
   status: FindingStatus;
   artifact_ref: Record<string, unknown>;
   audit_ids: number[];
-  reviews: { timestamp_utc: string; status: string; note: string }[];
+  reviews: { timestamp_utc: string; status: string; note: string; replays?: ReviewReplay[] }[];
   created_by: string;
   updated_at_utc: string;
 }
@@ -191,7 +217,7 @@ export type StreamEvent =
   | { type: "paused"; detail: string; run_id: string }
   | { type: "run_started"; run_id: string; trace: ToolTraceEntry[] }
   | { type: "step_start"; step: number; max_steps: number }
-  | { type: "usage"; step: number; cumulative: { tokens: number; requests: number } }
+  | { type: "usage"; step: number; context?: { request_bytes: number; original_bytes: number; history_omitted: number; results_omitted: number }; cumulative: { tokens: number; requests: number } }
   | { type: "reasoning"; step: number; content: string }
   | { type: "rationale"; step: number; content: string }
   | { type: "steering_applied"; step: number; content: string }
@@ -285,6 +311,7 @@ export const defaultLimits = {
   utilization: 80,
   requests: 0,
   tokens: 0,
+  request_bytes: 128000,
   retries: 5,
   wait_seconds: 300,
 };

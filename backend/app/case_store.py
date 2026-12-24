@@ -21,9 +21,10 @@ from typing import Any
 import duckdb
 from PIL import Image
 
-from app import comparison, timeline
+from app import comparison, query_help, timeline, triage
+from app import media
 from app.segments import load_manifest
-from app.review import TrackedQueries, coverage, ensure_review
+from app.review import TrackedQueries, audit_detail, coverage, ensure_review, review_links
 from app.config import REPO_ROOT, get_case_dir, get_cases_dir
 from app.forensic_queries import (
     run_correlate_time_window,
@@ -177,6 +178,29 @@ class CaseStore:
         finally:
             conn.close()
 
+    def artifact_columns(self, case_name: str) -> dict[str, str]:
+        """Compact SQL identifiers for the agent, without any evidence values."""
+        path = get_case_dir(case_name) / "artifacts.duckdb"
+        if not path.is_file():
+            return {}
+        with duckdb.connect(
+            str(path), read_only=True, config={"enable_external_access": False}
+        ) as db:
+            rows = db.execute("""
+                SELECT table_name, column_name FROM information_schema.columns
+                WHERE table_schema = 'main' ORDER BY table_name, ordinal_position
+            """).fetchall()
+        columns: dict[str, list[str]] = {}
+        for table, name in rows:
+            if _TABLE_NAME_RE.fullmatch(table):
+                identifier = (
+                    name
+                    if _TABLE_NAME_RE.fullmatch(name)
+                    else '"' + name.replace('"', '""') + '"'
+                )
+                columns.setdefault(table, []).append(identifier)
+        return {table: ",".join(names) for table, names in columns.items()}
+
     def list_cases(self) -> list[dict]:
         cases_root = get_cases_dir()
         if not cases_root.exists():
@@ -251,12 +275,9 @@ class CaseStore:
                         "failed_reads": sum(not w["complete"] for w in report["windows"]),
                         "probe_limit_reached": report["probe_limit_reached"],
                     }
-                verification = conn.execute(
-                    """SELECT id, timestamp_utc, exit_code FROM audit_log
-                       WHERE evidence_id=? AND tool_name='verify_image' ORDER BY id DESC LIMIT 1""",
-                    (source["evidence_id"],),
-                ).fetchone()
-                source["verification"] = dict(verification) if verification else None
+                check = media.last_check(conn, source["evidence_id"])
+                source["verification"] = check
+                source["media_status"], _ = media.inspect(conn, source, source["segments"], check)
                 source["intake_errors"] = [
                     dict(r) for r in conn.execute(
                         """SELECT id,tool_name,exit_code FROM audit_log
@@ -282,7 +303,7 @@ class CaseStore:
             ).fetchone()[0]
             tables = ({} if case_info["status"] == "ingesting"
                       else self._duckdb_table_counts(case_dir / "artifacts.duckdb"))
-            report = coverage(conn, case_id, tables)
+            report = coverage(conn, case_id, tables, partitions)
             findings_count = conn.execute(
                 "SELECT COUNT(*) FROM findings WHERE case_id = ?", (case_id,)
             ).fetchone()[0]
@@ -300,6 +321,18 @@ class CaseStore:
             "signature_revision": signature_revision,
             "findings_count": findings_count,
         }
+
+    def export_audits(self, case_name: str, audit_ids: set[int]) -> list[dict]:
+        """Include intake and referenced audits regardless of their position in the log."""
+        with closing(self._open_sqlite(case_name)[1]) as db:
+            cid = self._get_case_row(db)["id"]
+            rows = db.execute(
+                """SELECT * FROM audit_log WHERE case_id=? AND
+                   (initiator='intake' OR id IN (SELECT value FROM json_each(?)))
+                   ORDER BY id""",
+                (cid, json.dumps(sorted(audit_ids))),
+            )
+            return [dict(row) for row in rows]
 
     def get_audit_log(
         self,
@@ -353,9 +386,13 @@ class CaseStore:
         sql: str,
         limit: int = 100,
         initiator: str = "human",
+        offset: int | None = None,
+        utc: bool = True,
     ) -> dict:
         if self.evidence_id:
-            raise ValueError("Free-form SQL is case-wide. Include evidence_id in the query.")
+            raise ValueError(
+                "Free-form SQL is case-wide. Include evidence_id in the query."
+            )
         if limit < 1 or limit > 1000:
             raise ValueError("limit must be between 1 and 1000")
         stripped = sql.strip().rstrip(";")
@@ -365,7 +402,19 @@ class CaseStore:
             raise ValueError("Multiple SQL statements are not allowed")
         first_kw = stripped.split(None, 1)[0].upper()
         if first_kw not in _READONLY_SQL_KEYWORDS:
-            raise ValueError(f"Read-only queries only; rejected statement starting with {first_kw}")
+            raise ValueError(
+                f"Read-only queries only; rejected statement starting with {first_kw}"
+            )
+
+        issue = None
+        if offset is not None:
+            if type(offset) is not int or not 0 <= offset <= query_help.MAX_OFFSET:
+                raise ValueError(
+                    f"offset must be between 0 and {query_help.MAX_OFFSET}"
+                )
+            issue = query_help.page_issue(stripped)
+            if offset and issue:
+                raise ValueError(issue)
 
         case_dir, s_conn = self._open_sqlite(case_name)
         duckdb_path = case_dir / "artifacts.duckdb"
@@ -378,11 +427,20 @@ class CaseStore:
             case_info = self._get_case_row(s_conn)
             d_conn = TrackedQueries(duckdb_path, self.evidence_id)
             try:
-                cursor = d_conn.execute(stripped)
+                try:
+                    if utc:
+                        d_conn.db.execute("SET TimeZone='UTC'")
+                    cursor = d_conn.execute(stripped)
+                except (duckdb.BinderException, duckdb.CatalogException) as exc:
+                    if initiator != "agent":
+                        raise
+                    return query_help.schema_feedback(d_conn.db, stripped, exc)
                 columns = [desc[0] for desc in (cursor.description or [])]
-                fetched = cursor.fetchmany(limit + 1)
+                fetched = query_help.fetch_page(cursor, offset or 0, limit)
                 truncated = len(fetched) > limit
-                rows = [[_serialize_value(cell) for cell in row] for row in fetched[:limit]]
+                rows = [
+                    [_serialize_value(cell) for cell in row] for row in fetched[:limit]
+                ]
             finally:
                 d_conn.close()
 
@@ -393,13 +451,31 @@ class CaseStore:
                 "row_count": len(rows),
                 "truncated": truncated,
             }
+            args = {
+                "sql": stripped,
+                "utc": utc,
+                "limit": limit,
+                "indexed_sources": sorted(d_conn.tables),
+            }
+            if offset is not None:
+                args["offset"] = payload["offset"] = offset
+                if (
+                    truncated
+                    and not issue
+                    and offset + len(rows) <= query_help.MAX_OFFSET
+                ):
+                    payload["next_offset"] = offset + len(rows)
+                elif truncated or issue == query_help.SQL_BOUND:
+                    payload["paging_hint"] = (
+                        issue or "Offset cap reached. Narrow the query."
+                    )
             audit_id = self._log_audit(
                 s_conn,
                 case_id=case_info["id"],
                 initiator=initiator,
                 tool_name="query_artifacts",
-                command_line=f"duckdb[read_only]: {stripped} (limit={limit})",
-                args_obj={"sql": stripped, "limit": limit, "indexed_sources": sorted(d_conn.tables)},
+                command_line=f"duckdb[read_only{', UTC' if utc else ''}]: {stripped} (limit={limit}, offset={offset or 0})",
+                args_obj=args,
                 exit_code=0,
                 output_bytes=json.dumps(payload).encode("utf-8"),
                 duration_ms=duration_ms,
@@ -817,6 +893,21 @@ class CaseStore:
             fn=compare,
         )
 
+    def get_case_leads(
+        self, case_name: str, limit: int = 5, initiator: str = "agent"
+    ) -> dict:
+        """Compare all indexed sources before limiting the leads in each category."""
+        if self.evidence_id:
+            raise ValueError("Case leads require an unscoped case")
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="get_case_leads",
+            command_line=f"get_case_leads limit={limit}",
+            args_obj={"limit": limit},
+            initiator=initiator,
+            fn=lambda db: triage.run(db, limit),
+        )
+
     def case_timeline(self, case_name: str, initiator="agent", **filters):
         query = timeline.TimelineQuery(**filters)
         if query.evidence_id:
@@ -828,6 +919,27 @@ class CaseStore:
             args_obj=query.model_dump(),
             initiator=initiator,
             fn=lambda db: timeline.run(db, query),
+        )
+
+    def timeline_record(self, case_name, timeline_id, index, initiator="human"):
+        citation = audit_detail(self, case_name, timeline_id)
+        entry = citation["entry"]
+        if (
+            entry["tool_name"] != "case_timeline"
+            or entry["exit_code"]
+            or citation["hash_matches"] is not True
+        ):
+            raise ValueError("A verified timeline snapshot is required")
+        events = citation["result"]["events"]
+        if type(index) is not int or not 0 <= index < len(events):
+            raise ValueError("Event outside saved timeline page")
+        return self._run_duckdb_preset(
+            case_name=case_name,
+            tool_name="timeline_record",
+            command_line=f"timeline_record audit #{timeline_id} event {index + 1}",
+            args_obj={"timeline_id": timeline_id, "index": index},
+            initiator=initiator,
+            fn=lambda db: timeline.lookup(db, events[index]),
         )
 
     def correlate_time_window(
@@ -1274,7 +1386,9 @@ class CaseStore:
             ensure_review(conn)
             reviews = {}
             for review in conn.execute("SELECT * FROM finding_reviews ORDER BY rowid DESC"):
-                reviews.setdefault(review["finding_id"], []).append(dict(review))
+                record = dict(review)
+                record["replays"] = json.loads(record.pop("replays_json", "[]"))
+                reviews.setdefault(review["finding_id"], []).append(record)
             out: list[dict] = []
             for r in rows:
                 item = dict(r)
@@ -1353,7 +1467,14 @@ class CaseStore:
         finally:
             conn.close()
 
-    def update_finding_status(self, case_name: str, finding_id: int, status: str, note: str = "") -> dict:
+    def update_finding_status(
+        self,
+        case_name: str,
+        finding_id: int,
+        status: str,
+        note: str = "",
+        replay_ids: list[int] | None = None,
+    ) -> dict:
         if status not in _VALID_FINDING_STATUSES:
             raise ValueError(f"Invalid status: {status!r}")
         _, conn = self._open_sqlite(case_name)
@@ -1370,9 +1491,26 @@ class CaseStore:
             if cur.rowcount == 0:
                 raise FileNotFoundError(f"Finding {finding_id} not found")
             ensure_review(conn)
-            conn.execute("INSERT INTO finding_reviews VALUES (?,?,?,?)", (finding_id, now, status, note))
+            row = conn.execute(
+                "SELECT * FROM findings WHERE id = ?", (finding_id,)
+            ).fetchone()
+            links = review_links(
+                conn, case_info["id"], json.loads(row["audit_ids_json"]), replay_ids
+            )
+            # The update above holds the write lock while upgrading legacy review histories.
+            if not any(
+                c["name"] == "replays_json"
+                for c in conn.execute("PRAGMA table_info(finding_reviews)")
+            ):
+                conn.execute(
+                    "ALTER TABLE finding_reviews ADD COLUMN replays_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            conn.execute(
+                """INSERT INTO finding_reviews
+                         (finding_id,timestamp_utc,status,note,replays_json) VALUES (?,?,?,?,?)""",
+                (finding_id, now, status, note, json.dumps(links)),
+            )
             conn.commit()
-            row = conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
             item = dict(row)
             item["artifact_ref"] = json.loads(item.pop("artifact_ref_json"))
             item["audit_ids"] = json.loads(item.pop("audit_ids_json"))

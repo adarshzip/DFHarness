@@ -75,7 +75,9 @@ export function useEvidence({
   const [checking, setChecking] = useState("");
   const [error, setError] = useState<{ source: string; message: string }>();
   const seq = useRef(0);
+  const generation = useRef(0);
   const source = sources.find((s) => s.evidence_id === loc.source) || sources[0];
+  const blocked = source && source.media_status !== "available";
   const part = partitions.find((p) => p.id === loc.pid);
   const listing = listings[key(loc)];
   const volumes = (id: string) => partitions.filter((p) => p.evidence_id === id);
@@ -90,16 +92,20 @@ export function useEvidence({
   async function load(target: Location) {
     const id = key(target);
     if (!target.pid) return;
+    const started = generation.current;
     setListings((old) => ({ ...old, [id]: {} }));
     try {
       const result = await listPartitionDir(caseName, target.pid, target.path.at(-1)?.inode);
+      if (started !== generation.current) return;
       setListings((old) => ({
         ...old,
         [id]: { result, error: result.exit_code ? "Directory listing failed" : undefined },
       }));
       refresh();
     } catch (e) {
+      if (started !== generation.current) return;
       setListings((old) => ({ ...old, [id]: { error: String(e) } }));
+      refresh();
     }
   }
   function navigate(target: Location) {
@@ -114,6 +120,17 @@ export function useEvidence({
       if (!listings[key(target)]) void load(target);
     }
   }
+  const mediaKey = sources
+    .map((s) => [s.evidence_id, s.media_status, s.verification?.id].join("/"))
+    .join(",");
+  useEffect(() => {
+    generation.current++;
+    setListings({});
+    setDetails(undefined);
+    seq.current++;
+    setExpanded(new Set(sources.slice(0, 5).map((s) => s.evidence_id)));
+    if (loc.pid) setLoc({ source: loc.source, path: [] });
+  }, [mediaKey]);
   function goUp() {
     if (!loc.pid) return;
     if (loc.path.length > 0) {
@@ -158,6 +175,7 @@ export function useEvidence({
       refresh();
     } catch (e) {
       if (seq.current === n) setDetails({ name: entry.name, error: String(e) });
+      refresh();
     }
   }
   async function verify(id: string) {
@@ -235,13 +253,15 @@ export function useEvidence({
         {sources.map((s) => {
           const id = s.evidence_id,
             active = loc.source === id,
-            show = expanded.has(id);
+            show = expanded.has(id),
+            offline = s.media_status !== "available";
           return (
             <div className="device" key={id}>
               <div className={"tree-row" + (active && !loc.pid ? " selected" : "")}>
                 <IconButton
                   label={(show ? "Collapse " : "Expand ") + id}
-                  aria-expanded={show}
+                  disabled={offline}
+                  aria-expanded={!offline && show}
                   onClick={() => expand(id, !show)}
                 >
                   <ChevronRight size={14} />
@@ -256,11 +276,17 @@ export function useEvidence({
                   <small>{id}</small>
                   <span>{s.label}</span>
                 </button>
-                <span className={"state " + s.status} title={s.status} aria-label={s.status}>
-                  <i />
-                </span>
+                {offline ? (
+                  <small className="warn">Saved only</small>
+                ) : (
+                  <span className={"state " + s.status} title={s.status} aria-label={s.status}>
+                    <i />
+                  </span>
+                )}
               </div>
-              {show && volumes(id).map((p) => tree({ source: id, pid: p.id, path: [] }, p))}
+              {!offline &&
+                show &&
+                volumes(id).map((p) => tree({ source: id, pid: p.id, path: [] }, p))}
             </div>
           );
         })}
@@ -291,8 +317,35 @@ export function useEvidence({
           <small className="eyebrow">{source.evidence_id} / Evidence image</small>
           <h1>{source.label}</h1>
         </div>
-        <Status state={source.status} />
+        {blocked ? <span className="warn">Saved only</span> : <Status state={source.status} />}
       </div>
+      {blocked && (
+        <div className="notice" role="status">
+          <strong>Saved results only. </strong>
+          {source.media_status === "unavailable"
+            ? "Restore the original image and any segments to their recorded location."
+            : source.media_status === "changed"
+              ? "The file or segment metadata differs from intake. Restore the original files."
+              : !source.image_sha256
+                ? "No intake hash is available for this source."
+                : verification?.exit_code
+                  ? "File verification failed. Restore the original and verify it again."
+                  : "Verify the original file before browsing it again."}{" "}
+          {source.media_status === "verify" && source.image_sha256 ? (
+            <button
+              className="btn"
+              disabled={!!checking}
+              onClick={() => void verify(source.evidence_id)}
+            >
+              {checking ? "Verifying…" : "Verify file"}
+            </button>
+          ) : (
+            <button className="btn" onClick={refresh}>
+              Check availability
+            </button>
+          )}
+        </div>
+      )}
       {source.diagnostic && <div className="notice">{source.diagnostic}</div>}
       <section className="property-block">
         <div className="row-between">
@@ -308,7 +361,11 @@ export function useEvidence({
             scan={scan}
             parts={parts}
             open={open}
-            browse={(p) => navigate({ source: source.evidence_id, pid: p.id, path: [] })}
+            browse={(p) =>
+              blocked
+                ? open(scan.audit_id)
+                : navigate({ source: source.evidence_id, pid: p.id, path: [] })
+            }
           />
         )}
         {scan?.anomalies?.map((message, i) => (
@@ -328,7 +385,7 @@ export function useEvidence({
           <button
             className="volume"
             key={p.id}
-            disabled={p.profile === "unsupported"}
+            disabled={blocked || p.profile === "unsupported"}
             onClick={() => navigate({ source: source.evidence_id, pid: p.id, path: [] })}
           >
             <Layers size={17} />
@@ -338,7 +395,7 @@ export function useEvidence({
             </span>
             <span>{p.fs_type}</span>
             <span className="muted">{profile(p)}</span>
-            {p.profile !== "unsupported" && <ArrowRight size={15} />}
+            {!blocked && p.profile !== "unsupported" && <ArrowRight size={15} />}
           </button>
         ))}
       </section>
@@ -384,14 +441,16 @@ export function useEvidence({
       <section className="property-block">
         <div className="row-between">
           <h2>Integrity</h2>
-          <button
-            className="btn"
-            disabled={!!checking || !source.image_sha256}
-            onClick={() => void verify(source.evidence_id)}
-          >
-            <ShieldCheck size={14} />
-            {checking === source.evidence_id ? "Verifying…" : "Verify file"}
-          </button>
+          {!blocked && (
+            <button
+              className="btn"
+              disabled={!!checking || !source.image_sha256}
+              onClick={() => void verify(source.evidence_id)}
+            >
+              <ShieldCheck size={14} />
+              {checking === source.evidence_id ? "Verifying…" : "Verify file"}
+            </button>
+          )}
         </div>
         <dl>
           <dt>SHA-256</dt>
@@ -406,7 +465,7 @@ export function useEvidence({
               "Unavailable"
             )}
           </dd>
-          <dt>Last check</dt>
+          <dt>Last SHA-256 check</dt>
           <dd>
             {verification ? (
               <>
@@ -498,7 +557,7 @@ export function useEvidence({
     </article>
   );
   const entries = listing?.result?.entries.filter((e) => e.name !== "." && e.name !== "..") || [];
-  const directory = part && (
+  const directory = !blocked && part && (
     <section className="directory">
       <div className="row-between">
         <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>

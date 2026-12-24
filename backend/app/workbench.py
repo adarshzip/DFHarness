@@ -12,6 +12,7 @@ from pathlib import Path
 import duckdb
 from pydantic import BaseModel, Field
 
+from app import media
 from app.case_store import CaseStore, _utc_now_iso
 
 
@@ -204,13 +205,10 @@ def verify(store, case, eid):
         if not source or not source["image_sha256"]:
             raise ValueError("No intake hash available")
         path = Path(source["host_path"])
-        actual = None
+        actual = mtime = ctime = None
         error = None
         try:
-            if not path.is_file():
-                raise FileNotFoundError("Source file unavailable")
-            with path.open("rb") as f:
-                actual = hashlib.file_digest(f, "sha256").hexdigest()
+            actual, mtime, ctime = media.digest(path)
         except OSError as exc:
             error = str(exc)
         payload = dict(
@@ -222,7 +220,7 @@ def verify(store, case, eid):
         aid = record(
             db,
             "verify_image",
-            {"source": eid},
+            {"source": eid, "mtime_ns": mtime, "ctime_ns": ctime},
             payload,
             started,
             eid,

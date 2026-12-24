@@ -97,9 +97,18 @@ def manifest(first: Path) -> list[dict]:
     return segments
 
 
+def file_mount(path: Path, mounted: str) -> list[str]:
+    # Docker --mount uses CSV quoting and fails if the source disappears.
+    out = io.StringIO()
+    csv.writer(out).writerow(
+        ["type=bind", f"src={path}", f"dst=/evidence/{mounted}", "readonly"]
+    )
+    return ["--mount", out.getvalue().rstrip("\r\n")]
+
+
 def mount_args(first: Path, segments: list[dict]) -> list[str]:
     if not segments:
-        return ["-v", f"{first.parent}:/evidence:ro"]
+        return file_mount(first, first.name)
     args = []
     for index, entry in enumerate(segments, 1):
         name, mounted = entry["name"], entry["mounted"]
@@ -119,12 +128,7 @@ def mount_args(first: Path, segments: list[dict]) -> list[str]:
         stat = path.stat()
         if stat.st_size != entry["size"] or str(stat.st_mtime_ns) != entry["mtime_ns"]:
             raise ValueError(f"EWF segment changed since intake: {name}")
-        # Docker --mount uses CSV quoting and fails if a source disappears.
-        out = io.StringIO()
-        csv.writer(out).writerow(
-            ["type=bind", f"src={path}", f"dst=/evidence/{mounted}", "readonly"]
-        )
-        args.extend(["--mount", out.getvalue().rstrip("\r\n")])
+        args.extend(file_mount(path, mounted))
     return args
 
 

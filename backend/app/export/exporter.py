@@ -7,6 +7,7 @@ import json
 import shlex
 from typing import Any
 
+from app import query_help
 from app.case_store import CaseStore
 
 
@@ -22,7 +23,6 @@ def build_export_bundle(
     """Assemble a self-contained forensic report bundle and command manifest."""
     summary = store.get_case_summary(case_name)
     all_findings = store.list_findings(case_name)
-    all_audit = store.get_audit_log(case_name, limit=100000, offset=0, order="asc")
     extracted_files = store.list_extracted_files(case_name)
 
     allowed_statuses = (
@@ -30,14 +30,18 @@ def build_export_bundle(
     )
     selected_findings = [f for f in all_findings if f["status"] in allowed_statuses]
 
+    cited_ids = {int(aid) for f in selected_findings for aid in f["audit_ids"]}
+    for finding in selected_findings:
+        for review in finding["reviews"]:
+            for link in review["replays"]:
+                cited_ids.update((link["original_id"], link["replay_id"]))
+    all_audit = store.export_audits(case_name, cited_ids)
     audit_by_id = {int(entry["id"]): entry for entry in all_audit}
 
-    cited_ids: set[int] = set()
     enriched_findings: list[dict[str, Any]] = []
     for finding in selected_findings:
         citations: list[dict[str, Any]] = []
         for aid in finding.get("audit_ids", []):
-            cited_ids.add(int(aid))
             entry = audit_by_id.get(int(aid))
             if entry:
                 citations.append(
@@ -69,7 +73,6 @@ def build_export_bundle(
             "output_path": entry["output_path"],
         }
         for entry in all_audit
-        if entry["initiator"] == "intake" or int(entry["id"]) in cited_ids
     ]
 
     return {
@@ -171,6 +174,26 @@ def render_markdown_report(bundle: dict[str, Any]) -> str:
     lines.append(
         f"\nIntake commands with nonzero exit status: {len(report['intake_errors'])}"
     )
+    for part in report.get("partitions", []):
+        lines.extend(["", f"### {part['evidence_id']} · p{part['partition_id']} · {part['profile']}", ""])
+        if part.get("unrecorded_triage_inputs"):
+            lines.append("No intake record for " + ", ".join(part["unrecorded_triage_inputs"]))
+        if not part["imports"]:
+            lines.append("No partition import records available.")
+        for item in part["imports"]:
+            rows = item["rows"] if item["rows"] is not None else "unknown"
+            text = f"- {item['table']} · {item['status']} · intake rows {rows} · import #{item['audit_id']}"
+            if item.get("parser_audit_id"):
+                text += f" · parser #{item['parser_audit_id']}"
+            if item.get("parser_exit"):
+                text += f" · exit {item['parser_exit']}"
+            if "omitted" in item:
+                text += f" · {item['omitted']} omitted · {item['rejected']} rejected"
+            if item.get("missing_fields"):
+                text += " · missing " + ", ".join(item["missing_fields"])
+            lines.append(text)
+        for reason, issue in part["application_issues"].items():
+            lines.append(f"- {reason} · {issue['count']} application stores · first audit #{issue['audit_id']}")
     lines.extend(["", "## Findings"])
     if not findings:
         scope_note = (
@@ -295,6 +318,12 @@ def render_reproduce_script(bundle: dict[str, Any]) -> str:
                 sql = str(args_obj.get("sql", ""))
             except Exception:
                 sql = cmd_line
+            else:
+                # Match ordered tool pages, including SQL ending in a line comment.
+                if "offset" in args_obj and not query_help.page_issue(sql):
+                    sql += f"\nLIMIT {int(args_obj['limit'])} OFFSET {int(args_obj['offset'])}"
+                if args_obj.get("utc"):
+                    sql = "SET TimeZone='UTC';\n" + sql
             lines.append(f"duckdb artifacts.duckdb -readonly -c {shlex.quote(sql)}")
         elif isinstance(json.loads(entry["args_json"]), list):
             if entry["exit_code"]:

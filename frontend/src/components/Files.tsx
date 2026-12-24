@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bookmark,
@@ -10,10 +10,11 @@ import {
   ScanLine,
   SlidersHorizontal,
 } from "lucide-react";
-import { CompareFiles } from "./CompareFiles";
 import { bytes, timestamp, CopyValue, IconButton } from "./Workspace";
 import { caseRequest, inspectExtractedFile } from "../api/client";
 import type { CaseSummary, ExtractedFile, InspectMode, InspectResult } from "../api/types";
+
+const CompareFiles = lazy(() => import("./CompareFiles").then(({ CompareFiles }) => ({ default: CompareFiles })));
 
 export type Target = { partition_id: number; inode: string; name: string };
 type Filters = {
@@ -156,6 +157,10 @@ export function Files({
   const [audit, setAudit] = useState<number>();
   const [busy, setBusy] = useState(false);
   const source = summary.partitions.find((p) => p.id === pid)?.evidence_id;
+  function savedOnly(id?: string) {
+    return summary.evidence.find((s) => s.evidence_id === id)?.media_status !== "available";
+  }
+  const targetSource = summary.partitions.find((p) => p.id === target?.partition_id)?.evidence_id;
   async function task(fn: () => Promise<void>) {
     if (busy) return;
     setBusy(true);
@@ -164,6 +169,7 @@ export function Files({
       await fn();
       refresh();
     } catch (e) {
+      if (fn === scan || fn === extract) refresh();
       const detail = String(e);
       setError(
         /failed to connect to the docker API/i.test(detail)
@@ -405,29 +411,31 @@ export function Files({
           )}
         </div>
         {comparing ? (
-          <CompareFiles
-            key={
-              summary.signature_revision +
-              "-" +
-              summary.evidence.map((s) => s.evidence_id + s.status).join(",")
-            }
-            sources={summary.evidence}
-            caseName={caseName}
-            open={open}
-            refresh={refresh}
-            inspect={(file, button) => {
-              rememberOrigin(button);
-              setSelected(undefined);
-              select({ partition_id: file.partition_id, inode: file.inode, name: file.name });
-            }}
-            scan={(file) => {
-              switchList(false);
-              setPid(file.partition_id);
-              setPrefix(file.name.slice(0, file.name.lastIndexOf("/")) || "/");
-              setPanel("scan");
-              scrollTop();
-            }}
-          />
+          <Suspense fallback={<p role="status">Loading comparison…</p>}>
+            <CompareFiles
+              key={
+                summary.signature_revision +
+                "-" +
+                summary.evidence.map((s) => s.evidence_id + s.status).join(",")
+              }
+              sources={summary.evidence}
+              caseName={caseName}
+              open={open}
+              refresh={refresh}
+              inspect={(file, button) => {
+                rememberOrigin(button);
+                setSelected(undefined);
+                select({ partition_id: file.partition_id, inode: file.inode, name: file.name });
+              }}
+              scan={(file) => {
+                switchList(false);
+                setPid(file.partition_id);
+                setPrefix(file.name.slice(0, file.name.lastIndexOf("/")) || "/");
+                setPanel("scan");
+                scrollTop();
+              }}
+            />
+          </Suspense>
         ) : extractions ? (
           <>
             <p className="muted">
@@ -496,11 +504,14 @@ export function Files({
                   />
                   <button
                     className="btn"
-                    disabled={!source || busy}
+                    disabled={!source || busy || savedOnly(source)}
                     onClick={() => void task(scan)}
                   >
                     Scan up to 200 files
                   </button>
+                  {source && savedOnly(source) && (
+                    <span className="warn">Saved only. Check {source} in Evidence to scan files.</span>
+                  )}
                 </div>
               </div>
             )}
@@ -786,12 +797,13 @@ export function Files({
                 </dl>
               )}
               <p className="muted">
-                Extraction saves the entire file in this case. Deleted content may be missing or
-                overwritten.
+                {savedOnly(targetSource)
+                  ? "Saved only. Check " + targetSource + " in Evidence to extract this file."
+                  : "Extraction saves the entire file in this case. Deleted content may be missing or overwritten."}
               </p>
               <button
                 className="btn btn-primary"
-                disabled={busy}
+                disabled={busy || savedOnly(targetSource)}
                 onClick={() => void task(extract)}
               >
                 Extract and preview

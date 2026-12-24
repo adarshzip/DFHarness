@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.agent.evidence import annotate
 from app.case_store import CaseStore
 from app.comparison import Comparison
 from app.timeline import TimelineQuery, SOURCES
@@ -11,10 +12,27 @@ from app.worker_bridge import WorkerBridge
 
 AGENT_TOOLS: list[dict[str, Any]] = [
     {
+        "name": "read_result",
+        "description": "Retrieve omitted evidence from this run without rerunning a tool. Use result_number from an omission notice. Path segments are keys or zero-based list indexes as strings. Page a list, text or object keys. Cite the source audit ID.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "result_number": {"type": "integer"},
+                "path": {"type": "array", "items": {"type": "string"}},
+                "offset": {"type": "integer"},
+                "limit": {
+                    "type": "integer",
+                    "description": "1 to 25 items or up to 2000 text characters",
+                },
+            },
+            "required": ["result_number"],
+        },
+    },
+    {
         "name": "get_case_summary",
         "description": (
             "Return case metadata, image SHA-256, discovered partitions, row counts per "
-            "DuckDB artifact table, and counts of extracted files, audit records, and findings."
+            "DuckDB artifact table, available SQL columns, and counts of extracted files, audit records, and findings."
         ),
         "parameters": {
             "type": "object",
@@ -23,7 +41,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "compare_files",
-        "description": "Compare two evidence IDs using existing directory scan hashes and indexed metadata. Returns 10 pairs per page. Check coverage and skipped keys. Candidate means same basename and size with missing hashes. Equal hashes do not establish transfer direction.",
+        "description": "Compare two evidence IDs using existing directory scan hashes and indexed metadata. Returns 10 pairs per page and volume_links comparing removable LNK/Jump List serials with boot metadata independently of file filters. Check coverage and skipped keys. Candidate means same basename and size with missing hashes. Equal hashes do not establish transfer direction.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -49,6 +67,22 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "offset": {"type": "integer"},
             "newest": {"type": "boolean"},
         }},
+    },
+    {
+        "name": "get_case_leads",
+        "description": (
+            "Case-wide triage before sampling. Compare USB serials across indexed sources, "
+            "review scheduled tasks, action events, security changes and selected execution paths. Verify leads with source records."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Rows per category, 1 to 50. Default 5.",
+                }
+            },
+        },
     },
     {
         "name": "get_triage_overview",
@@ -192,20 +226,23 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "name": "query_artifacts",
         "description": (
-            "Run a read-only SQL query against artifacts.duckdb. Available tables depend on "
-            "intake and may include filesystem_entries, mft_entries, usn_journal, "
-            "registry_entries, shimcache_entries, shellbag_entries, evtx_records, "
-            "prefetch_entries, prefetch_timeline, lnk_entries, jumplist_entries, "
-            "amcache_entries, recycle_bin_entries, browser_history, browser_downloads, "
-            "browser_visits, mail_messages, outlook_items, application_sources, application_databases, windows_activity, "
-            "srum_app_usage, srum_app_timeline, srum_network_usage and srum_network_connections. "
-            "Use DESCRIBE <table> or SHOW TABLES to inspect columns before querying."
+            "Run a read-only DuckDB query. Use the exact column names in get_case_summary "
+            "artifact_columns. Use DESCRIBE <table> for types. Include evidence_id and "
+            "partition_id when available. SQL queries span the entire case. Use a stable outer ORDER BY "
+            "with unique tie breakers, no SQL LIMIT/OFFSET. Repeat the same SQL with next_offset as offset for more database rows."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "sql": {"type": "string", "description": "Single read-only SQL SELECT/WITH/DESCRIBE/SHOW query."},
-                "limit": {"type": "integer", "description": "Maximum rows to return (1-1000, default 100)."},
+                "sql": {
+                    "type": "string",
+                    "description": "Single read-only SQL SELECT/WITH/DESCRIBE/SHOW query.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum rows to return (1-1000, default 100).",
+                },
+                "offset": {"type": "integer", "description": "Skip 0-100000 ordered rows. Default 0."},
             },
             "required": ["sql"],
         },
@@ -513,11 +550,18 @@ class AgentToolkit:
         if name == "compare_files":
             query = Comparison(**{**arguments, "limit": 10})
             return self.store.compare_files(self.case_name, **query.model_dump())
+        if name == "get_case_leads":
+            return self.store.get_case_leads(
+                self.case_name, limit=int(arguments.get("limit", 5))
+            )
         if name == "case_timeline":
             query = TimelineQuery(**{**arguments, "limit": 25})
-            return self.store.case_timeline(self.case_name, **query.model_dump())
+            page = self.store.case_timeline(self.case_name, **query.model_dump())
+            return annotate(self.store, self.case_name, page, query)
         if name == "get_case_summary":
             summary = self.store.get_case_summary(self.case_name)
+            if summary.get("artifact_tables"):
+                summary["artifact_columns"] = self.store.artifact_columns(self.case_name)
             for source in summary["evidence"]:
                 source.pop("host_path", None)
                 source["segment_count"] = len(source.pop("segments", [])) or 1
@@ -534,12 +578,14 @@ class AgentToolkit:
             return {**result, "evidence_id": scoped.evidence_id}
 
         if name == "query_artifacts":
-            return self.store.query_artifacts(
+            page = self.store.query_artifacts(
                 self.case_name,
                 sql=arguments["sql"],
                 limit=int(arguments.get("limit", 100)),
+                offset=arguments.get("offset", 0),
                 initiator="agent",
             )
+            return annotate(self.store, self.case_name, page)
 
         if name == "list_directory":
             return self.bridge.run_list_dir(

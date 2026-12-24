@@ -7,6 +7,7 @@ import uuid
 from dataclasses import asdict
 
 from app.agent import presets
+from app.agent.context import read_result
 from app.agent.journal import Journal
 from app.agent.limits import Limits, Pause, complete
 from app.agent.prompt import FORENSIC_SYSTEM_PROMPT
@@ -73,6 +74,7 @@ def _prepare(journal, control, message, max_steps, config, resume_id):
             images=[],
             inflight=None,
             reason="",
+            history_count=len(history),
             conversation=history + [dict(role="user", content=message)],
         )
         journal.start(state)
@@ -104,12 +106,34 @@ def _tool(state, toolkit, journal, control):
         ),
         None,
     )
+    failed = next(
+        (
+            t
+            for t in reversed(state["trace"])
+            if t["step"] >= step - 1
+            and t["name"] == call["name"]
+            and t["arguments"] == call["arguments"]
+            and "error" in t["result"]
+        ),
+        None,
+    )
     state["inflight"] = call["name"]
     journal.save(state)
+    if control.interrupted():
+        state["inflight"] = None
+        journal.save(state)
+        return
     start = time.monotonic()
     try:
         if existing:
             result = {**existing["result"], "reused": True}
+        elif failed:
+            result = dict(
+                error="Identical failed call skipped. Change the arguments or use another check.",
+                reused_failure=True,
+            )
+        elif call["name"] == "read_result":
+            result = read_result(state["trace"], call["arguments"])
         else:
             result = toolkit.execute(call["name"], call["arguments"])
     except Exception as exc:
@@ -143,6 +167,7 @@ def _tool(state, toolkit, journal, control):
     state["trace"].append(trace)
     if batch.get("preset"):
         if index + 1 == len(batch["tool_calls"]):
+            state["preset_count"] = len(state["trace"])
             state["conversation"][-1]["content"] += "\n" + presets.context(
                 batch, state["trace"]
             )
@@ -161,6 +186,9 @@ def _tool(state, toolkit, journal, control):
         state["images"] = []
         state["pending"] = None
         if not batch.get("preset"):
+            recent = state["trace"][-len(batch["tool_calls"]) :]
+            if all(t["result"].get("reused_failure") for t in recent):
+                state["repeated_failures"] = True
             state["step"] += 1
     state["inflight"] = None
     journal.save(state, result=result if audit_id else None)
@@ -193,7 +221,10 @@ def run_agent_turn(
     available = AGENT_TOOLS
     if not any(p[3] == "windows" for p in state["volumes"]):
         prompt += "\nNo Windows installation was confirmed. Use filesystem tools and SQL. Skip Windows checks."
-        windows_only = (PRESETS - {"get_triage_overview"}) | {"query_registry_key"}
+        windows_only = (PRESETS - {"get_triage_overview"}) | {
+            "query_registry_key",
+            "get_case_leads",
+        }
         available = [t for t in AGENT_TOOLS if t["name"] not in windows_only]
     reasoning_trace = []
     if stream:
@@ -209,7 +240,7 @@ def run_agent_turn(
                 yield from _tool(state, toolkit, journal, control)
                 continue
             step = min(state["step"], max_steps)
-            summary = state["step"] > max_steps
+            summary = state["step"] > max_steps or state.get("repeated_failures",False)
             yield dict(type="step_start", step=step, max_steps=max_steps)
             response = yield from complete(
                 provider,
@@ -220,6 +251,7 @@ def run_agent_turn(
                 state,
                 journal,
                 limits,
+                finalize=summary,
             )
             if response is None:
                 break
@@ -248,6 +280,7 @@ def run_agent_turn(
                 type="usage",
                 step=step,
                 usage=response.usage or {},
+                context=state["context"],
                 cumulative=dict(
                     requests=state["requests"], tokens=state["input"] + state["output"]
                 ),

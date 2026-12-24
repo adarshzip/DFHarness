@@ -1,8 +1,15 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { Check, Download, RotateCcw, Search, X } from "lucide-react";
 import { getExportUrl, updateFindingStatus } from "../api/client";
-import type { Finding, FindingStatus } from "../api/types";
+import type { CaseSummary, Finding, FindingStatus, ReviewReplay } from "../api/types";
 import { Disclosure, timestamp } from "./Workspace";
+
+const CitationChecks = lazy(async () => ({
+  default: (await import("./CitationChecks")).CitationChecks,
+}));
+const SavedComparison = lazy(async () => ({
+  default: (await import("./CitationChecks")).SavedComparison,
+}));
 
 const decisions = { verified: "Verify", rejected: "Reject", unverified: "Reset" };
 const statuses = ["all", "unverified", "verified", "rejected"] as const;
@@ -11,6 +18,10 @@ const icons = { verified: Check, rejected: X, unverified: RotateCcw };
 // The same finding can appear on the board and in several citation drawers.
 export function useFindingReviews(caseName: string, refresh: () => void) {
   const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const [pending, setPending] = useState<Record<number, ReviewReplay[] | null>>({});
+  function stage(id: number, links: ReviewReplay[] | null) {
+    setPending((old) => ({ ...old, [id]: links }));
+  }
   const [busy, setBusy] = useState<number>();
   const [feedback, setFeedback] = useState<{ id: number; error?: string; message?: string }>();
   function edit(id: number, note: string) {
@@ -18,12 +29,19 @@ export function useFindingReviews(caseName: string, refresh: () => void) {
     if (feedback?.id === id) setFeedback(undefined);
   }
   async function save(f: Finding, status: FindingStatus) {
-    if (busy != null) return;
+    if (busy != null || pending[f.id] === null) return;
     const note = drafts[f.id] || "";
     setBusy(f.id);
     setFeedback(undefined);
     try {
-      await updateFindingStatus(caseName, f.id, status, note);
+      await updateFindingStatus(
+        caseName,
+        f.id,
+        status,
+        note,
+        pending[f.id]?.map((link) => link.replay_id),
+      );
+      stage(f.id, []);
       setDrafts((old) => ({ ...old, [f.id]: "" }));
       await refresh();
       setFeedback({
@@ -36,7 +54,7 @@ export function useFindingReviews(caseName: string, refresh: () => void) {
       setBusy(undefined);
     }
   }
-  return { drafts, busy, feedback, edit, save };
+  return { caseName, refresh, pending, stage, drafts, busy, feedback, edit, save };
 }
 type Reviews = ReturnType<typeof useFindingReviews>;
 type ItemProps = {
@@ -44,9 +62,13 @@ type ItemProps = {
   reviews: Reviews;
   open: (id: number) => void;
   current?: number;
+  replay?: ReviewReplay;
+  coverage?: CaseSummary["coverage"];
 };
 
-export function FindingReview({ finding: f, reviews, open, current }: ItemProps) {
+export function FindingReview({ finding: f, reviews, open, current, coverage, replay }: ItemProps) {
+  const pending = reviews.pending[f.id];
+  const locked = pending === null || reviews.busy != null;
   const note = reviews.drafts[f.id] || "";
   const feedback = reviews.feedback?.id === f.id ? reviews.feedback : undefined;
   return (
@@ -82,6 +104,54 @@ export function FindingReview({ finding: f, reviews, open, current }: ItemProps)
           <pre className="pre-box">{JSON.stringify(f.artifact_ref, null, 2)}</pre>
         </Disclosure>
       )}
+      {coverage && f.audit_ids.length > 0 && (
+        <Suspense fallback={<span className="muted">Loading review…</span>}>
+          <CitationChecks
+            key={f.audit_ids.join(",")}
+            caseName={reviews.caseName}
+            ids={f.audit_ids}
+            disabled={reviews.busy != null}
+            stage={(links) => reviews.stage(f.id, links)}
+            coverage={coverage}
+            open={open}
+            refresh={reviews.refresh}
+          />
+        </Suspense>
+      )}
+      {replay && !pending?.some((item) => item.replay_id === replay.replay_id) && (
+        <button
+          className="btn btn-sm"
+          disabled={locked}
+          onClick={() =>
+            reviews.stage(f.id, [
+              ...(pending ?? []).filter((item) => item.original_id !== replay.original_id),
+              replay,
+            ])
+          }
+        >
+          {pending?.some((item) => item.original_id === replay.original_id)
+            ? "Replace attached replay with"
+            : "Attach replay"}{" "}
+          #{replay.replay_id}
+        </button>
+      )}
+      {!!pending?.length && (
+        <div className="actions review-links">
+          <span className="muted">Saving with this review</span>
+          {pending.map((link) => (
+            <button
+              key={link.replay_id}
+              className="audit-chip"
+              onClick={() => open(link.replay_id)}
+            >
+              Replay #{link.replay_id} · {link.matches ? "matched" : "changed"}
+            </button>
+          ))}
+          <button className="btn btn-sm" disabled={locked} onClick={() => reviews.stage(f.id, [])}>
+            Detach all
+          </button>
+        </div>
+      )}
       <textarea
         aria-label={"Review note for finding " + f.id}
         rows={2}
@@ -94,7 +164,7 @@ export function FindingReview({ finding: f, reviews, open, current }: ItemProps)
       <div className="actions decisions">
         <button
           className="btn btn-sm"
-          disabled={reviews.busy != null || !note.trim()}
+          disabled={locked || !note.trim()}
           onClick={() => void reviews.save(f, f.status)}
         >
           Save note
@@ -106,7 +176,7 @@ export function FindingReview({ finding: f, reviews, open, current }: ItemProps)
             <button
               className="btn btn-sm"
               key={status}
-              disabled={reviews.busy != null}
+              disabled={locked}
               onClick={() => void reviews.save(f, status)}
             >
               <Icon size={13} />
@@ -129,11 +199,40 @@ export function FindingReview({ finding: f, reviews, open, current }: ItemProps)
         <details className="review-history" open={!!feedback?.message}>
           <summary>Review history · {f.reviews.length}</summary>
           {f.reviews.map((r, i) => (
-            <div key={i}>
+            <div key={f.reviews.length - i}>
               <span className="muted" title={r.timestamp_utc}>
                 {timestamp(r.timestamp_utc)} · {r.status}
               </span>
               {r.note && <p>{r.note}</p>}
+              {r.replays?.map((link) => (
+                <div className="actions review-links" key={link.replay_id}>
+                  <button
+                    className="audit-chip"
+                    disabled={current === link.original_id}
+                    onClick={() => open(link.original_id)}
+                  >
+                    Audit #{link.original_id}
+                  </button>
+                  <span aria-hidden="true">→</span>
+                  <button
+                    className="audit-chip"
+                    disabled={current === link.replay_id}
+                    onClick={() => open(link.replay_id)}
+                  >
+                    Replay #{link.replay_id}
+                  </button>
+                  <span className={link.matches ? "muted" : "warn"}>
+                    {link.matches ? "Matched at review" : "Changed at review"}
+                  </span>
+                  <Suspense fallback={<span className="muted">Loading review…</span>}>
+                    <SavedComparison
+                      caseName={reviews.caseName}
+                      finding={f.id}
+                      replay={link.replay_id}
+                    />
+                  </Suspense>
+                </div>
+              ))}
             </div>
           ))}
         </details>
@@ -145,11 +244,13 @@ export function FindingReview({ finding: f, reviews, open, current }: ItemProps)
 export function FindingsBoard({
   caseName,
   findings,
+  coverage,
   reviews,
   onSelectAuditId,
 }: {
   caseName: string;
   findings: Finding[];
+  coverage: CaseSummary["coverage"];
   reviews: Reviews;
   onSelectAuditId: (id: number) => void;
 }) {
@@ -171,11 +272,11 @@ export function FindingsBoard({
       ]
         .join(" ")
         .toLowerCase()
-        .includes(q)
+        .includes(q),
   );
   const visible = matching.filter((f) => filter === "all" || f.status === filter);
   const count = findings.filter(
-    (f) => f.status === "verified" || (include && f.status === "unverified")
+    (f) => f.status === "verified" || (include && f.status === "unverified"),
   ).length;
   return (
     <section className="review-page">
@@ -251,7 +352,13 @@ export function FindingsBoard({
         </p>
       )}
       {visible.map((f) => (
-        <FindingReview key={f.id} finding={f} reviews={reviews} open={onSelectAuditId} />
+        <FindingReview
+          key={f.id}
+          finding={f}
+          coverage={coverage}
+          reviews={reviews}
+          open={onSelectAuditId}
+        />
       ))}
     </section>
   );

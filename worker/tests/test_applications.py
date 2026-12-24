@@ -114,7 +114,8 @@ def test_storage_intake_and_parser_isolation(tmp_path, monkeypatch):
                 for ino, (name, path) in sources.items()
             )
         )
-        return SimpleNamespace(exit_code=0)
+        aid = runner.record_custom("fls", "fixture", {}, 0, output.read_bytes(), 0)
+        return SimpleNamespace(exit_code=0, audit_id=aid)
 
     old = AuditedRunner.run
 

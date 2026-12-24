@@ -1,3 +1,4 @@
+import { TimelineRecord, TimelineClock } from "./TimelineRecord";
 import { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { CaseSummary } from "../api/types";
@@ -312,7 +313,15 @@ export function Timeline({
                       {row.reference && " · " + row.reference}
                     </div>
                     <div>{row.detail}</div>
+                    <TimelineClock />
                     <div className="tl-actions">
+                      <TimelineRecord
+                        caseName={caseName}
+                        open={open}
+                        refresh={refresh}
+                        audit={page.audit_id}
+                        index={i}
+                      />
                       {file && (
                         <button
                           className="btn btn-sm"

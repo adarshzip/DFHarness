@@ -2,6 +2,8 @@
 
 Auditable, read-only multi-image disk forensics harness for Windows systems and generic storage built around The Sleuth Kit, `libewf`, and Eric Zimmerman's EZ Tools.
 
+See the [project roadmap](ROADMAP.md) for the investigation workflow, current milestones and release checks.
+
 ## Architecture
 
 - `worker/`: Network-isolated Linux container (`network_mode: none`) containing The Sleuth Kit, `ewf-tools`, .NET runtime, EZ Tools (`MFTECmd`, `RECmd`, `EvtxECmd`, `PECmd`, `LECmd`, `JLECmd`, `AmcacheParser`, `AppCompatCacheParser`), and the `dfworker` Python package.
@@ -52,11 +54,24 @@ Older single-image databases require fresh intake in a new case directory.
    **Stop intake** requests a stop between operations. A running parser or hash
    may take time to finish. After indexing starts, the case keeps partial results
    and blocks duplicate imports of that path. Use a fresh case for a clean rerun.
-   After a backend restart, polling reconnects to registered jobs through the
-   case database. Keep the same Docker context. If Docker confirms the worker
-   has disappeared, polling marks the interrupted attempt failed or partial.
+   Reopen the case after a backend restart or in a fresh browser tab to track
+   a registered web or command-line import. Keep the same Docker context.
+   If Docker is unreachable, the job stays pending until its state can be checked.
+   If the worker has disappeared, the job fails. Before the first partition
+   was recorded, you can retry as a new evidence ID. Otherwise the source
+   stays partial. Reconnecting does not restart parsing.
    Earlier progress lines are held in memory only. Rebuild the worker before
    using these controls with an updated backend.
+
+   **Low disk space** — The worker checks for 256 MiB free on the case
+   volume before registration, around external commands and before completion.
+   Streamed listings and extractions also check their destination every 32 MiB.
+   This threshold is a safety margin. Large outputs can require much more
+   space, and other processes can consume it between checks. If intake stops,
+   free space on the affected case or Docker volume without deleting case
+   files, then reopen the case. If registration never started, retry normally.
+   If the database could not save the error, recovery may show **Worker
+   interrupted**. Review the job log and source coverage before proceeding.
 
    Review partial results in the audit log. CSV imports check logical record
    counts and roll back a mismatched table import. Filter for `index_csv` to
@@ -73,8 +88,8 @@ Older single-image databases require fresh intake in a new case directory.
    Intake can map download suffixes such as USB-011.E01 and USB-003.E02 to
    consistent names inside the worker. Files stay in place and mount read-only.
    Header sequence and continuation checks cannot establish common origin.
-   Verify the complete set independently with ewfverify. For single files the
-   parent directory is mounted read-only.
+   Verify the complete set independently with ewfverify. The workbench and
+   intake CLI mount only the selected file or registered segments read-only.
 3. Select **E001**, **E002**, etc. to browse one source's volumes, diagnostics,
    extracted artifacts and file details. IDs for partitions, files and audits are
    unique across the case. A nonzero mmls exit can be normal on unpartitioned media.
@@ -162,8 +177,10 @@ with `./scripts/start.sh --build-worker`.
 - Format labels come from file extensions. Size and SHA-256 refer to the selected
   file only, including just the selected segment of a split EWF image. They do
   not verify a complete segment set or the decompressed medium. Partition tools
-  check the registered path and size before mounting. New split sets also
-  check each segment’s size and modification time. They do not rehash each time.
+  check the registered path, size and modification time before mounting.
+  New web and CLI imports also record the host file change time. A metadata
+  match is a quick availability check. It cannot prove unchanged content.
+  Split sets also check each registered segment’s size and modification time.
 
 ### 2. Backend API Server
 
@@ -235,6 +252,51 @@ per minute with an 80% target (8 requests per rolling minute). Other quotas and 
 caps start disabled. Zero disables a quota or budget. Zero retries or wait disables
 that recovery option. Adjust limits before resuming a budget-paused run.
 
+**Bytes per request** defaults to 128,000. Set it to zero to disable this
+specific cap. The server measures JSON for the provider adapter's arguments
+before dispatch, including system instructions, conversation, tool schemas,
+tool results and images. SDK serialization and provider token counts can differ.
+The tighter of this cap, the estimated input allowance per minute and the
+remaining run token budget applies. The estimate uses three bytes per token.
+
+When a request is too large, the server drops older turns from the outgoing
+copy first. It can replace tool results with references. The agent can use
+`read_result` during that run to page saved data by result number and nested
+path without repeating the forensic operation. The original audit remains the
+citation. This only covers records returned by the underlying tool. Additional
+database rows need another query. For example, use `query_artifacts` with
+a stable outer `ORDER BY` including unique tie breakers, and set the tool's
+`limit` instead of embedding SQL `LIMIT`, `OFFSET` or `FETCH`. When
+`truncated` is true, repeat the same SQL with `next_offset` as the new
+`offset`, or follow `paging_hint`. Each successful page has its own audit ID.
+The server checks for ordering but cannot prove uniqueness. Each page reruns
+the query against the current index. Restart if intake changes the index.
+Narrow the query for offsets above 100,000.
+
+New SQL queries use UTC for timestamp conversion and date boundaries, matching
+the timeline. The original source clock may still be unknown. Earlier SQL
+audits without a recorded time zone replay with the host default as before.
+A different host time zone may change those results.
+
+Agent SQL and timeline results include a lower bound on returned rows.
+This counts output rows, including aggregate groups. Evidence limits identify
+page boundaries, partial imports and missing fields. SQL import warnings
+cover the referenced tables across the case, even when SQL filters by device.
+Timeline warnings follow the requested device and partition. The original
+audit still contains the underlying result. Use the import audit to check
+coverage independently.
+
+For unknown table or column errors, the agent receives relevant schema
+suggestions when available. Check the field meaning and partition coverage
+before using a suggested column. Only successful queries can support a citation.
+
+Completed chat messages and checkpoints retain their original contents. If current instructions, images or required
+tool messages still exceed the cap, the run pauses before dispatch. Review
+the reason and adjust the relevant limit before resuming.
+
+Identical failed tool calls in the same or following step are skipped. A batch
+consisting entirely of these repeats triggers a final summary with tools disabled.
+
 The single backend process shares a request pool per provider across cases. Each pool
 serializes requests and tracks rolling 60-second and 24-hour usage locally. These windows
 reset on server restart and cannot account for other clients. Per-run counts persist.
@@ -248,7 +310,7 @@ immediately. No automatic provider switching occurs.
 The chat API accepts an optional limits object, for example
 
 ```json
-{"limits":{"rpm":10,"tpm":0,"daily":0,"utilization":80,"requests":60,"tokens":0,"retries":5,"wait_seconds":300}}
+{"limits":{"rpm":10,"tpm":0,"daily":0,"utilization":80,"requests":60,"tokens":0,"request_bytes":128000,"retries":5,"wait_seconds":300}}
 ```
 
 GET `/api/cases/{case_name}/chat/checkpoint` returns the current run or null.
@@ -279,9 +341,44 @@ index. An unavailable index leaves the underlying evidence unknown. A recorded
 query may have sampled only a few rows. Nonzero intake exits link to the original
 commands for review.
 
+Choose a partition in **Coverage** to see intake row counts, parser and import
+audits, and application issues. A partial import can include usable rows. The
+harness compares known headers across imports of the same table, including
+the fields required for Windows triage. A field absent from some inputs may
+still have values in others. Older imports may only retain shared headers. Header presence cannot guarantee populated
+values or successful extraction of every file. Empty output means a valid
+header with no rows. A failed parser or missing output leaves coverage uncertain.
+Older cases may lack partition records or header details. Rebuild the worker
+after upgrading to record these details on future intakes.
+
+In **Findings**, choose **Check citations** to replay the finding's indexed SQL
+and timeline queries locally. Each successful replay creates a separate audit. Open either
+audit to inspect the full result. The preview shows up to three row positions
+per page and highlights changed values. A different sort order can move rows.
+An output match alone cannot establish the assessment or prove complete intake.
+Review other tools manually. Use the note field to record your reasoning and
+select **Verify**, **Reject** or **Reset**. Checks never change the decision.
+
+**Check citations** stages the latest successful SQL and timeline replays for
+the next note or decision on that finding. Review the IDs above the note box.
+Use **Detach all** to save without them. A new batch replaces pending links.
+For a single check in the audit drawer, choose **Attach replay** on the linked
+finding. Pending links clear after saving or reloading.
+
+Open **Review history** and choose **Compare saved outputs** to see the original
+and replay snapshots as they were when the review was saved. The comparison
+checks both hashes and reads local case history without querying the live index.
+Open either audit ID for the full output. Missing or changed snapshots prevent
+comparison. Earlier reviews without replay IDs remain readable. New decisions also save
+the query filters and relevant case-wide partition import records. Look for
+missing fields on the specific device and partition before interpreting NULL.
+A truncated page establishes a minimum row count for the query. It cannot
+establish a count of unique files or events without checking the query.
+
 **Export case report** uses the whole case regardless of search and status filters.
 Only verified findings are included by default. JSON and Markdown include coverage,
-and JSON includes review history for exported findings.
+and JSON includes review history, linked replay IDs and hashes for exported
+findings. The original case database is required to inspect the saved snapshots.
 
 New SQLite tables are initialized on demand. Checkpoints can contain sensitive conversation,
 provider metadata, tool results and image attachments. API credentials are excluded from
@@ -298,6 +395,8 @@ docker build -t dfharness-worker:latest ./worker
 ./scripts/lab.sh generate images_only
 ./scripts/lab.sh demo practice
 ./scripts/lab.sh evaluate smoke
+./scripts/lab.sh recovery interruption_check
+./scripts/lab.sh storage space_check
 ```
 
 - `generate` writes two small FAT12 images in `lab/<name>/images/`. The answer
@@ -307,10 +406,56 @@ docker build -t dfharness-worker:latest ./worker
   a nested ZIP, EXIF, a backdated modification and a text instruction aimed at the model.
 - `demo` also runs intake and makes the named case available in the workbench.
   Keep the corresponding images in place. Both directories are ignored by Git.
+- `recovery` requires an unused lab name. It saves a verified finding on the
+  first synthetic image, exits the second Docker worker after its file listing
+  commits, then reopens the case and checks both sources and the saved review.
+  See `lab/<name>/scorecard.json` for the results. No model calls are made.
+- `storage` repeats the two-image review with a 4 KiB disposable Docker
+  filesystem for parser output on the second import. It checks that a full
+  volume leaves the first review intact and no second listing in the index.
+  Use an unused name and inspect `lab/<name>/scorecard.json`.
 - `evaluate` uses an isolated case in `lab/<name>/cases/` and writes
   `lab/<name>/scorecard.json`. The default scripted provider uses real tool outputs
   without network model calls. It exercises the pipeline and scoring logic. Its
   score cannot establish model performance.
+
+The default evaluation also runs a separate offline Windows and removable-media
+scenario. To run just this check without Docker, use a fresh run name.
+
+```bash
+./scripts/lab.sh evaluate triage_check --triage-only
+```
+
+The scenario imports synthetic CSV exports through the worker into an isolated
+case under `lab/<name>/triage_cases/`. It runs `/triage` and checks the actual
+prompt, scripted proposals, saved audit hash and query replay. The expected
+observations stay in the evaluator. Windows disk extraction and model reasoning
+are outside this test.
+
+Read `triage.first_failure` in the scorecard to locate the first failed stage
+for each observation. A null value means all six stages passed. Also check
+`triage.checks` for failures affecting the entire case. Each entry in
+`totals_and_omitted` gives the total matches followed by the number omitted.
+`offline_request_bytes` measures serialized prompt, messages and tool schemas.
+It cannot predict a provider bill. A regression exits with a nonzero status.
+The full scripted run also checks the FAT images. A partial scorecard marks
+the disk evaluation incomplete if execution stops before that step finishes.
+
+### Blind second review
+
+Run `./scripts/lab.sh review second_review` with an unused lab name. Give the
+reviewer only [the generated packet](lab/second_review/packet.json). It contains
+six synthetic claims, the saved query context and paired observations. The
+first decisions, synthetic case and grading key stay in the private subfolder.
+The reviewer can be a person or a fresh model session. Record elapsed time
+separately. The lab commands do not send data to a provider.
+
+Save the JSON array requested by the packet as `lab/second_review/answers.json`.
+Run `./scripts/lab.sh grade-review second_review` to check verdicts, changed
+outputs, missing or duplicate answers and citation pairs. The grader checks
+that a reason exists. Read the reasons to evaluate their accuracy.
+
+### Provider evaluation
 
 For a **paid live evaluation**, configure a key as in Setup and explicitly choose
 a provider and model. Use a fresh run name for each comparison.
@@ -389,6 +534,25 @@ in `application_sources`. Generic .db files without a SQLite signature are
 marked `non_sqlite`. These checks do not cover deleted stores, archives, renamed
 stores outside the discovery patterns or encrypted databases.
 
+### Windows scheduled tasks
+
+New Windows intakes inspect up to 512 live task files per partition in
+`Windows/System32/Tasks`, prioritizing paths outside the Microsoft subfolder.
+The worker retains extracted XML and indexes task paths, inodes, enabled flags,
+triggers and action commands in `task_definitions`. Files over 256 KiB and
+unreadable definitions count as rejected. Check partition coverage for skipped
+records. Inspect the original XML for arguments, conditions and recurrence.
+
+`/triage` reports definitions separately from logged activity. A trigger
+boundary without an offset retains its local value and has no UTC conversion.
+Trigger boundaries stay out of the event timeline. Search **Timeline** by task
+name, action, instance or record ID. The Task Scheduler Operational channel
+records registration and updates (106, 140), action starts (200) and action
+completions (201). Security events 4698 and 4702 document creation and updates.
+Check the completion result before assessing success. Missing history leaves
+execution unresolved. Previously indexed cases can use existing event records
+but require new intake to populate task definitions.
+
 ### Timeline
 
 Open **Timeline** for the newest 50 indexed timestamps across the case. Each
@@ -397,6 +561,14 @@ or literal text. Expand an event to inspect its source table, timestamp field,
 indexed value and record identifiers. **Inspect file** opens a regular file
 in Files. **All devices ±5 min** clears the other filters and shows nearby
 activity in chronological order. Return to restore the previous query and page.
+
+**Find source record** checks the saved event against the current index. Use it
+from a timeline event, a finding preview or the event selector in a saved
+timeline audit. The lookup compares the full event, including evidence,
+partition, original indexed timestamp and UTC value. Its new audit shows
+selected source fields for up to two candidates. A single match means one
+row currently has those event values. Fields absent from the saved event
+cannot establish historical identity. Multiple matches remain ambiguous.
 
 The timeline includes filesystem creation, modification, metadata change and
 access times, MFT, USN, Prefetch, event logs, Registry key writes, shortcuts,
@@ -424,6 +596,20 @@ previous result labeled until you run again. A failed query clears those rows.
 Run `npm test` in `frontend/` to check result rendering without a case or model.
 
 ## Files and manual verification
+
+**Saved only** means the workbench has blocked fresh reads from that source.
+Indexed searches, saved extractions and prior review decisions remain available.
+A replay against the saved index cannot confirm that the original is unchanged.
+A previous SHA-256 match describes the time of that check.
+
+If an image was moved, restore it to the recorded path, including every split
+segment. Select **Evidence → Check availability**. Use **Verify file** when
+prompted. Older cases without a recorded modification time require this once.
+A failed check blocks live access until a successful recheck. A missing or
+changed segment still blocks access even if the first file matches. Preserve
+the original segment metadata and verify the complete set independently.
+DFHarness does not search for substitutes or rewrite the recorded location.
+If no intake hash exists, start a fresh intake from a trusted original.
 
 Open **Files** to search regular file records across the case, or select a file
 in the Evidence browser. A citation with a registered extraction opens via
@@ -480,6 +666,21 @@ view reports partial intake, invalid signatures and keys omitted because a
 single name or hash would produce over 10,000 pairs. Each page has its own
 audit ID. Replay uses current scans, so later scans can change the result.
 
+**Removable volume references** in Files → Compare and `/compare E001 E002`
+use Windows shortcuts and Jump Lists marked as removable. New intakes read
+the boot sector of recognized FAT12/16/32, exFAT and NTFS volumes with
+512-byte sectors. The comparison uses the 32-bit filesystem serial (low
+32 bits for NTFS). A USB hardware serial is a separate identifier. Older
+cases may have no boot metadata. Missing or unverifiable records are skipped.
+
+A matching serial or a matching FAT boot label can surface a group for review.
+The comparison flags conflicts, counts repeated serials across recorded case
+volumes, and shows up to ten groups with an omitted count. FAT boot labels
+can be stale. Volume groups and the count of distinct shared SHA-256 values
+on those partitions are independent of file filters. A shared file can be
+unrelated to the shortcut target. Check the source record, boot audit and
+both scan audits before drawing conclusions.
+
 The endpoint is `POST /api/cases/{case_name}/files/compare` with `left`
 and `right` evidence IDs, optional `kind` (`all`, `hash`, `candidate` or
 `different`), literal `search` text in either path, `offset` and `limit`
@@ -494,15 +695,23 @@ span the case, independently of the selected browser source.
 
 | Command | Initial scope |
 | --- | --- |
-| `/triage` | Per-device summaries and available Windows triage |
+| `/triage` | Case-wide leads on indexed Windows cases, per-device summaries and coverage |
 | `/usb` | Windows connection history where supported |
-| `/compare E001 E002` | Compare saved hashes and metadata, 10 pairs per call. IDs can be omitted in two-source cases. |
+| `/compare E001 E002` | Compare saved hashes, file metadata and removable volume references, 10 file pairs per call. IDs can be omitted in two-source cases. |
 | `/duplicates` | Up to 100 files per volume, grouped by matching SHA-256 across devices |
 | `/deleted` | Indexed deletion markers |
 | `/archives` | Archive extension candidates |
 | `/media` | Image and video extension candidates |
 | `/timeline 2024-02-01 2024-02-04` | Cross-device filesystem and Windows events in the inclusive UTC date range |
 | `/verify 1` | Finding 1 and excerpts from its first 20 citations. The analyst retains review authority. |
+
+On Windows cases, `/triage` groups USB serials across evidence IDs before
+sampling. It also checks selected Defender events, Security log clears and
+Prefetch paths in Downloads, the Recycle Bin and user temp folders. It separates
+task definitions from registration, action starts and completions. Each
+category shows up to five leads by default with counts of omitted matches.
+The model gets shorter per-device lists. The audit retains the original tool
+responses. A shared serial alone cannot establish device identity or file transfer.
 
 The initial filesystem queries return at most 80 rows. The model can request
 further checks. Verify each inference before marking a finding as verified.

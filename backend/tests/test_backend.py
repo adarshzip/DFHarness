@@ -1965,6 +1965,12 @@ def test_timeline_supported_index_shapes(seeded_env):
         (table, field) for table, (times, _, _) in SOURCES.items() for field in times
     }
     assert all(e["time_utc"] == "2026-01-02T12:34:56.567000Z" for e in result["events"])
+    for index, event in enumerate(result["events"]):
+        record = store.timeline_record("demo_case", result["audit_id"], index)
+        assert record["source"] == event["source"]
+        assert record["field"] == event["field"]
+        assert len(record["rows"]) == 1
+        assert record["rows"][0][:3] == ["E001", "1", event["original"]]
     assert [
         e["source"]
         for e in store.case_timeline("demo_case", source="usn_journal")["events"]
@@ -2232,3 +2238,274 @@ def test_usb_partition_events_keep_provenance_and_zero_capacity():
             ("E001", "0"),
         ]
         assert "cannot establish disconnect" in result["interpretation"]
+
+
+def test_final_step_requests_answer_without_persisting_instruction(seeded_env):
+    from app.agent.loop import run_agent_turn
+
+    provider = MockProvider(
+        [
+            LLMResponse(
+                "", tool_calls=[ToolCall("a", "query_artifacts", {"sql": "select 1"})]
+            ),
+            LLMResponse("Limited evidence."),
+        ]
+    )
+    store = CaseStore()
+    events = list(
+        run_agent_turn(
+            "demo_case", "Investigate", provider, store, FakeBridge(), max_steps=1
+        )
+    )
+    assert len(provider.recorded_calls) == 2
+    final = provider.recorded_calls[-1]
+    assert final["tools"] == []
+    assert final["messages"][-2]["role"] == "tool"
+    assert "Give your final answer" in final["messages"][-1]["content"]
+    assert all(
+        "Give your final answer" not in m["content"]
+        for m in store.list_messages("demo_case")
+    )
+    assert events[-1]["type"] == "done"
+
+
+@pytest.mark.parametrize("total,expected", [(142, 42), (None, 12), (105, 12)])
+def test_compatible_usage_includes_unreported_tokens(total, expected):
+    from types import SimpleNamespace
+
+    provider = OpenAIProvider(api_key="test", model="example")
+    usage = SimpleNamespace(prompt_tokens=100, completion_tokens=12, total_tokens=total)
+    choice = SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))
+
+    def create(**kwargs):
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    provider.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    response = provider.complete("test", [], [])
+    assert response.usage == {"input_tokens": 100, "output_tokens": expected}
+
+
+def test_agent_summary_uses_case_schema(seeded_env):
+    from app.agent.tools import AgentToolkit
+
+    store = CaseStore()
+    toolkit = AgentToolkit("demo_case", store, FakeBridge())
+    summary = toolkit.execute("get_case_summary", {})
+    assert (
+        summary["artifact_columns"]["prefetch_entries"]
+        == "ExecutableName,RunCount,LastRun"
+    )
+    assert set(summary["artifact_columns"]) == set(summary["artifact_tables"])
+    assert "artifact_columns" not in store.get_case_summary("demo_case")
+
+
+def test_case_leads_group_before_sampling_and_replay(seeded_env):
+    from app.agent.loop import run_agent_turn
+    from app.review import reproduce, audit_detail
+
+    case = "demo_case"
+    root = seeded_env / case
+    with sqlite3.connect(root / "case.sqlite") as conn:
+        conn.execute(
+            "INSERT INTO evidence VALUES ('E002','cid-1','Other','/two','/evidence/two','xyz',42,'ready','')"
+        )
+        conn.execute(
+            "INSERT INTO partitions(case_id,evidence_id,profile,slot) VALUES ('cid-1','E002','windows','000')"
+        )
+    with duckdb.connect(str(root / "artifacts.duckdb")) as db:
+        db.execute("""CREATE TABLE registry_entries(evidence_id VARCHAR,partition_id INT,
+             KeyPath VARCHAR, ValueName VARCHAR, ValueData VARCHAR, LastWriteTimestamp TIMESTAMP)""")
+        for i in range(60):
+            db.execute(
+                r"""INSERT INTO registry_entries VALUES ('E001',1,'ROOT\Enum\USBSTOR','Multiple',?,NULL)""",
+                [f"SerialNumber: unique{i:04}&0"],
+            )
+        for e, p, serial in [
+            ("E001", 1, "ab012345"),
+            ("E002", 2, "AB012345"),
+            ("E002", 2, "uniqueBAD"),
+            ("E001", 1, "unique0000"),
+            ("E001", 3, "unique0000"),
+            ("E002", 2, "nonUSB123"),
+            ("E001", 1, "00000000"),
+            ("E002", 2, "00000000"),
+        ]:
+            db.execute(
+                r"""INSERT INTO registry_entries VALUES (?,?,'ROOT\Enum\USBSTOR','Multiple',?,NULL)""",
+                [e, p, f"Title: Prod_{e} SerialNumber: {serial}&0 DeviceName: Sample"],
+            )
+        db.execute("""CREATE TABLE evtx_records(evidence_id VARCHAR,partition_id INT,Channel VARCHAR,
+            EventId INT, EventRecordId INT,TimeCreated TIMESTAMP,Payload VARCHAR)""")
+        fields = [
+            {"@Name": k, "#text": v}
+            for k, v in [("BusType", "7"), ("SerialNumber", "uniqueBAD")]
+        ]
+        db.execute(
+            """INSERT INTO evtx_records VALUES
+            ('E001',1,'Microsoft-Windows-Partition/Diagnostic',1006,7,NULL,?),
+            ('E001',1,'Microsoft-Windows-Partition/Diagnostic',1006,8,NULL,'broken'),
+            ('E001',1,'Microsoft-Windows-Partition/Diagnostic',1006,9,NULL,'{"EventData":{"Data":[{"@Name":"BusType","#text":"7"}]}}'),
+            ('E001',1,'Microsoft-Windows-Partition/Diagnostic',1006,9,NULL,'{"EventData":{"Data":[{"@Name":"SerialNumber","#text":"nonUSB123"}]}}'),
+            ('E002',2,'Security',1102,42,'2025-04-01',NULL),
+            ('E002',2,'other',1102,43,'2025-04-01',NULL)""",
+            [json.dumps({"EventData": {"Data": fields}})],
+        )
+    store = CaseStore()
+    first = store.get_case_leads(case, limit=1)
+    group = first["leads"]["shared_usb"]
+    assert (group["total"], group["omitted"]) == (2, 1)
+    assert group["rows"][0]["serial"] == "AB012345"
+    assert group["rows"][0]["differing_models"]
+    assert first["leads"]["security_events"]["total"] == 1
+    assert "execution_paths" in first["skipped"]
+    assert audit_detail(store, case, first["audit_id"])["hash_matches"]
+    assert reproduce(store, case, first["audit_id"])["matches"]
+    provider = MockProvider([LLMResponse("done")])
+    events = list(run_agent_turn(case, "/triage", provider, store, FakeBridge()))
+    lead = next(
+        e
+        for e in events
+        if e["type"] == "tool_result" and e["name"] == "get_case_leads"
+    )
+    assert lead["result"]["leads"]["shared_usb"]["rows"][1]["serial"] == "UNIQUEBAD"
+    assert "AB012345" in provider.recorded_calls[0]["messages"][0]["content"]
+
+
+def test_triage_sampling_preserves_audit_and_device_identity():
+    from app.agent.presets import context
+
+    result = dict(
+        audit_id=7,
+        evidence_id="E002",
+        recent_executions=list(range(8)),
+        usb_devices=list(range(6)),
+    )
+    body = context(
+        {"content": "triage"}, [{"name": "get_triage_overview", "result": result}]
+    )
+    sample = json.loads(body.splitlines()[-1])[0][1]
+    assert sample["omitted_from_overview"] == {"recent_executions": 5}
+    assert sample["usb_devices"] == result["usb_devices"]
+    assert (
+        len(result["recent_executions"]) == 8 and "omitted_from_overview" not in result
+    )
+    assert (sample["audit_id"], sample["evidence_id"]) == (7, "E002")
+
+
+def test_lead_execution_paths_and_limits(tmp_path):
+    from app.review import TrackedQueries
+    from app.triage import run
+
+    path = tmp_path / "artifacts.duckdb"
+    with duckdb.connect(str(path)) as db:
+        db.execute(r"""CREATE TABLE prefetch_entries AS
+            SELECT 'E001' AS evidence_id, 1 AS partition_id, 'a.exe' AS ExecutableName,
+                'a.pf' AS SourceFilename, * FROM (VALUES
+                ('C:\Downloads\a.exe',DATE '2026-01-01'),
+                ('C:\Downloads_old\a.exe',DATE '2026-01-06'),
+                ('C:\$Recycle.Bin\sub\a.exe',DATE '2026-01-02'),
+                ('C:/USERS/test/AppData/Local/TEMP/a.exe',DATE '2026-01-03'),
+                ('C:/Users/test/AppData/Local/Temp/a.exe',NULL)
+            ) AS paths(FullPath,LastRun)""")
+    db = TrackedQueries(path)
+    try:
+        group = run(db, 1)["leads"]["execution_paths"]
+        assert (group["total"], group["omitted"]) == (3, 2)
+        assert group["rows"][0]["FullPath"].endswith("/TEMP/a.exe")
+        for invalid in (0, 51):
+            with pytest.raises(ValueError):
+                run(db, invalid)
+    finally:
+        db.db.close()
+
+
+def test_removable_volume_links_and_corroboration(comparison_case):
+    from dfworker.audit import AuditedRunner, CommandResult
+    from dfworker.volume import record_volume
+    from dfworker.tools import PartitionInfo
+    from app.synthetic import Fat12
+    from app.review import audit_detail, reproduce
+
+    folder = comparison_case
+    save_scans(folder)
+    block = Fat12(0x00123456).disk[:1024]
+    block[43:54] = b"PROJECT    "
+    image = folder / "volume.img"
+    image.write_bytes(block)
+    with sqlite3.connect(folder / "case.sqlite") as sql:
+        sql.execute("UPDATE partitions SET start_sector=0,fs_type='FAT12' WHERE id=2")
+        sql.execute(
+            "INSERT INTO evidence VALUES ('E003','cid-1','Copy','/copy','/copy','zyx',99,'ready','')"
+        )
+        sql.execute("""INSERT INTO partitions(case_id,evidence_id,profile,slot,start_sector,fs_type)
+            VALUES ('cid-1','E003','storage','000',0,'FAT12')""")
+        for n in (2, 3):
+            runner = AuditedRunner(sql, "cid-1", evidence_id=f"E00{n}")
+
+            def read(name, cmd):
+                assert cmd[1:3] == ["-e", "1"]
+                aid = runner.record_custom(name, "read", cmd, 0, block, 1)
+                return CommandResult(
+                    aid, 0, block, b"", hashlib.sha256(block).hexdigest(), 1
+                )
+
+            runner.run = read
+            record_volume(runner, image, PartitionInfo("0", 0, 0, 2880, "FAT12", ""), n)
+    with duckdb.connect(str(folder / "artifacts.duckdb")) as db:
+        db.execute("""CREATE TABLE lnk_entries AS SELECT 'E001' AS evidence_id,1 AS partition_id,* FROM (VALUES
+          ('Removable','0012-3456','Project','a.lnk'),
+          ('Removable','00123456','Other','b.lnk'),
+          ('Removable','aabbccdd','PROJECT','c.lnk'),
+          ('Fixed','00123456','PROJECT','d.lnk'),
+          ('Removable','FFFFFFFF','PROJECT','e.lnk'),
+          ('Removable','A1B2C3D4','Other','f.lnk')
+         ) AS refs(DriveType,VolumeSerialNumber,VolumeLabel,SourceFile)""")
+        db.execute("""CREATE TABLE jumplist_entries AS SELECT evidence_id,partition_id,
+            DriveType,VolumeSerialNumber,'jump' AS SourceFile FROM lnk_entries WHERE SourceFile='a.lnk'""")
+    store = CaseStore()
+
+    def compare():
+        return store.compare_files(
+            "demo_case", left="E002", right="E001", search="no_such_path"
+        )
+
+    result = compare()
+    assert result["pairs"] == []
+    hits = {r["example_record"]: r for r in result["volume_links"]["rows"]}
+    assert set(hits) == {"a.lnk", "b.lnk", "c.lnk", "jump"}
+    match = hits["a.lnk"]
+    assert match["serial_match"] and match["label_match"] and match["copies"] == 2
+    assert match["shared_hashes"] == 1
+    boot = audit_detail(store, "demo_case", match["volume_audit"])
+    assert boot["hash_matches"] and boot["result"]["volume_serial"] == "00123456"
+    assert match["example_hash"]["device"]["path"] == "/renamed"
+    assert match["example_hash"]["host"]["path"] == "/alpha"
+    assert hits["jump"]["label_match"] is None
+    assert not hits["b.lnk"]["label_match"] and not hits["c.lnk"]["serial_match"]
+    detail = audit_detail(store, "demo_case", result["audit_id"])
+    assert set(json.loads(detail["entry"]["args_json"])["indexed_sources"]) == {
+        "filesystem_entries",
+        "lnk_entries",
+        "jumplist_entries",
+    }
+    assert reproduce(store, "demo_case", result["audit_id"])["matches"]
+    with sqlite3.connect(folder / "case.sqlite") as sql:
+        sql.execute(
+            "UPDATE audit_results SET payload='{}' WHERE audit_id=?",
+            [match["example_hash"]["device"]["audit_id"]],
+        )
+    assert all(row["shared_hashes"] == 0 for row in compare()["volume_links"]["rows"])
+    with duckdb.connect(str(folder / "artifacts.duckdb")) as db:
+        db.execute("DELETE FROM filesystem_entries WHERE evidence_id='E002'")
+    assert len(compare()["volume_links"]["rows"]) == 4
+    with duckdb.connect(str(folder / "artifacts.duckdb")) as db:
+        db.execute(
+            "INSERT INTO filesystem_entries VALUES ('E002',2,'1','/file',4,'r/r',NULL,NULL)"
+        )
+    with sqlite3.connect(folder / "case.sqlite") as sql:
+        sql.execute(
+            "UPDATE audit_log SET args_json='{}' WHERE id=?", [match["volume_audit"]]
+        )
+    assert compare()["volume_links"]["rows"] == []

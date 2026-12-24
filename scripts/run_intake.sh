@@ -29,8 +29,11 @@ mkdir -p "$CASE_DIR"
 exec env PYTHONPATH="$REPO_ROOT/backend" python3 - "$ABS_IMAGE" "$CASE_DIR" "${@:3}" <<'PYTHON'
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import uuid
+from contextlib import closing
 from pathlib import Path
 
 from app import segments
@@ -41,8 +44,11 @@ try:
     mounts = segments.mount_args(image, mapping)
 except (OSError, ValueError) as exc:
     sys.exit(str(exc))
+job = str(uuid.uuid4())
 cmd = [
-    "docker", "run", "--rm", "--network", "none", *mounts,
+    "docker", "run", "--rm", "--network", "none",
+    "-e", f"DFHARNESS_HOST_CTIME_NS={image.stat().st_ctime_ns}",
+    "--name", f"dfharness-intake-{job}", "-e", f"DFHARNESS_INTAKE_JOB={job}", *mounts,
     "-v", f"{folder}:/case", os.environ.get("DFHARNESS_WORKER_IMAGE", "dfharness-worker:latest"),
     "python3", "-m", "dfworker.cli", "intake", "--image", f"/evidence/{image.name}",
     "--case-dir", "/case", "--case-name", folder.name, "--host-path", str(image),
@@ -51,9 +57,17 @@ for option in sys.argv[3:]:
     if option not in ("--add","--deep-scan"):
         sys.exit(f"Unknown option {option}")
     cmd.append(option)
+manifest = folder / f".segments-{job}"
+if mapping:
+    manifest.write_text(json.dumps(mapping))
+print(f"Intake job {job}", file=sys.stderr)
 result = subprocess.run(cmd, stdout=subprocess.PIPE)
 if mapping and result.returncode == 0:
-    segments.save_manifest(folder, json.loads(result.stdout)["evidence_id"], mapping)
+    eid = json.loads(result.stdout)["evidence_id"]
+    with closing(sqlite3.connect(folder / "case.sqlite")) as db:
+        if not segments.load_manifest(db, eid):
+            segments.save_manifest(folder, eid, mapping)
+    manifest.unlink(missing_ok=True)
 sys.stdout.buffer.write(result.stdout)
 sys.exit(result.returncode)
 PYTHON

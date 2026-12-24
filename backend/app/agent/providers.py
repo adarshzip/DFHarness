@@ -130,12 +130,12 @@ class OpenAIProvider(LLMProvider):
         self.thinking_level = normalize_thinking_level(thinking_level)
         self.client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=120)
 
-    def complete(
+    def request_payload(
         self,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
-    ) -> LLMResponse:
+    ) -> dict[str, Any]:
         oai_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for msg in messages:
             role = msg["role"]
@@ -191,6 +191,16 @@ class OpenAIProvider(LLMProvider):
                 "extra_body": {"google": {"thinking_config": {"include_thoughts": True}}}
             }
 
+        return kwargs
+
+    def complete(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> LLMResponse:
+        kwargs = self.request_payload(system_prompt, messages, tools)
+
         def _raise_openai_error(err_exc: Exception) -> None:
             msg = _format_api_error(err_exc)
             err_status = getattr(err_exc, "status_code", None)
@@ -228,14 +238,13 @@ class OpenAIProvider(LLMProvider):
             or ""
         )
         raw_usage = getattr(resp, "usage", None)
-        usage = (
-            {
-                "input_tokens": int(getattr(raw_usage, "prompt_tokens", 0) or 0),
-                "output_tokens": int(getattr(raw_usage, "completion_tokens", 0) or 0),
-            }
-            if raw_usage is not None
-            else None
-        )
+        usage = None
+        if raw_usage is not None:
+            inputs = int(getattr(raw_usage, "prompt_tokens", 0) or 0)
+            outputs = int(getattr(raw_usage, "completion_tokens", 0) or 0)
+            # Some compatible providers count reasoning only in the total.
+            total = int(getattr(raw_usage, "total_tokens", 0) or 0)
+            usage = {"input_tokens": inputs, "output_tokens": max(outputs, total - inputs)}
 
         parsed_calls: list[ToolCall] = []
         for tc in choice.tool_calls or []:
@@ -287,12 +296,12 @@ class AnthropicProvider(LLMProvider):
             self.thinking_budget = thinking_budget
         self.client = Anthropic(api_key=api_key, max_retries=0, timeout=120)
 
-    def complete(
+    def request_payload(
         self,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
-    ) -> LLMResponse:
+    ) -> dict[str, Any]:
         anth_messages: list[dict[str, Any]] = []
         pending_tool_results: list[dict[str, Any]] = []
 
@@ -378,6 +387,15 @@ class AnthropicProvider(LLMProvider):
         if self.enable_thinking and self.max_tokens > self.thinking_budget:
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": self.thinking_budget}
 
+        return kwargs
+
+    def complete(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> LLMResponse:
+        kwargs = self.request_payload(system_prompt, messages, tools)
         try:
             resp = self.client.messages.create(**kwargs)
         except Exception as exc:

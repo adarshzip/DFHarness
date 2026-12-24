@@ -113,7 +113,7 @@ export function ArtifactTables({
       />
       <div className="actions sql-run">
         <span role="status" className="muted">
-          {changed ? "Draft changed. Results show the previous query." : ""}
+          {changed ? "Draft changed. Results show the previous query." : "SQL time zone · UTC"}
         </span>
         <button
           className="btn btn-primary"

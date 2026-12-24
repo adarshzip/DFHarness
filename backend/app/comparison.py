@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app import volume_links
+
 
 class Comparison(BaseModel):
     left: str = Field(pattern=r"^E[0-9]+$")
@@ -54,7 +56,8 @@ def _scans(db, sql, ids):
             row = sql.execute(
                 """SELECT a.output_sha256,r.payload FROM audit_log a
                 JOIN audit_results r ON r.audit_id=a.id
-                WHERE a.id=? AND a.evidence_id=? AND a.tool_name='hash_and_identify_directory'""",
+                WHERE a.id=? AND a.evidence_id=? AND a.tool_name='hash_and_identify_directory'
+                  AND a.exit_code=0""",
                 (aid, eid),
             ).fetchone()
             if row and hashlib.sha256(row[1].encode()).hexdigest() == row[0]:
@@ -135,7 +138,9 @@ def run(db, sql, q):
         "SELECT evidence_id,count(*),count(sha256) FROM comparable GROUP BY 1"
     ).fetchall():
         counts[eid] = dict(eligible=n, hashed=h)
-    if any(not c["eligible"] for c in counts.values()):
+    # Volume references remain useful when a partition contains no regular files.
+    links = volume_links.compare(db, sql, ids)
+    if any(not c["eligible"] for c in counts.values()) and not links["rows"]:
         raise ValueError("Both sources need indexed, nonempty regular files.")
     # Keep a common filename or repeated digest from exploding into millions of pairs.
     db.execute(
@@ -191,6 +196,7 @@ def run(db, sql, q):
     db.tables.add("filesystem_entries")
     return dict(
         coverage=counts,
+        volume_links=links,
         invalid_signatures=invalid,
         skipped_keys=skipped,
         partial_sources=sorted(r[0] for r in sources if r[1] == "partial"),

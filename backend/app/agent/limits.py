@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import random
 import re
@@ -15,6 +14,7 @@ from email.utils import parsedate_to_datetime
 import httpx
 from pydantic import BaseModel, Field
 
+from app.agent.context import fit
 from app.agent.providers import LLMProvider, RetryWithoutThoughts
 
 
@@ -24,6 +24,7 @@ class Limits(BaseModel):
     daily: int = Field(0, ge=0)
     requests: int = Field(0, ge=0)
     tokens: int = Field(0, ge=0)
+    request_bytes: int = Field(128000, ge=0)
     retries: int = Field(5, ge=0, le=10)
     wait_seconds: int = Field(300, ge=0, le=3600)
     utilization: int = Field(80, ge=1, le=100)
@@ -103,7 +104,18 @@ def retry_delay(exc, attempt):
     return max(delays), str(status or "network")
 
 
-def complete(provider, prompt, messages, tools, control, state, journal, limits):
+def complete(
+    provider,
+    prompt,
+    messages,
+    tools,
+    control,
+    state,
+    journal,
+    limits,
+    *,
+    finalize=False,
+):
     """Reserve attempts before dispatch. Never wrap forensic tools in a retry."""
     pool = POOLS[state["provider"]]
     if isinstance(provider, LLMProvider):
@@ -117,15 +129,61 @@ def complete(provider, prompt, messages, tools, control, state, journal, limits)
     while not control.interrupted():
         for text in journal.apply_steering(state):
             yield dict(
-                type="steering_applied", step=min(state["step"], state["max_steps"]), content=text
+                type="steering_applied",
+                step=min(state["step"], state["max_steps"]),
+                content=text,
             )
         if control.interrupted():
             return None
-        estimate = math.ceil(len(json.dumps([prompt, messages, tools], default=str).encode()) / 3)
+        # Add after any steering, without persisting a synthetic analyst turn.
+        outgoing = messages
+        if finalize:
+            outgoing = [
+                *messages,
+                dict(
+                    role="user",
+                    content=(
+                        (
+                            "Repeated identical tool failures. "
+                            if state.get("repeated_failures")
+                            else "The tool step limit has been reached. "
+                        )
+                        + "No more tools are available. "
+                        "Give your final answer now using only observed results. Cite audit IDs, "
+                        "identify gaps and explicitly say if evidence is insufficient."
+                    ),
+                ),
+            ]
         if limits.requests and state["requests"] >= limits.requests:
             raise Pause("Request budget reached. Increase the run budget to resume.")
-        if limits.tokens and state["input"] + state["output"] + estimate > limits.tokens:
-            raise Pause("Estimated token budget reached. Increase the run budget to resume.")
+        caps = [limits.request_bytes]
+        if limits.tpm:
+            caps.append(3 * max(1, limits.tpm * limits.utilization // 100))
+        if limits.tokens:
+            caps.append(max(1, 3 * (limits.tokens - state["input"] - state["output"])))
+        cap = min(filter(None, caps), default=0)
+        try:
+            request_prompt, outgoing, stats = fit(
+                provider, prompt, outgoing, tools, state, cap
+            )
+        except (KeyError, ValueError, TypeError, RecursionError) as exc:
+            raise Pause("Could not prepare the provider request. Review the checkpoint and tool trace.") from exc
+        state["context"] = stats
+        if control.interrupted():
+            return None
+        size = stats["request_bytes"]
+        if limits.request_bytes and size > limits.request_bytes:
+            raise Pause(
+                f"Request needs {size:,} bytes after trimming. Set Bytes per request to at least {size:,} to resume."
+            )
+        estimate = math.ceil(size / 3)
+        if (
+            limits.tokens
+            and state["input"] + state["output"] + estimate > limits.tokens
+        ):
+            raise Pause(
+                "Estimated token budget reached. Increase the run budget to resume."
+            )
         if not pool.lock.acquire(blocking=False):
             delay = 1
         else:
@@ -134,9 +192,13 @@ def complete(provider, prompt, messages, tools, control, state, journal, limits)
                 if not delay:
                     state["requests"] += 1
                     journal.save(state)
+                    if control.interrupted():
+                        state["requests"] -= 1
+                        journal.save(state)
+                        return None
                     pool.calls.append((time.monotonic(), estimate))
                     try:
-                        result = provider.complete(prompt, messages, tools)
+                        result = provider.complete(request_prompt, outgoing, tools)
                     except RetryWithoutThoughts:
                         state["disable_thoughts"] = True
                         journal.save(state)

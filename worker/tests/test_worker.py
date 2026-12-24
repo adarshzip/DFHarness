@@ -352,7 +352,9 @@ def test_multi_image_storage_intake(tmp_path, monkeypatch):
     def listing(runner, image, start, path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"0|/{image.parent.name}.txt|3|r/rrwx|0|0|1|0|0|0|0\n")
-        return type("Result", (), {"exit_code": 0})()
+        from types import SimpleNamespace
+        aid = runner.record_custom("fls", "fixture", {}, 0, path.read_bytes(), 0)
+        return SimpleNamespace(exit_code=0, audit_id=aid)
 
     monkeypatch.setattr(intake, "discover_partitions", discover)
     monkeypatch.setattr(intake, "list_bodyfile", listing)
@@ -369,6 +371,11 @@ def test_multi_image_storage_intake(tmp_path, monkeypatch):
         assert result["partitions"][0]["id"] == index
         assert result["status"] == ("partial" if name == "c" else "ready")
         assert result["partitions"][0]["profile"] == ("unsupported" if name == "c" else "storage")
+    with sqlite3.connect(case / "case.sqlite") as db:
+        rows = db.execute("""SELECT i.evidence_id, p.evidence_id, p.tool_name
+            FROM audit_log i JOIN audit_log p ON json_extract(i.args_json, '$.parser_audit_id')=p.id
+            WHERE i.tool_name='index_csv' ORDER BY i.id""").fetchall()
+        assert rows == [("E001", "E001", "fls"), ("E002", "E002", "fls")]
     with pytest.raises(ValueError, match="already registered"):
         intake.run_intake(image, case, "test", add=True)
     with pytest.raises(ValueError, match="Add evidence"):
@@ -521,3 +528,12 @@ def test_amcache_mixed_schema(tmp_path):
     assert query_duckdb_readonly(
         db, "SELECT Version FROM amcache_entries WHERE Version IS NOT NULL"
     )["rows"] == [["001"]]
+
+def test_numeric_volume_serial_is_preserved(tmp_path):
+    source = tmp_path / "shortcuts.csv"
+    source.write_text("SourceFile,VolumeSerialNumber\nitem.lnk,00123456\n")
+    db = tmp_path / "artifacts.duckdb"
+    ingest_csv_to_duckdb(db, "lnk_entries", [source])
+    assert query_duckdb_readonly(db, "SELECT VolumeSerialNumber FROM lnk_entries")[
+        "rows"
+    ] == [["00123456"]]

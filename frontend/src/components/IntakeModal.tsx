@@ -7,7 +7,7 @@ import {
   pickImageDialog,
   startIntakeJob,
 } from "../api/client";
-import type { IntakeJob, PathInspectResult } from "../api/types";
+import type { CaseSummary, IntakeJob, PathInspectResult } from "../api/types";
 import { bytes, Disclosure } from "./Workspace";
 import { SetupDialog } from "./SetupDialog";
 
@@ -26,7 +26,7 @@ function describe(error: unknown) {
 }
 
 // Only the job reference survives reload. Polling never resubmits an image.
-export function useIntake(onFinish: (name: string) => void) {
+export function useIntake(onFinish: (name: string) => void, active?: CaseSummary["active_intake"]) {
   const [ticket, setTicket] = useState(restore);
   const [job, setJob] = useState<IntakeJob>();
   const [lost, setLost] = useState("");
@@ -34,8 +34,8 @@ export function useIntake(onFinish: (name: string) => void) {
   const finish = useRef(onFinish);
   finish.current = onFinish;
   const running = !!ticket && (!job || job.status === "running");
-  function track(next?: IntakeJob) {
-    const ref = next ? { id: next.job_id, started: Date.now() } : undefined;
+  const dismissed = useRef<string>();
+  function remember(ref?: Ticket) {
     try {
       if (ref) sessionStorage.setItem(storageKey, JSON.stringify(ref));
       else sessionStorage.removeItem(storageKey);
@@ -44,8 +44,18 @@ export function useIntake(onFinish: (name: string) => void) {
     }
     setLost("");
     setTicket(ref);
+  }
+  function track(next?: IntakeJob) {
+    if (!next) dismissed.current = ticket?.id;
+    remember(next ? { id: next.job_id, started: Date.now() } : undefined);
     setJob(next);
   }
+  useEffect(() => {
+    if (!active || ticket || dismissed.current === active.job_id) return;
+    const started = Date.parse(active.started_at);
+    remember({ id: active.job_id, started: Number.isFinite(started) ? started : Date.now() });
+    setJob(undefined);
+  }, [active, ticket]);
   useEffect(() => {
     if (job && job.status !== "running") finish.current(job.case_name);
   }, [job]);
@@ -163,7 +173,7 @@ function IntakeProgress({
                   onClick={async () => {
                     if (
                       !confirm(
-                        "Stop after the current operation? Indexed records will remain in the case. Use a new case for a clean rerun."
+                        "Stop after the current operation? Indexed records will remain in the case. Use a new case for a clean rerun.",
                       )
                     )
                       return;
@@ -202,7 +212,7 @@ function IntakeProgress({
               <button className="btn" onClick={done}>
                 Close
               </button>
-              {failed
+              {failed && !partial
                 ? canEdit && (
                     <button className="btn" onClick={() => track()}>
                       Review details
@@ -268,7 +278,9 @@ function IntakeProgress({
       {partial && (
         <p className="warn">
           {String(
-            result?.diagnostic || "Some data could not be indexed. Review the processing log."
+            failed
+              ? "Partial results remain in the case. Review coverage before using them."
+              : result?.diagnostic || "Some data could not be indexed. Review the processing log.",
           )}
         </p>
       )}

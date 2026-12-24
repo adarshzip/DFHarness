@@ -282,6 +282,7 @@ def evaluate(opts, case, truth):
         fixture_version=truth["version"],
         seconds=round(time.monotonic() - start, 3),
         usage=[e["usage"] for e in usages],
+        request_sizes=[e["context"] for e in usages],
         requests=result["requests"],
         input_tokens=sum(e["usage"].get("input_tokens", 0) for e in usages)
         if usages and all(e["usage"] for e in usages)
@@ -305,7 +306,7 @@ def evaluate(opts, case, truth):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["generate", "demo", "evaluate"])
+    p.add_argument("action", choices=["generate", "demo", "evaluate", "review", "grade-review", "recovery", "storage", "scale"])
     p.add_argument("name", type=validate_case_name)
     p.add_argument(
         "--provider", default="mock", choices=["mock", "gemini", "anthropic", "openai"]
@@ -315,12 +316,72 @@ def main():
     p.add_argument("--rpm", type=int, default=10)
     p.add_argument("--input-price", type=float, help="USD per million input tokens")
     p.add_argument("--output-price", type=float, help="USD per million output tokens")
+    p.add_argument(
+        "--triage-only",
+        action="store_true",
+        help="Run just the offline CSV-to-replay regression without Docker",
+    )
     opts = p.parse_args()
+    if opts.triage_only and (opts.action != "evaluate" or opts.provider != "mock"):
+        p.error("--triage-only requires evaluate with the mock provider")
     if opts.provider != "mock" and (not opts.model or opts.action != "evaluate"):
         p.error("Specify evaluate and --model for live runs")
     root = REPO_ROOT / "lab" / opts.name
+    if opts.action == "grade-review":
+        from app.lab_review import score_file
+
+        try:
+            report = score_file(root)
+        except (OSError, ValueError) as exc:
+            p.error(str(exc))
+        print(json.dumps(report,indent=2))
+        if not report["passed"]:
+            raise SystemExit("Review checks failed.")
+        return
     if root.exists():
         p.error("Choose an unused name. Existing lab output will not be replaced.")
+    if opts.action == "scale":
+        from app.lab_scale import benchmark
+
+        report = benchmark(root)
+        (root / "scorecard.json").write_text(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2))
+        return
+    if opts.action in ("recovery", "storage"):
+        from app.lab_recovery import evaluate_recovery
+
+        report = evaluate_recovery(root, storage=opts.action == "storage")
+        (root / "scorecard.json").write_text(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2))
+        if not report["passed"]:
+            raise SystemExit("Recovery checks failed.")
+        return
+    if opts.action == "review":
+        from app.lab_review import prepare
+
+        prepare(root)
+        print("Give the reviewer only",root/"packet.json")
+        return
+    if opts.action == "evaluate" and opts.provider == "mock":
+        from app.lab_triage import evaluate_triage
+
+        os.environ["DFHARNESS_CASES_DIR"] = str(root / "triage_cases")
+        (root / "triage_cases").mkdir(parents=True)
+        regression = evaluate_triage("triage")
+        (root / "scorecard.json").write_text(
+            json.dumps(
+                {
+                    "triage": regression,
+                    "disk_evaluation": "skipped" if opts.triage_only else "incomplete",
+                },
+                indent=2,
+            )
+        )
+        print(json.dumps(regression, indent=2))
+        if not regression["passed"]:
+            raise SystemExit("Triage regression. Inspect scorecard.json.")
+        if opts.triage_only:
+            return
     truth = generate(root)
     print("Generated", root)
     if opts.action == "generate":
@@ -340,6 +401,9 @@ def main():
             raise RuntimeError("Synthetic intake failed verification")
     if opts.action == "evaluate":
         report = evaluate(opts, opts.name, truth)
+        if opts.provider == "mock":
+            report["triage"] = regression
+            report["disk_evaluation"] = "completed"
         (root / "scorecard.json").write_text(json.dumps(report, indent=2))
         print(json.dumps(report["score"], indent=2))
         if report["paused"] or (

@@ -19,7 +19,122 @@ type Pair = {
   right: FileRecord;
   modified_delta_seconds: number | null;
 };
+type HashSample = { path: string; audit_id: number };
+type VolumeLinks = {
+  checked_volumes: number;
+  usable_references: number;
+  missing_metadata: { evidence_id: string; partition_id: number }[];
+  sources: string[];
+  omitted: number;
+  rows: {
+    host: string;
+    host_pid: number;
+    device: string;
+    device_pid: number;
+    source: string;
+    example_record: string;
+    observations: number;
+    serial: string;
+    boot_serial: string;
+    label: string | null;
+    boot_label: string | null;
+    serial_match: boolean;
+    label_match: boolean | null;
+    copies: number;
+    volume_audit: number;
+    shared_hashes: number;
+    example_hash: { sha256: string; host: HashSample; device: HashSample } | null;
+  }[];
+};
+
+function VolumeReview({ links, open }: { links: VolumeLinks; open: (id: number) => void }) {
+  return (
+    <details className="volume-links" open={links.rows.length > 0}>
+      <summary>
+        Removable volume references ·{" "}
+        {!links.checked_volumes
+          ? "No boot metadata"
+          : !links.usable_references
+            ? "No usable references"
+            : links.rows.length + links.omitted + " groups"}
+      </summary>
+      {!!links.missing_metadata.length && (
+        <p className="muted">
+          Boot metadata unavailable for{" "}
+          {links.missing_metadata.map((v) => v.evidence_id + " p" + v.partition_id).join(", ")}.
+        </p>
+      )}
+      {links.checked_volumes > 0 && !links.sources.length && (
+        <p className="muted">No compatible shortcut or Jump List index.</p>
+      )}
+      {!!links.sources.length && !links.usable_references && (
+        <p className="muted">
+          No removable-media records with a usable volume serial and source file.
+        </p>
+      )}
+      {!!links.usable_references && !links.rows.length && (
+        <p className="muted">No matching serials or labels in usable removable-media records.</p>
+      )}
+      {!!links.rows.length && (
+        <p className="muted">
+          Across all file filters. Labels can change and serials can repeat. Shared files on these
+          partitions may be unrelated to the shortcut. A match alone cannot establish a transfer.
+        </p>
+      )}
+      {links.rows.map((r, i) => (
+        <div key={i}>
+          <strong>
+            {r.host} p{r.host_pid} / {r.device} p{r.device_pid}
+          </strong>{" "}
+          <button className="audit-chip" onClick={() => open(r.volume_audit)}>
+            Boot #{r.volume_audit}
+          </button>
+          <p
+            className={
+              r.serial_match && r.label_match !== false && r.copies === 1 ? "" : "intake-exits"
+            }
+          >
+            {r.serial_match
+              ? "Volume serial " + r.serial
+              : "Serial conflict · " + r.serial + " vs " + r.boot_serial}
+            {r.copies > 1 && " · " + r.copies + " volumes share the boot serial"}
+            {r.label_match === null
+              ? " · Label unavailable"
+              : r.label_match
+                ? " · Label " + r.label
+                : " · Label conflict · " + r.label + " vs " + r.boot_label}
+          </p>
+          <p>
+            {r.source} · {r.observations} {r.observations === 1 ? "record" : "records"} · Example{" "}
+            <code>{r.example_record}</code>
+          </p>
+          {r.example_hash ? (
+            <>
+              <p>
+                {r.shared_hashes} shared SHA-256 {r.shared_hashes === 1 ? "value" : "values"} ·
+                Example <code>{r.example_hash.sha256}</code>
+              </p>
+              {[r.example_hash.host, r.example_hash.device].map((file, j) => (
+                <p key={j}>
+                  <button className="audit-chip" onClick={() => open(file.audit_id)}>
+                    Scan #{file.audit_id}
+                  </button>{" "}
+                  <code>{file.path}</code>
+                </p>
+              ))}
+            </>
+          ) : (
+            <p className="muted">No shared hashes in the verified scans of these partitions.</p>
+          )}
+        </div>
+      ))}
+      {!!links.omitted && <p>{links.omitted} additional groups omitted.</p>}
+    </details>
+  );
+}
+
 type Page = {
+  volume_links: VolumeLinks;
   pairs: Pair[];
   coverage: Record<string, { eligible: number; hashed: number }>;
   audit_id: number;
@@ -77,7 +192,7 @@ export function CompareFiles({
           ...query,
           offset: skip,
           limit,
-        })
+        }),
       );
       refresh();
     } catch (e) {
@@ -191,6 +306,7 @@ export function CompareFiles({
               Omitted {page.skipped_keys} names or hashes with over 10,000 possible pairs each.
             </p>
           )}
+          <VolumeReview links={page.volume_links} open={open} />
           <div className="tl-nav">
             <span>
               {page.pairs.length

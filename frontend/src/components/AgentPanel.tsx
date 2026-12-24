@@ -34,7 +34,7 @@ interface AgentPanelProps {
 }
 
 const presets: Record<string, string> = {
-  "/triage": "Overview and coverage",
+  "/triage": "Case leads and coverage",
   "/usb": "Windows device history",
   "/compare": "Compare indexed files · E001 E002",
   "/duplicates": "Compare file hashes across devices",
@@ -292,6 +292,7 @@ export function AgentPanel({
   const [until, setUntil] = useState(0);
   const [requests, setRequests] = useState(0);
   const [tokens, setTokens] = useState(0);
+  const [requestStats, setRequestStats] = useState<Extract<StreamEvent, { type: "usage" }>["context"]>();
   const [verbose, setVerbose] = useState(false);
   const [away, setAway] = useState(false);
   const [option, setOption] = useState(0);
@@ -414,6 +415,7 @@ export function AgentPanel({
     setTrace([]);
     setNotes([]);
     setSteers([]);
+    setRequestStats(undefined);
     setRequests(resume?.requests ?? 0);
     setTokens(resume ? resume.input + resume.output : 0);
     follow.current = true;
@@ -447,6 +449,7 @@ export function AgentPanel({
           setUntil(Date.now() + ev.seconds * 1000);
           break;
         case "usage":
+          setRequestStats(ev.context);
           setTokens(ev.cumulative.tokens);
           setRequests(ev.cumulative.requests);
           break;
@@ -631,6 +634,10 @@ export function AgentPanel({
         {!busy && !checkpoint && messages.length > 0 && requests > 0 && (
           <small className="muted">
             Last run · {requests} requests · {tokens.toLocaleString()} tokens
+            {requestStats && <span> · Last request {requestStats.request_bytes.toLocaleString()} bytes</span>}
+            {requestStats && (requestStats.history_omitted > 0 || requestStats.results_omitted > 0) && (
+              <span> · Omitted from last request · {requestStats.history_omitted} prior messages · {requestStats.results_omitted} results</span>
+            )}
           </small>
         )}
         {busy && (

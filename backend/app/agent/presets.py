@@ -5,8 +5,8 @@ from datetime import date
 
 TASKS = {
     "/triage": "Summarize filesystem coverage, activity and gaps by device.",
-    "/usb": "Assess removable device history. Do not infer a connection from filenames alone.",
-    "/compare": "Compare indexed files across two sources. Cite comparison and scan audit IDs. Separate SHA-256 matches, unverified candidates and conflicts. State coverage and limits. Do not infer copying or direction.",
+    "/usb": "Assess removable device history. Use compare_files for host and storage pairs to check volume_links. Do not infer a connection from filenames alone.",
+    "/compare": "Compare indexed files across two sources. Cite comparison and scan audit IDs. Separate SHA-256 matches, unverified candidates and conflicts. Review volume_links separately from file filters. Cite boot metadata and scan audits, report conflicting labels or serials and repeated serials. State coverage and limits. Do not infer identity, copying or direction.",
     "/duplicates": "Compare SHA-256 across devices. Report matches, limits and evidence for direction separately.",
     "/deleted": "Review deleted markers and assess recovery limitations.",
     "/archives": "Check archive candidates and inspect relevant members.",
@@ -30,6 +30,9 @@ def plan(message, summary, store, case):
     parts = [p for p in summary["partitions"] if p["profile"] != "unsupported"]
     windows = {p["evidence_id"] for p in parts if p["profile"] == "windows"}
     task = TASKS[command]
+    if command == "/triage" and windows and summary["artifact_tables"]:
+        add("get_case_leads")
+        task += " Review cross-source leads first. Verify observations before attribution. Per-device lists are samples."
     if command in ("/usb", "/triage"):
         for source in summary["evidence"]:
             eid = source["evidence_id"]
@@ -41,7 +44,9 @@ def plan(message, summary, store, case):
             task += " No supported Windows connection history available."
     elif command == "/compare":
         ids = [s["evidence_id"] for s in summary["evidence"]]
-        pair = [word.upper() for word in message.strip().splitlines()[0].split()[1:]] or ids
+        pair = [
+            word.upper() for word in message.strip().splitlines()[0].split()[1:]
+        ] or ids
         if len(pair) != 2 or len(set(pair)) != 2 or not set(pair).issubset(ids):
             raise ValueError("Usage: /compare E001 E002 (two distinct evidence IDs)")
         add("compare_files", left=pair[0], right=pair[1])
@@ -86,7 +91,7 @@ def plan(message, summary, store, case):
                 "query_artifacts",
                 sql=f"""SELECT evidence_id,partition_id,inode,name,size_bytes,
                 mtime_utc,crtime_utc,atime_utc,ctime_utc FROM filesystem_entries
-                WHERE mode LIKE 'r/r%' AND ({where}) ORDER BY mtime_utc,name""",
+                WHERE mode LIKE 'r/r%' AND ({where}) ORDER BY mtime_utc,name,evidence_id,partition_id,inode""",
                 limit=80,
             )
     return dict(index=0, tool_calls=calls, reasoning="", content=task, preset=True)
@@ -95,8 +100,24 @@ def plan(message, summary, store, case):
 def context(batch, trace):
     records = []
     hashes = {}
-    for call in trace:
+    for number,call in enumerate(trace,1):
         result = call["result"]
+        if call["name"] == "get_triage_overview" and "error" not in result:
+            # Keep the full response in the audit trail. Lists are already
+            # bounded by their underlying queries, so count only returned rows.
+            result = result.copy()
+            omitted = {}
+            for key, rows in result.items():
+                if (
+                    isinstance(rows, list)
+                    and key not in ("volumes", "usb_devices")
+                    and len(rows) > 3
+                ):
+                    omitted[key] = len(rows) - 3
+                    result[key] = rows[:3]
+            result["omitted_from_overview"] = omitted
+            if omitted:
+                result["result_number"] = number
         if call["name"] == "hash_and_identify_directory" and "files" in result:
             result = {
                 k: result.get(k)

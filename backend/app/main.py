@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 from anyio.to_thread import run_sync
-from app import workbench as wb
+from app import query_help, workbench as wb
 from app.timeline import TimelineQuery
 from app.comparison import Comparison
 from app.agent.journal import Journal
@@ -18,12 +18,12 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from app.agent.loop import run_agent_turn
 from app.agent.providers import LLMProvider, build_provider, list_provider_models
 from app.agent.runs import RunManager
-from app.review import audit_detail, reproduce
+from app.review import audit_detail, check_citation, reproduce, saved_comparison
 from app.case_store import CaseStore
 from app.config import (
     get_provider_status,
@@ -97,10 +97,12 @@ class InspectPathRequest(BaseModel):
 
 class QueryRequest(BaseModel):
     sql: str
+    offset: int | None = Field(default=None, ge=0, le=query_help.MAX_OFFSET, strict=True)
     limit: int = Field(default=100, ge=1, le=1000)
 
 
 class FindingStatusRequest(BaseModel):
+    replay_ids: list[StrictInt] = Field(default_factory=list)
     note: str = ""
     status: str
 
@@ -279,9 +281,17 @@ def get_case_intake_job(
 def case_summary(
     case_name: str,
     store: CaseStore = Depends(get_store),
+    manager: IntakeJobManager = Depends(get_intake_manager),
 ) -> dict[str, Any]:
     try:
-        return store.get_case_summary(case_name)
+        summary = store.get_case_summary(case_name)
+        if summary["case"]["status"] == "ingesting":
+            ticket = manager.reconnect(case_name)
+            if ticket:
+                summary["active_intake"] = ticket
+            else:
+                summary = store.get_case_summary(case_name)
+        return summary
     except Exception as exc:
         raise _handle_error(exc) from exc
 
@@ -365,6 +375,14 @@ def list_findings(
         raise _handle_error(exc) from exc
 
 
+@app.get("/api/cases/{case_name}/findings/{finding_id}/replays/{replay_id}")
+def review_comparison(case_name: str, finding_id: int, replay_id: int, store: CaseStore = Depends(get_store)):
+    try:
+        return saved_comparison(store, case_name, finding_id, replay_id)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
 @app.patch("/api/cases/{case_name}/findings/{finding_id}")
 def update_finding(
     case_name: str,
@@ -373,7 +391,7 @@ def update_finding(
     store: CaseStore = Depends(get_store),
 ) -> dict[str, Any]:
     try:
-        return store.update_finding_status(case_name, finding_id, req.status, req.note)
+        return store.update_finding_status(case_name, finding_id, req.status, req.note, req.replay_ids)
     except Exception as exc:
         raise _handle_error(exc) from exc
 
@@ -385,7 +403,7 @@ def query_case_artifacts(
     store: CaseStore = Depends(get_store),
 ) -> dict[str, Any]:
     try:
-        return store.query_artifacts(case_name, sql=req.sql, limit=req.limit, initiator="human")
+        return store.query_artifacts(case_name, sql=req.sql, limit=req.limit, initiator="human", offset=req.offset)
     except Exception as exc:
         raise _handle_error(exc) from exc
 
@@ -648,6 +666,22 @@ def export_case_reproduce_script(
 def citation(case_name: str, audit_id: int, store: CaseStore = Depends(get_store)):
     try:
         return audit_detail(store, case_name, audit_id)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/audit/{audit_id}/events/{index}/record")
+def timeline_record(case_name: str, audit_id: int, index: int, store: CaseStore = Depends(get_store)):
+    try:
+        return store.timeline_record(case_name, audit_id, index)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/audit/{audit_id}/check")
+def check_finding_citation(case_name: str, audit_id: int, store: CaseStore = Depends(get_store)):
+    try:
+        return check_citation(store, case_name, audit_id)
     except Exception as exc:
         raise _handle_error(exc) from exc
 

@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from app import segments
+from app import media, segments
 from app.config import WORKER_IMAGE, get_case_dir
 
 
@@ -61,22 +61,22 @@ class WorkerBridge:
         if not db.is_file():
             raise FileNotFoundError("Case not found")
         with closing(sqlite3.connect(db)) as conn:
+            conn.row_factory = sqlite3.Row
             source = conn.execute(
-                """SELECT host_path,image_path,image_size_bytes,evidence_id
-                FROM evidence JOIN partitions USING(evidence_id) WHERE partitions.id=?""",
+                """SELECT evidence.* FROM evidence JOIN partitions USING(evidence_id)
+                WHERE partitions.id=?""",
                 (partition_id,),
             ).fetchone()
-            mapping = segments.load_manifest(conn, source[3]) if source else []
-        if source is None:
-            raise ValueError("Unknown partition")
-        host = Path(source[0])
-        if (
-            not host.is_file()
-            or host.name != Path(source[1]).name
-            or host.stat().st_size != source[2]
-        ):
-            raise FileNotFoundError(f"Source unavailable or changed: {host}")
-        return segments.mount_args(host, mapping)
+            if source is None:
+                raise ValueError("Unknown partition")
+            eid = source["evidence_id"]
+            status, mounts = media.inspect(
+                conn, source, segments.load_manifest(conn, eid), media.last_check(conn, eid)
+            )
+            if status != "available":
+                raise ValueError(f"{eid} requires the original media and a successful file check. "
+                                 "Saved results remain available.")
+            return mounts
 
     def run_list_dir(
         self,

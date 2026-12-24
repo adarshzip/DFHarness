@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useRef } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState, useRef } from "react";
 import {
   Clock3,
   Database,
@@ -36,7 +36,6 @@ import type {
 } from "./api/types";
 import { Review, Coverage } from "./components/Review";
 import { AgentPanel } from "./components/AgentPanel";
-import { Timeline } from "./components/Timeline";
 import { ArtifactTables } from "./components/ArtifactTables";
 import { AuditLog } from "./components/AuditLog";
 import { Files, type Target, type Note } from "./components/Files";
@@ -82,6 +81,8 @@ function getInitialQueryCase(): string | undefined {
   const val = params.get("case");
   return val && val.trim() ? val.trim() : undefined;
 }
+
+const Timeline = lazy(async () => ({ default: (await import("./components/Timeline")).Timeline }));
 
 export function App() {
   const [cases, setCases] = useState<CaseInfo[]>([]);
@@ -181,7 +182,7 @@ export function App() {
   const monitor = useIntake((name) => {
     void refreshCases(undefined, false);
     if (name === currentCase.current) void refreshActiveCase(name);
-  });
+  }, loadedCase === activeCaseName ? summary?.active_intake : undefined);
   const newCase = () => {
     if (monitor.ticket) {
       setShowIntakeModal(true);
@@ -506,14 +507,16 @@ function Desk({
             />
           </View>
           <View active={tab === "timeline"}>
-            <Timeline
-              key={summary.evidence.map((s) => s.evidence_id + s.status).join(",")}
-              caseName={caseName}
-              summary={summary}
-              open={setCitation}
-              focus={focus}
-              refresh={refresh}
-            />
+            <Suspense fallback={<p className="muted">Loading timeline…</p>}>
+              <Timeline
+                key={summary.evidence.map((s) => s.evidence_id + s.status).join(",")}
+                caseName={caseName}
+                summary={summary}
+                open={setCitation}
+                focus={focus}
+                refresh={refresh}
+              />
+            </Suspense>
           </View>
           <View active={tab === "artifacts"}>
             <ArtifactTables
@@ -526,6 +529,7 @@ function Desk({
           </View>
           <View active={tab === "findings"}>
             <FindingsBoard
+              coverage={summary.coverage}
               caseName={caseName}
               findings={findings}
               reviews={reviews}
@@ -536,7 +540,7 @@ function Desk({
             <AuditLog caseName={caseName} summary={summary} open={setCitation} />
           </View>
           <View active={tab === "coverage"}>
-            <Coverage report={summary.coverage} open={setCitation} />
+            <Coverage key={caseName} report={summary.coverage} open={setCitation} />
           </View>
         </main>
         {panels.pane("right", agent(setCitation))}

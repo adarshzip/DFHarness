@@ -186,3 +186,33 @@ def test_no_table_deep_scan_keeps_raw_fallback(tmp_path):
     assert part.start_sector == 0
     payload = runner.conn.execute("SELECT payload FROM audit_results").fetchone()[0]
     assert "Deep scan unavailable" in payload
+
+
+@pytest.mark.parametrize("fs,offset", [("FAT12",39),("FAT16",39),("FAT32",67),("NTFS",72),("exFAT",100)])
+def test_volume_serial(fs, offset):
+    from dfworker.volume import identity
+
+    block = fat()
+    if fs == "NTFS":
+        block[3:11] = b"NTFS    "
+        block[40:48] = (4096).to_bytes(8, "little")
+        block[76:80] = bytes.fromhex("78563412")
+    elif fs == "exFAT":
+        block[3:11] = b"EXFAT   "
+        block[108] = 9
+        block[72:80] = (4096).to_bytes(8, "little")
+    else:
+        if fs != "FAT32":
+            block[82:90] = bytes(8)
+            block[54:62] = fs.encode().ljust(8)
+        block[offset - 1] = 0x29
+        block[offset + 4 : offset + 15] = b"USB        "
+    block[offset : offset + 4] = bytes.fromhex("56341200")
+    item = identity(block, fs)
+    assert item["volume_serial"] == "00123456"
+    assert item["boot_label"] == ("USB" if fs.startswith("FAT") else None)
+    if fs == "NTFS":
+        assert item["boot_serial"] == "1234567800123456"
+    assert identity(block[:510], fs) is None
+    block[offset : offset + 4] = bytes(4)
+    assert identity(block, fs) is None

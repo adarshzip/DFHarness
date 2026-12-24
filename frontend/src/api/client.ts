@@ -167,10 +167,11 @@ export async function updateFindingStatus(
   findingId: number,
   status: FindingStatus,
   note = "",
+  replay_ids: number[] = [],
 ): Promise<Finding> {
   return requestJson<Finding>(`/cases/${encodeURIComponent(caseName)}/findings/${findingId}`, {
     method: "PATCH",
-    body: JSON.stringify({ status, note }),
+    body: JSON.stringify({ status, note, replay_ids }),
   });
 }
 

@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 
 from pydantic import BaseModel, Field
 
+from app.task_events import event_sql, timeline_detail
+
 # Only these fixed identifiers enter SQL. Each timestamp is its own observation.
 SOURCES = {
     "filesystem_entries": (
@@ -124,6 +126,9 @@ SOURCES = {
 }
 
 
+MAX_OFFSET = 1_000_000
+
+
 class TimelineQuery(BaseModel):
     start_utc: str = Field("", max_length=40)
     end_utc: str = Field("", max_length=40)
@@ -132,7 +137,7 @@ class TimelineQuery(BaseModel):
     source: str = Field("", max_length=64)
     search: str = Field("", max_length=512)
     newest: bool = False
-    offset: int = Field(0, ge=0, le=1000000)
+    offset: int = Field(0, ge=0, le=MAX_OFFSET)
     limit: int = Field(50, ge=1, le=100)
 
 
@@ -156,52 +161,7 @@ def run(db, q: TimelineQuery):
         raise ValueError("Start is after the end of the timeline.")
     if q.source and q.source not in SOURCES:
         raise ValueError("Unknown timeline source")
-    db.execute("SET TimeZone='UTC'")
-    catalog = {}
-    for (
-        table,
-        col,
-    ) in db.execute("""SELECT table_name, column_name FROM information_schema.columns
-        WHERE table_schema='main'""").fetchall():
-        catalog.setdefault(table, set()).add(col.lower())
-    branches, skipped, included = [], [], []
-    for table, (times, titles, refs) in SOURCES.items():
-        if table not in catalog or (q.source and table != q.source):
-            continue
-        cols = catalog[table]
-        fields = [f for f in times if f.lower() in cols]
-        if not fields or not {"evidence_id", "partition_id"} <= cols:
-            skipped.append(table)
-            continue
-        included.append(table)
-
-        def text(key):
-            return (
-                f'CAST("{key}" AS VARCHAR)' if key.lower() in cols else "NULL::VARCHAR"
-            )
-
-        def join(keys, labeled=False):
-            items = [
-                (f"'{k}=' || " if labeled else "") + text(k)
-                for k in keys
-                if k.lower() in cols
-            ]
-            return "concat_ws(' · ', " + ", ".join(items) + ")" if items else "''"
-
-        inode, mode = (
-            (text("inode"), text("mode"))
-            if table == "filesystem_entries"
-            else ("NULL::VARCHAR", "NULL::VARCHAR")
-        )
-        for field in fields:
-            branches.append(f"""
-                SELECT TRY_CAST("{field}" AS TIMESTAMPTZ) AS instant,
-                    evidence_id, partition_id, '{table}' AS source, '{field}' AS field,
-                    '{times[field]}' AS event, {join(titles)} AS detail,
-                    {join(refs, True)} AS reference, {inode} AS inode, {mode} AS mode,
-                    {text(field)} AS original
-                FROM "{table}" WHERE "{field}" IS NOT NULL""")
-
+    branches, skipped, included, _ = _branches(db, q.source)
     result = dict(events=[], truncated=False, included=included, skipped=skipped)
     if not branches:
         return result
@@ -237,3 +197,123 @@ def run(db, q: TimelineQuery):
     result["events"] = [dict(zip(names, row)) for row in rows[: q.limit]]
     result["truncated"] = len(rows) > q.limit
     return result
+
+
+def _branches(db, source, lookup_field=None):
+    db.execute("SET TimeZone='UTC'")
+    catalog = {}
+    for (
+        table,
+        col,
+    ) in db.execute("""SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema='main'""").fetchall():
+        catalog.setdefault(table, set()).add(col.lower())
+    branches, skipped, included, keys = [], [], [], []
+    for table, (times, titles, refs) in SOURCES.items():
+        if table not in catalog or (source and table != source):
+            continue
+        cols = catalog[table]
+        fields = [f for f in times if f.lower() in cols]
+        if not fields or not {"evidence_id", "partition_id"} <= cols:
+            skipped.append(table)
+            continue
+        included.append(table)
+
+        def text(key):
+            return (
+                f'CAST("{key}" AS VARCHAR)' if key.lower() in cols else "NULL::VARCHAR"
+            )
+
+        def join(keys, labeled=False):
+            items = [
+                (f"'{k}=' || " if labeled else "") + text(k)
+                for k in keys
+                if k.lower() in cols
+            ]
+            return "concat_ws(' · ', " + ", ".join(items) + ")" if items else "''"
+
+        inode, mode = (
+            (text("inode"), text("mode"))
+            if table == "filesystem_entries"
+            else ("NULL::VARCHAR", "NULL::VARCHAR")
+        )
+        for field in fields:
+            extra = ""
+            if lookup_field is not None:
+                if field != lookup_field:
+                    continue
+                # Only fixed identifiers. Keep source fields separate, even when
+                # the timeline display joined several values into one string.
+                names = [
+                    "evidence_id",
+                    "partition_id",
+                    field,
+                    *refs,
+                    *titles,
+                    "SourceFile",
+                    "download_id",
+                    "record_id",
+                    "source_inode",
+                ]
+                keys = [k for k in dict.fromkeys(names) if k.lower() in cols]
+                extra = "".join(
+                    f", left({text(k)}, 2049) AS src{i}" for i, k in enumerate(keys)
+                )
+            detail = join(titles)
+            event = f"'{times[field]}'"
+            if table == "evtx_records" and {"channel", "eventid"} <= cols:
+                event = event_sql(event)
+                if "payload" in cols:
+                    detail = timeline_detail(detail)
+            branches.append(f"""
+                SELECT TRY_CAST("{field}" AS TIMESTAMPTZ) AS instant,
+                    evidence_id, partition_id, '{table}' AS source, '{field}' AS field,
+                    {event} AS event, {detail} AS detail,
+                    {join(refs, True)} AS reference, {inode} AS inode, {mode} AS mode,
+                    {text(field)} AS original{extra}
+                FROM "{table}" WHERE "{field}" IS NOT NULL""")
+
+    return branches, skipped, included, keys
+
+
+EVENT_FIELDS = (
+    "evidence_id",
+    "partition_id",
+    "source",
+    "field",
+    "original",
+    "time_utc",
+    "event",
+    "reference",
+    "detail",
+    "inode",
+    "mode",
+)
+
+
+def lookup(db, event):
+    """Match the complete saved projection. Row order is never an identifier."""
+    table = event["source"]
+    if table not in SOURCES or event["field"] not in SOURCES[table][0]:
+        raise ValueError("Unknown timeline source or timestamp field")
+    branches, _, _, keys = _branches(db, table, event["field"])
+    if not branches:
+        raise ValueError("Timeline source or timestamp field no longer indexed")
+    visible = [k for k in EVENT_FIELDS if k != "time_utc"]
+    where = " AND ".join(f'"{k}" IS NOT DISTINCT FROM ?' for k in visible)
+    columns = ", ".join(f"src{i}" for i in range(len(keys)))
+    rows = db.execute(
+        f"""SELECT {columns} FROM ({branches[0]}) AS candidates
+            WHERE {where} AND strftime(instant,'%Y-%m-%dT%H:%M:%S.%fZ') = ?
+            ORDER BY ALL LIMIT 3""",
+        [*[event[k] for k in visible], event["time_utc"]],
+    ).fetchall()
+    db.tables.add(table)
+    return dict(
+        source=table,
+        field=event["field"],
+        columns=keys,
+        rows=[[v[:2048] if v is not None else None for v in row] for row in rows[:2]],
+        truncated=len(rows) > 2,
+        shortened=any(v and len(v) > 2048 for row in rows[:2] for v in row),
+    )

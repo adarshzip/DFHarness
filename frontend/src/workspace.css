@@ -1204,6 +1204,20 @@ details[open] > summary:not(.disclosure > summary)::before {
 .coverage-list td:nth-child(2) {
   font-variant-numeric: tabular-nums;
 }
+.coverage-list.import-list {
+  overflow-wrap: anywhere;
+}
+.coverage-list.import-list :is(td, th):first-child {
+  width: 32%;
+}
+.coverage-list.import-list :is(td, th):nth-child(2) {
+  width: 15%;
+}
+.import-list .audit-chip {
+  max-width: 100%;
+  white-space: normal;
+  margin: 2px 0;
+}
 dialog.review-backdrop {
   background: none;
   max-width: none;
@@ -1834,6 +1848,22 @@ i.disk-fill {
   width: 100%;
   min-width: 0;
 }
+.volume-links {
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.volume-links > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.volume-links > div {
+  border-top: 1px solid var(--border);
+  padding: 8px 0;
+}
+.volume-links p {
+  margin: 5px 0;
+}
 .cmp-coverage,
 .cmp-header {
   display: flex;
@@ -1900,4 +1930,96 @@ i.disk-fill {
     padding: 5px;
     font-size: 12px;
   }
+}
+
+.citation-checks {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.citation-checks section {
+  margin-top: 12px;
+  border-left: 2px solid var(--border);
+  padding-left: 12px;
+}
+.citation-checks details,
+.check-pages {
+  margin-top: 8px;
+}
+.check-pages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 12px;
+}
+.check-record {
+  border-top: 1px solid var(--border);
+  margin-top: 6px;
+  padding-top: 6px;
+}
+.check-record dl {
+  display: block;
+  margin: 4px 0;
+  font-size: 12px;
+}
+.check-record dl > div {
+  display: grid;
+  grid-template-columns: minmax(100px, 32%) minmax(0, 1fr);
+  gap: 8px;
+  padding: 2px 0;
+}
+.check-record dd {
+  margin: 0;
+}
+
+.check-record .different-value {
+  border-left: 3px solid currentColor;
+  padding-left: 5px;
+  background: var(--selected);
+}
+.check-preview {
+  container-type: inline-size;
+}
+@container (max-width: 250px) {
+  .check-record dl > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+}
+
+.record-picker .select {
+  max-width: 100%;
+  min-width: 0;
+}
+.record-action {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.check-record .record-action {
+  margin: 4px 0;
+}
+
+.review-links {
+  margin-top: 8px;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.saved-comparison {
+  flex: 1 0 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.saved-comparison .recorded-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 8px 0;
+}
+.recorded-filters > div {
+  display: flex;
+  gap: 6px;
+}
+.saved-comparison p.warn {
+  color: var(--amber);
 }

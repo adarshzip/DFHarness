@@ -20,6 +20,9 @@ from dfworker.application_intake import index_applications
 from dfworker.applications import parse_browser_history_db as parse_browser_history_db
 from dfworker.audit import AuditedRunner, sha256_file, utc_now_iso
 from dfworker.db import ingest_csv_to_duckdb, init_case_db, list_duckdb_tables
+from dfworker.volume import record_volume
+from dfworker.storage import FULL_MESSAGE, check_space, storage_failure
+from dfworker.tasks import index_tasks
 from dfworker.tools import (
     FlsEntry,
     PartitionInfo,
@@ -244,6 +247,61 @@ def setupapi_usb_sections(source: Path, output: Path) -> None:
                 section = start = ""
 
 
+def index_windows_csv(runner, partition_id, db, table, files, parser=None):
+    runner.check_cancelled()
+    started = time.monotonic()
+    info = {
+        "partition": partition_id,
+        "table": table,
+        "files": [str(f) for f in files],
+    }
+    if parser is not None:
+        info.update(parser_audit_id=parser.audit_id, parser_exit=parser.exit_code)
+    try:
+        if not files and table in {
+            "mft_entries",
+            "usn_journal",
+            "evtx_records",
+            "registry_entries",
+        }:
+            raise csv.Error("Parser produced no CSV")
+        rows = ingest_csv_to_duckdb(
+            db,
+            table,
+            files,
+            append=True,
+            import_info=info,
+            evidence_id=runner.evidence_id,
+            partition_id=partition_id,
+        )
+        info["rows"] = rows
+        message = f"{rows} rows indexed" if files else "No CSV output"
+    except (
+        duckdb.InvalidInputException,
+        duckdb.ConversionException,
+        duckdb.BinderException,
+        duckdb.ParserException,
+        csv.Error,
+        UnicodeError,
+    ) as exc:
+        # Preserve raw CSVs for review. Never discard individual malformed records.
+        message = (
+            f"CSV import failed ({type(exc).__name__})"
+            if files
+            else "Parser produced no CSV"
+        )
+        info["error"] = message
+    runner.record_custom(
+        "index_csv",
+        f"index_csv p{partition_id} {table}",
+        info,
+        int("error" in info),
+        message.encode(),
+        int((time.monotonic() - started) * 1000),
+    )
+    _log_progress(f"Partition p{partition_id}: {table} · {message}")
+
+
 def _process_ntfs_partition(
     conn: sqlite3.Connection,
     runner: AuditedRunner,
@@ -254,55 +312,6 @@ def _process_ntfs_partition(
     case_dir: Path,
     duckdb_path: Path,
 ) -> None:
-    def ingest(db, table, files, append):
-        runner.check_cancelled()
-        started = time.monotonic()
-        info = {
-            "partition": partition_id,
-            "table": table,
-            "files": [str(f) for f in files],
-        }
-        try:
-            if not files and table in {
-                "mft_entries",
-                "usn_journal",
-                "evtx_records",
-                "registry_entries",
-            }:
-                raise csv.Error("Parser produced no CSV")
-            rows = ingest_csv_to_duckdb(
-                db,
-                table,
-                files,
-                append=append,
-                evidence_id=runner.evidence_id,
-                partition_id=partition_id,
-            )
-            info["rows"] = rows
-            message = f"{rows} rows indexed"
-        except (
-            duckdb.InvalidInputException,
-            duckdb.ConversionException,
-            csv.Error,
-            UnicodeError,
-        ) as exc:
-            # Preserve raw CSVs for review. Never discard individual malformed records.
-            message = (
-                f"CSV import failed ({type(exc).__name__})"
-                if files
-                else "Parser produced no CSV"
-            )
-            info["error"] = message
-        runner.record_custom(
-            "index_csv",
-            f"index_csv p{partition_id} {table}",
-            info,
-            int("error" in info),
-            message.encode(),
-            int((time.monotonic() - started) * 1000),
-        )
-        _log_progress(f"Partition p{partition_id}: {table} · {message}")
-
     part_extract_dir = case_dir / "extracted" / f"p{partition_id}"
     parsed_dir = case_dir / "parsed" / f"p{partition_id}"
     start_sector = part.start_sector
@@ -317,8 +326,8 @@ def _process_ntfs_partition(
     if _extract_and_record(
         conn, runner, case_id, partition_id, image_path, start_sector, mft_inode, "/$MFT", mft_dest
     ):
-        _, csvs = run_mftecmd(runner, mft_dest, parsed_dir / "mft")
-        ingest(duckdb_path, "mft_entries", csvs, append=True)
+        parser, csvs = run_mftecmd(runner, mft_dest, parsed_dir / "mft")
+        index_windows_csv(runner, partition_id, duckdb_path, "mft_entries", csvs, parser)
 
     # 2. Extract and parse $Extend/$UsnJrnl:$J if present
     _, extend_entries = _resolve_dir_inode(runner, image_path, start_sector, ["$Extend"])
@@ -337,8 +346,8 @@ def _process_ntfs_partition(
             "/$Extend/$UsnJrnl:$J",
             usn_dest,
         ):
-            _, csvs = run_mftecmd(runner, usn_dest, parsed_dir / "usn")
-            ingest(duckdb_path, "usn_journal", csvs, append=True)
+            parser, csvs = run_mftecmd(runner, usn_dest, parsed_dir / "usn")
+            index_windows_csv(runner, partition_id, duckdb_path, "usn_journal", csvs, parser)
 
     # 3. Extract system Registry hives
     hive_dir = part_extract_dir / "registry"
@@ -476,28 +485,28 @@ def _process_ntfs_partition(
 
     if hive_dir.exists() and any(hive_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Registry hives with RECmd...")
-        _, csvs = run_recmd(runner, hive_dir, parsed_dir / "registry")
-        ingest(duckdb_path, "registry_entries", csvs, append=True)
+        parser, csvs = run_recmd(runner, hive_dir, parsed_dir / "registry")
+        index_windows_csv(runner, partition_id, duckdb_path, "registry_entries", csvs, parser)
 
         system_hive = hive_dir / "system_SYSTEM"
         if system_hive.is_file():
             _log_progress(f"Partition p{partition_id}: parsing ShimCache with AppCompatCacheParser...")
-            _, shim_csvs = run_appcompatcache_parser(runner, system_hive, parsed_dir / "shimcache")
-            ingest(duckdb_path, "shimcache_entries", shim_csvs, append=True)
+            parser, shim_csvs = run_appcompatcache_parser(runner, system_hive, parsed_dir / "shimcache")
+            index_windows_csv(runner, partition_id, duckdb_path, "shimcache_entries", shim_csvs, parser)
 
         _log_progress(f"Partition p{partition_id}: parsing ShellBags with SBECmd...")
-        _, sbe_csvs = run_sbecmd(runner, hive_dir, parsed_dir / "shellbags")
-        ingest(duckdb_path, "shellbag_entries", sbe_csvs, append=True)
+        parser, sbe_csvs = run_sbecmd(runner, hive_dir, parsed_dir / "shellbags")
+        index_windows_csv(runner, partition_id, duckdb_path, "shellbag_entries", sbe_csvs, parser)
 
     if lnk_dir.exists() and any(lnk_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing LNK files with LECmd...")
-        _, csvs = run_lecmd(runner, lnk_dir, parsed_dir / "lnk")
-        ingest(duckdb_path, "lnk_entries", csvs, append=True)
+        parser, csvs = run_lecmd(runner, lnk_dir, parsed_dir / "lnk")
+        index_windows_csv(runner, partition_id, duckdb_path, "lnk_entries", csvs, parser)
 
     if jumplist_dir.exists() and any(jumplist_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Jump Lists with JLECmd...")
-        _, jl_csvs = run_jlecmd(runner, jumplist_dir, parsed_dir / "jumplists")
-        ingest(duckdb_path, "jumplist_entries", jl_csvs, append=True)
+        parser, jl_csvs = run_jlecmd(runner, jumplist_dir, parsed_dir / "jumplists")
+        index_windows_csv(runner, partition_id, duckdb_path, "jumplist_entries", jl_csvs, parser)
 
     # 5. Extract Amcache.hve
     _, appcompat_dir = _resolve_dir_inode(
@@ -517,8 +526,8 @@ def _process_ntfs_partition(
             "/Windows/AppCompat/Programs/Amcache.hve",
             amcache_dest,
         ):
-            _, csvs = run_amcache_parser(runner, amcache_dest, parsed_dir / "amcache")
-            ingest(duckdb_path, "amcache_entries", csvs, append=True)
+            parser, csvs = run_amcache_parser(runner, amcache_dest, parsed_dir / "amcache")
+            index_windows_csv(runner, partition_id, duckdb_path, "amcache_entries", csvs, parser)
 
     # 6. Extract Windows Event Logs (.evtx)
     evtx_dir = part_extract_dir / "evtx"
@@ -542,8 +551,8 @@ def _process_ntfs_partition(
             )
     if evtx_dir.exists() and any(evtx_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Event Logs with EvtxECmd...")
-        _, csvs = run_evtxecmd(runner, evtx_dir, parsed_dir / "evtx")
-        ingest(duckdb_path, "evtx_records", csvs, append=True)
+        parser, csvs = run_evtxecmd(runner, evtx_dir, parsed_dir / "evtx")
+        index_windows_csv(runner, partition_id, duckdb_path, "evtx_records", csvs, parser)
 
     _, inf = _resolve_dir_inode(runner, image_path, start_sector, ["Windows", "INF"])
     sections = []
@@ -561,7 +570,7 @@ def _process_ntfs_partition(
             setupapi_usb_sections(source, output)
             sections.append(output)
     if sections:
-        ingest(duckdb_path, "setupapi_usb_sections", sections, append=True)
+        index_windows_csv(runner, partition_id, duckdb_path, "setupapi_usb_sections", sections)
 
     # 7. Extract Prefetch (.pf)
     pf_dir = part_extract_dir / "prefetch"
@@ -585,11 +594,11 @@ def _process_ntfs_partition(
             )
     if pf_dir.exists() and any(pf_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Prefetch files with PECmd...")
-        _, csvs = run_pecmd(runner, pf_dir, parsed_dir / "prefetch")
+        parser, csvs = run_pecmd(runner, pf_dir, parsed_dir / "prefetch")
         main_csvs = [p for p in csvs if "timeline" not in p.name.lower()]
         timeline_csvs = [p for p in csvs if "timeline" in p.name.lower()]
-        ingest(duckdb_path, "prefetch_entries", main_csvs, append=True)
-        ingest(duckdb_path, "prefetch_timeline", timeline_csvs, append=True)
+        index_windows_csv(runner, partition_id, duckdb_path, "prefetch_entries", main_csvs, parser)
+        index_windows_csv(runner, partition_id, duckdb_path, "prefetch_timeline", timeline_csvs, parser)
 
     # 8. Extract Recycle Bin $I* metadata files
     rb_dir = part_extract_dir / "recycle_bin"
@@ -613,8 +622,8 @@ def _process_ntfs_partition(
                 )
     if rb_dir.exists() and any(rb_dir.iterdir()):
         _log_progress(f"Partition p{partition_id}: parsing Recycle Bin with RBCmd...")
-        _, rb_csvs = run_rbcmd(runner, rb_dir, parsed_dir / "recycle_bin")
-        ingest(duckdb_path, "recycle_bin_entries", rb_csvs, append=True)
+        parser, rb_csvs = run_rbcmd(runner, rb_dir, parsed_dir / "recycle_bin")
+        index_windows_csv(runner, partition_id, duckdb_path, "recycle_bin_entries", rb_csvs, parser)
 
 def _profile(runner, image_path, part):
     if part.fs_type not in SUPPORTED_FS:
@@ -657,21 +666,32 @@ def _index_partition(conn, runner, case_id, part, image_path, case_dir):
     _log_progress(f"{eid} p{pid} ({part.fs_type}) · {profile} · {detail}")
     complete = profile != "unsupported"
     if complete:
+        record_volume(runner, image_path, part, pid)
         folder = case_dir / "parsed" / f"p{pid}"
         body = folder / "bodyfile.txt"
         csv_path = folder / "filesystem_entries.csv"
         db = case_dir / "artifacts.duckdb"
         result = list_bodyfile(runner, image_path, part.start_sector, body)
+        info = dict(
+            partition=pid,
+            table="filesystem_entries",
+            parser_audit_id=result.audit_id,
+            parser_exit=result.exit_code,
+            files=[str(csv_path)],
+        )
         if result.exit_code or not body.is_file():
+            info["error"] = "Filesystem listing failed"
             detail += f". Filesystem listing failed (audit #{result.audit_id})"
             complete = False
         else:
             expected = bodyfile_to_csv(body, csv_path, pid)
+            check_space(case_dir)
             count = ingest_csv_to_duckdb(
                 db,
                 "filesystem_entries",
                 [csv_path],
                 append=True,
+                import_info=info,
                 evidence_id=eid,
                 partition_id=pid,
                 types_override={
@@ -686,10 +706,20 @@ def _index_partition(conn, runner, case_id, part, image_path, case_dir):
                     },
                 },
             )
+            info["rows"] = count
             detail += f". {count} filesystem records indexed"
             if not count or count != expected:
                 complete = False
                 detail += ". Empty or incomplete listing"
+                info["error"] = "Empty or incomplete listing"
+        runner.record_custom(
+            "index_csv",
+            f"index_csv p{pid} filesystem_entries",
+            info,
+            int("error" in info),
+            detail.encode(),
+            0,
+        )
     conn.execute(
         "UPDATE partitions SET profile=?, diagnostic=? WHERE id=?",
         (profile, detail, pid),
@@ -710,6 +740,11 @@ def _index_partition(conn, runner, case_id, part, image_path, case_dir):
                 dest,
             )
 
+        if profile == "windows" and not index_tasks(runner, db, pid, case_dir, extract):
+            complete = False
+            detail += ". Task definition coverage incomplete"
+            conn.execute("UPDATE partitions SET diagnostic=? WHERE id=?", (detail,pid))
+            conn.commit()
         if not index_applications(
             runner,
             db,
@@ -750,6 +785,8 @@ def run_intake(
     sqlite_path = case_dir / "case.sqlite"
     if add and not sqlite_path.exists():
         raise ValueError("Case does not exist")
+    case_dir.mkdir(parents=True, exist_ok=True)
+    check_space(case_dir)
     with closing(init_case_db(sqlite_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         case = conn.execute("SELECT * FROM cases").fetchone()
@@ -783,6 +820,7 @@ def run_intake(
         eid = "E%03d" % (
             1 + conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
         )
+        initial = image_path.stat()
         fmt = image_path.suffix[1:].upper() or "unknown"
         conn.execute(
             """INSERT INTO evidence
@@ -798,9 +836,29 @@ def run_intake(
                 fmt,
                 str(image_path),
                 "",
-                image_path.stat().st_size,
+                initial.st_size,
                 now,
             ),
+        )
+
+        def check_original():
+            current = image_path.stat()
+            if not os.path.samestat(initial, current) or (
+                initial.st_mtime_ns, initial.st_size, initial.st_ctime_ns
+            ) != (current.st_mtime_ns, current.st_size, current.st_ctime_ns):
+                raise ValueError("Image changed during intake")
+
+        conn.execute("""CREATE TABLE IF NOT EXISTS source_metadata (
+            evidence_id TEXT PRIMARY KEY, mtime_ns TEXT NOT NULL)""")
+        if "ctime_ns" not in {r["name"] for r in conn.execute("PRAGMA table_info(source_metadata)")}:
+            conn.execute("ALTER TABLE source_metadata ADD COLUMN ctime_ns TEXT")
+        # Docker may expose a different change time than the host filesystem.
+        ctime = os.environ.get("DFHARNESS_HOST_CTIME_NS")
+        if not ctime and host_path == str(image_path.resolve()):
+            ctime = str(initial.st_ctime_ns)
+        conn.execute(
+            "INSERT INTO source_metadata(evidence_id,mtime_ns,ctime_ns) VALUES (?,?,?)",
+            (eid, str(initial.st_mtime_ns), ctime),
         )
         job = os.environ.get("DFHARNESS_INTAKE_JOB")
         if job:
@@ -808,7 +866,9 @@ def run_intake(
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS intake_jobs (job_id TEXT PRIMARY KEY, evidence_id TEXT UNIQUE)"
             )
-            conn.execute("INSERT INTO intake_jobs VALUES (?,?)", (job, eid))
+            if "failure" not in {r["name"] for r in conn.execute("PRAGMA table_info(intake_jobs)")}:
+                conn.execute("ALTER TABLE intake_jobs ADD COLUMN failure TEXT")
+            conn.execute("INSERT INTO intake_jobs(job_id,evidence_id) VALUES (?,?)", (job, eid))
             # Persist segment provenance before processing, even if the API restarts.
             manifest = case_dir / f".segments-{job}"
             if manifest.exists():
@@ -824,13 +884,16 @@ def run_intake(
                 )
         conn.commit()
         runner = AuditedRunner(conn, case_id, evidence_id=eid)
+        runner.intake_dir = case_dir
         if job:
             runner.cancel_file = case_dir / f".stop-{job}"
         status, diagnostic = "failed", ""
+        failure = None
         try:
             runner.check_cancelled()
             _log_progress(f"{eid} Computing SHA-256 of {image_path.name}...")
             digest = sha256_file(image_path)
+            check_original()
             conn.execute(
                 "UPDATE evidence SET image_sha256=? WHERE evidence_id=?", (digest, eid)
             )
@@ -841,6 +904,8 @@ def run_intake(
                 for p in parts
             ]
             runner.check_cancelled()
+            check_space(case_dir)
+            check_original()
             errors = conn.execute(
                 """SELECT COUNT(*) FROM audit_log WHERE evidence_id=? AND exit_code!=0
                 AND tool_name!='mmls'""",
@@ -858,20 +923,31 @@ def run_intake(
             elif not all(indexed):
                 diagnostic = "One or more volumes were not fully indexed"
         except Exception as exc:
-            diagnostic = str(exc)
+            conn.rollback()
+            diagnostic = str(exc) or type(exc).__name__
+            if storage_failure(exc) and FULL_MESSAGE not in diagnostic:
+                diagnostic = f"{FULL_MESSAGE} {diagnostic}"
+            _log_progress(f"{eid} {diagnostic}")
+            failure = diagnostic
             # Once indexing has begun, retain the partial source and prevent
             # accidental double-counting through a second import of this path.
             if conn.execute("SELECT 1 FROM partitions WHERE evidence_id=?", (eid,)).fetchone():
                 status = "partial"
             raise
         finally:
-            conn.execute(
-                "UPDATE evidence SET status=?, diagnostic=? WHERE evidence_id=?",
-                (status, diagnostic, eid),
-            )
-            conn.execute("""UPDATE cases SET status=CASE WHEN EXISTS
-                (SELECT 1 FROM evidence WHERE status!='ready') THEN 'partial' ELSE 'ready' END""")
-            conn.commit()
+            # Persist all three states together. If SQLite itself is full, leave
+            # registration intact for reconciliation once space is available.
+            with conn:
+                if job and failure:
+                    conn.execute(
+                        "UPDATE intake_jobs SET failure=? WHERE job_id=?", (failure, job)
+                    )
+                conn.execute(
+                    "UPDATE evidence SET status=?, diagnostic=? WHERE evidence_id=?",
+                    (status, diagnostic, eid),
+                )
+                conn.execute("""UPDATE cases SET status=CASE WHEN EXISTS
+                    (SELECT 1 FROM evidence WHERE status!='ready') THEN 'partial' ELSE 'ready' END""")
         _log_progress(f"{eid} {status}. {diagnostic}")
         return dict(
             case_name=case_name,

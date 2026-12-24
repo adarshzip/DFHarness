@@ -4,8 +4,95 @@ import type { Citation, Finding, CaseSummary } from "../api/types";
 
 import { ArrowLeft, Bookmark } from "lucide-react";
 import { FindingReview, type useFindingReviews } from "./FindingsBoard";
+import { RecordSummary, TimelinePicker } from "./TimelineRecord";
 import { ResultValue } from "./ResultValue";
 import { CopyValue, timestamp } from "./Workspace";
+
+type PartitionCoverage = CaseSummary["coverage"]["partitions"][number];
+
+const outcome = {
+  indexed: "Indexed",
+  empty: "Empty output",
+  partial: "Partial",
+  no_output: "No usable output",
+  parser_failed: "Parser failed",
+  import_failed: "Import failed",
+  unknown: "Unknown",
+};
+
+function Imports({ part, open }: { part: PartitionCoverage; open: (id: number) => void }) {
+  return (
+    <>
+      {part.profile !== "windows" && (
+        <p className="muted">
+          {part.profile === "storage"
+            ? "Windows parsers skipped on this storage volume."
+            : "Unsupported volume."}
+        </p>
+      )}
+      {!!part.unrecorded_triage_inputs?.length && (
+        <p className="intake-exits">
+          No intake record for {part.unrecorded_triage_inputs.join(", ")}.
+        </p>
+      )}
+      {Object.entries(part.application_issues).map(([reason, issue]) => (
+        <div className="actions intake-exits" key={reason}>
+          {issue.count} application {issue.count === 1 ? "store" : "stores"} ·{" "}
+          {reason.replaceAll("_", " ")}
+          <button className="audit-chip" onClick={() => open(issue.audit_id)}>
+            First audit #{issue.audit_id}
+          </button>
+        </div>
+      ))}
+      {!part.imports.length ? (
+        <p className="muted">No partition import records available.</p>
+      ) : (
+        <table className="coverage-list import-list">
+          <thead>
+            <tr>
+              <th>Artifact table</th>
+              <th>Rows</th>
+              <th>Import outcome</th>
+              <th>Audit</th>
+            </tr>
+          </thead>
+          <tbody>
+            {part.imports.map((item) => (
+              <tr key={item.audit_id}>
+                <td className="mono">{item.table}</td>
+                <td>{item.rows?.toLocaleString() ?? "—"}</td>
+                <td>
+                  <span
+                    className={["empty", "indexed"].includes(item.status) ? "" : "intake-exits"}
+                  >
+                    {outcome[item.status]}
+                  </span>
+                  {item.parser_exit != null && <div>Parser exit {item.parser_exit}</div>}
+                  {!!item.omitted && <div>{item.omitted} omitted</div>}
+                  {!!item.rejected && <div>{item.rejected} rejected</div>}
+                  {item.missing_fields && <div>Missing from one or more inputs · {item.missing_fields.join(", ")}</div>}
+                </td>
+                <td>
+                  {item.parser_audit_id && (
+                    <button className="audit-chip" onClick={() => open(item.parser_audit_id!)}>
+                      Parser #{item.parser_audit_id}
+                    </button>
+                  )}
+                  <button className="audit-chip" onClick={() => open(item.audit_id)}>
+                    Import #{item.audit_id}
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <p className="muted">
+        Rows reflect intake. Unlisted tables have no recorded import for this partition.
+      </p>
+    </>
+  );
+}
 
 export function Coverage({
   report,
@@ -15,7 +102,9 @@ export function Coverage({
   open: (id: number) => void;
 }) {
   const [filter, setFilter] = useState("all");
-  const { sources, intake_errors } = report;
+  const { sources, intake_errors, partitions } = report;
+  const [scope, setScope] = useState("");
+  const part = partitions.find((p) => String(p.partition_id) === scope);
   const indexed = sources.filter((s) => s.rows !== null);
   const missing = sources.filter((s) => s.rows === null);
   const pending = indexed.filter((s) => !s.last_query);
@@ -31,71 +120,89 @@ export function Coverage({
     <section className="review-page">
       <div className="review-heading">
         <h2>Artifact coverage</h2>
-        <span className="muted">Entire case</span>
-      </div>
-      <div className="review-heading">
-        <strong>
-          {indexed.length} of {sources.length} tables indexed
-        </strong>
         <select
-          aria-label="Coverage filter"
           className="select"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
+          aria-label="Coverage scope"
+          value={part ? scope : ""}
+          onChange={(e) => setScope(e.target.value)}
         >
-          <option value="all">All tables</option>
-          <option value="indexed">Indexed · {indexed.length}</option>
-          <option value="pending">Indexed without a tracked query · {pending.length}</option>
-          <option value="missing">Not indexed · {missing.length}</option>
+          <option value="">Entire case</option>
+          {partitions.map((p) => (
+            <option key={p.partition_id} value={p.partition_id}>
+              {p.evidence_id} · p{p.partition_id} · {p.profile}
+            </option>
+          ))}
         </select>
       </div>
-      {intake_errors.length > 0 && (
-        <div className="actions intake-exits">
-          Nonzero intake exits{" "}
-          {intake_errors.map((id) => (
-            <button className="audit-chip" key={id} onClick={() => open(id)}>
-              #{id}
-            </button>
-          ))}
-        </div>
+      {part ? (
+        <Imports part={part} open={open} />
+      ) : (
+        <>
+          <div className="review-heading">
+            <strong>
+              {indexed.length} of {sources.length} tables indexed
+            </strong>
+            <select
+              aria-label="Coverage filter"
+              className="select"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            >
+              <option value="all">All tables</option>
+              <option value="indexed">Indexed · {indexed.length}</option>
+              <option value="pending">Indexed without a tracked query · {pending.length}</option>
+              <option value="missing">Not indexed · {missing.length}</option>
+            </select>
+          </div>
+          {intake_errors.length > 0 && (
+            <div className="actions intake-exits">
+              Nonzero intake exits{" "}
+              {intake_errors.map((id) => (
+                <button className="audit-chip" key={id} onClick={() => open(id)}>
+                  #{id}
+                </button>
+              ))}
+            </div>
+          )}
+          <p className="muted">
+            A tracked query may cover only a sample. An unavailable index cannot establish that
+            evidence is absent.
+          </p>
+          <table className="coverage-list">
+            <thead>
+              <tr>
+                <th>Table</th>
+                <th>Rows</th>
+                <th>Last tracked query</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((s) => (
+                <tr key={s.table}>
+                  <td className="mono">{s.table}</td>
+                  <td>
+                    {s.rows === null ? (
+                      <span className="muted">Not indexed</span>
+                    ) : (
+                      s.rows.toLocaleString()
+                    )}
+                  </td>
+                  <td>
+                    {s.last_query ? (
+                      <button className="audit-chip" onClick={() => open(s.last_query!)}>
+                        audit #{s.last_query}
+                      </button>
+                    ) : (
+                      <span className="muted">{s.rows === null ? "—" : "None recorded"}</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!rows.length && <p className="muted">No tables match this filter.</p>}
+        </>
       )}
-      <p className="muted">
-        A tracked query may cover only a sample. An unavailable index cannot establish that evidence
-        is absent.
-      </p>
-      <table className="coverage-list">
-        <thead>
-          <tr>
-            <th>Table</th>
-            <th>Rows</th>
-            <th>Last tracked query</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((s) => (
-            <tr key={s.table}>
-              <td className="mono">{s.table}</td>
-              <td>
-                {s.rows === null ? (
-                  <span className="muted">Not indexed</span>
-                ) : (
-                  s.rows.toLocaleString()
-                )}
-              </td>
-              <td>
-                {s.last_query ? (
-                  <button className="audit-chip" onClick={() => open(s.last_query!)}>
-                    audit #{s.last_query}
-                  </button>
-                ) : (
-                  <span className="muted">{s.rows === null ? "—" : "None recorded"}</span>
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {!rows.length && <p className="muted">No tables match this filter.</p>}
     </section>
   );
 }
@@ -368,6 +475,26 @@ export function Review({
                 onChange={(e) => setHighlight(e.target.value)}
               />
             )}
+            {entry.tool_name === "case_timeline" && citation.hash_matches === true && (
+              <TimelinePicker
+                audit={id}
+                caseName={caseName}
+                open={select}
+                refresh={refresh}
+                events={
+                  (
+                    citation.result as {
+                      events: React.ComponentProps<typeof TimelinePicker>["events"];
+                    }
+                  ).events
+                }
+              />
+            )}
+            {entry.tool_name === "timeline_record" && citation.hash_matches === true && (
+              <RecordSummary
+                result={citation.result as React.ComponentProps<typeof RecordSummary>["result"]}
+              />
+            )}
             <Result highlight={highlight} data={citation.result} focus={focus} />
             {citation.file_id && (
               <a
@@ -396,7 +523,24 @@ export function Review({
               </>
             )}
             {linked.map((f) => (
-              <FindingReview key={f.id} finding={f} current={id} reviews={reviews} open={select} />
+              <FindingReview
+                key={f.id}
+                finding={f}
+                current={id}
+                reviews={reviews}
+                open={select}
+                replay={
+                  comparison &&
+                  citation.hash_matches === true &&
+                  ["case_timeline", "query_artifacts"].includes(entry.tool_name)
+                    ? {
+                        original_id: id,
+                        replay_id: comparison.result.audit_id,
+                        matches: comparison.matches,
+                      }
+                    : undefined
+                }
+              />
             ))}
           </>
         )}

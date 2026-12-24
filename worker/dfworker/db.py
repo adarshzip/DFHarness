@@ -116,13 +116,15 @@ def init_case_db(sqlite_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _csv_row_count(csv_path: Path) -> int:
+def _csv_row_count(csv_path: Path, headers=None) -> int:
     """Count logical records independently of DuckDB's dialect inference."""
     if not csv_path.is_file():
         raise csv.Error(f"Missing parser output: {csv_path.name}")
     with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.reader(fh, strict=True)
         header = next(reader, None)
+        if headers is not None:
+            headers.append({name.lower() for name in header or []})
         if not header:
             return 0
         count = 0
@@ -152,12 +154,22 @@ def ingest_csv_to_duckdb(
     evidence_id: str | None = None,
     partition_id: int | None = None,
     types_override: dict[str, str] | None = None,
+    import_info: dict | None = None,
 ) -> int:
     """Load one or more CSV files into a DuckDB table and return total rows loaded."""
     safe_table = _validate_table_name(table_name)
     # Event payloads can exceed Python's default 128 KiB field limit.
     csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
-    counts = [(str(p), _csv_row_count(p)) for p in csv_files]
+    headers = []
+    counts = [(str(p), _csv_row_count(p, headers)) for p in csv_files]
+    if import_info is not None:
+        # Record the fields present in every input before DuckDB merges schemas.
+        common = set.intersection(*headers) if headers else set()
+        import_info["common_columns"] = sorted(common)
+        # Retain schema variation even if no other device exports this column.
+        if variable := set().union(*headers) - common:
+            import_info["variable_columns"] = sorted(variable)
+        import_info["missing_headers"] = sum(not h for h in headers)
     valid_files = [path for path, rows in counts if rows]
     expected = sum(rows for _, rows in counts)
     if not valid_files:
@@ -166,6 +178,11 @@ def ingest_csv_to_duckdb(
     # Amcache exports several schemas with overlapping field names (e.g.
     # IsActive is boolean in device containers and numeric elsewhere).
     types_clause = ", all_varchar=true" if safe_table == "amcache_entries" else ""
+    if safe_table in {"lnk_entries", "jumplist_entries"} and any(
+        "volumeserialnumber" in h for h in headers
+    ):
+        # A numeric-looking hex identifier can have significant leading zeroes.
+        types_override = {**(types_override or {}), "VolumeSerialNumber": "VARCHAR"}
     if types_override:
         pairs: list[str] = []
         for col, sql_type in types_override.items():
