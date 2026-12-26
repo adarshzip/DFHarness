@@ -1,21 +1,34 @@
+# Local settings and Finder metadata
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Cases, experiments and disk images
 cases/
+/lab/
 *.dd
 *.raw
 *.img
-*.E01
-*.e01
+*.[Ee][0-9][0-9]
 *.vmdk
 *.vhdx
+
+# Local databases and transaction logs
 *.sqlite
 *.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
 *.duckdb
 *.duckdb.wal
+
+# Python
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+
+# Frontend
 node_modules/
 frontend/dist/
-.env
-
-/lab/

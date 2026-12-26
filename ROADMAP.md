@@ -12,11 +12,13 @@ In a [fresh USB exercise](docs/receipt-trial.md) the agent used disk search but 
 
 In the [two-device transfer trial](docs/transfer-trial.md), the agent used all its tool rounds before reading any logs. None of six decisions met the evidence criteria. One offline file review now returns hashes and selected log text across both devices.
 
-**Next · Check the investigation under the same budget.** Vary the source devices and transfer direction. Include an interrupted operation and a case with a recorded removal. Score whether the agent examines both devices, identifies the decisive events and cites records another examiner can reproduce. Track examiner effort separately from model runtime.
+In the [card and kiosk trial](docs/transfer-trial.md#card-and-kiosk-trial), the agent read both logs and covered all six factual checks within the same seven-round limit. It also inferred too much from two different versions of a file. The agent batched individual calls, so the benefit of the new review tool remains unknown.
+
+**Next · Test what a file comparison can prove.** Give the investigator two cases with the same final files. In one, independent records show a copy followed by an edit. In the other, the history is incomplete. Check whether the answer cites the decisive record or leaves the transfer unresolved. Count the records an examiner must open to check each conclusion.
 
 ## Deferred work
 
-[Earlier Windows imports](RESOURCE_BASELINE.md#paired-windows-imports) ran 27–29% faster in the lab before we added [process supervision](docs/validation.md#shared-reader-and-fallback). Recheck speed and output equivalence before changing production. Keep automatic resume disabled until committed rows can be reconciled with missing import audits across parsers.
+[Earlier Windows imports](docs/performance.md#paired-windows-imports) ran 27–29% faster in the lab before we added [process supervision](docs/validation.md#shared-reader-and-fallback). Recheck speed and output equivalence before changing production. Keep automatic resume disabled until committed rows can be reconciled with missing import audits across parsers.
 
 ## What works today
 
@@ -31,4 +33,4 @@ In the [two-device transfer trial](docs/transfer-trial.md), the agent used all i
 
 ## Still unmeasured
 
-The [competition pilot](COMPETITION_SCOPE.md) needs human participants. We have no measured time saving for examiners and no general accuracy estimate for AI assistance. Keep the pilot separate from worker performance tests. Revisit team features and reporting once the trials identify where people lose time.
+The [competition pilot](docs/competition.md) needs human participants. We have no measured time saving for examiners and no general accuracy estimate for AI assistance. Keep the pilot separate from worker performance tests. Revisit team features and reporting once the trials identify where people lose time.

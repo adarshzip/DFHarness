@@ -39,13 +39,13 @@ Each session time includes opening and closing the image and filesystem, reading
 
 A separate check ran both methods back to back on 32 more directories from the same two volumes, including deleted entries and streams. Individual commands took 40.45 seconds combined. Shared sessions took 2.74 seconds. All outputs matched, as did two listings on a new synthetic FAT12 image.
 
-A failed inode lookup left the next valid listing intact. [Follow-up tests](docs/validation.md) cover independent images, damaged directories, interrupted native calls and full temporary storage. **Production intake still uses individual commands.** The paired trials below measure full Windows imports.
+A failed inode lookup left the next valid listing intact. [Follow-up tests](validation.md) cover independent images, damaged directories, interrupted native calls and full temporary storage. **Production intake still uses individual commands.** The paired trials below measure full Windows imports.
 
 The experiment used the Linux library interface for [Sleuth Kit 4.11.1](https://github.com/sleuthkit/sleuthkit/blob/sleuthkit-4.11.1/tsk/fs/tsk_fs.h) and the flags used by [fls](https://github.com/sleuthkit/sleuthkit/blob/sleuthkit-4.11.1/tools/fstools/fls.cpp). Local scripts and private results stay under `lab/resources_v1/`, `lab/lookup_v1/` and `lab/session_v1/`.
 
 ## Paired Windows imports
 
-We imported each image twice into fresh cases with the same Docker image and limits. The [experimental reader](scripts/reader_lab/intake_trial.py) kept one filesystem open per NTFS partition for individual directory listings. The control used individual commands.
+We imported each image twice into fresh cases with the same Docker image and limits. The [experimental reader](../scripts/reader_lab/intake_trial.py) kept one filesystem open per NTFS partition for individual directory listings. The control used individual commands.
 
 | Source | First run | Control | Shared reader | Time saved | Peak memory, control / shared |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -56,9 +56,9 @@ The 61 individual listings on A took 61.5 s and 1.9 s respectively. The 54 on B 
 
 All 11 EWF segments matched their SHA-256 checks before and after both runs. These checks were timed separately and establish consistency during testing. Across both pairs, every listing hash, all 2,544 extraction command hashes and all 1,959 saved files matched. Both paths reported partial coverage on each image.
 
-**The raw results differed.** We compared 994,883 rows on A and 1,386,059 on B, including duplicates. Four tables differed on each image. Jump List, shortcut and Prefetch source timestamps fell within the respective import windows. Registry output paths included parser run times. All remaining fields matched. See the [timestamp guidance](docs/artifacts.md#filesystems-and-windows).
+**The raw results differed.** We compared 994,883 rows on A and 1,386,059 on B, including duplicates. Four tables differed on each image. Jump List, shortcut and Prefetch source timestamps fell within the respective import windows. Registry output paths included parser run times. All remaining fields matched. See the [timestamp guidance](artifacts.md#filesystems-and-windows).
 
-On B, one failed SQLite parser command used a different temporary path. Its input traced to the same inode and SHA-256. The other four failed commands matched. The [comparison script](scripts/reader_lab/compare.py) exits nonzero for raw differences so they remain visible for review.
+On B, one failed SQLite parser command used a different temporary path. Its input traced to the same inode and SHA-256. The other four failed commands matched. The [comparison script](../scripts/reader_lab/compare.py) exits nonzero for raw differences so they remain visible for review.
 
 ## Queries after intake
 

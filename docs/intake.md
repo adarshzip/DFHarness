@@ -40,7 +40,7 @@ In **Coverage**, **Missing intake results** identifies a directory read or files
 
 During a workbench import the worker reserves a small file named `.storage-<job ID>`. If SQLite cannot save a storage error, the backend checks that file after the worker stops. Without a complete signal or saved error, **Worker interrupted** means the cause is unknown. Recovery preserves committed results. It does not resume the import.
 
-The worker checks for 256 MiB free at startup and during intake, including every 32 MiB of streamed output. Large cases need more. See [measured disk usage](../RESOURCE_BASELINE.md).
+The worker checks for 256 MiB free at startup and during intake, including every 32 MiB of streamed output. Large cases need more. See [measured disk usage](performance.md).
 
 ## What a file check proves
 

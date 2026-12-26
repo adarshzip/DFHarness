@@ -84,7 +84,7 @@ def _prepare(journal, control, message, max_steps, config, resume_id):
     return state
 
 
-def _tool(state, toolkit, journal, control):
+def _tool(state, toolkit, journal, control, available_names):
     batch = state["pending"]
     index = batch["index"]
     call = batch["tool_calls"][index]
@@ -125,13 +125,15 @@ def _tool(state, toolkit, journal, control):
         return
     start = time.monotonic()
     try:
-        if existing:
+        if existing and call["name"] in available_names:
             result = {**existing["result"], "reused": True}
         elif failed:
             result = dict(
                 error="Identical failed call skipped. Change the arguments or use another check.",
                 reused_failure=True,
             )
+        elif not batch.get("preset") and call["name"] not in available_names:
+            result = dict(error="Tool unavailable in this investigation. Use a listed tool or report the limitation.")
         elif call["name"] == "read_result":
             result = read_result(state["trace"], call["arguments"])
         else:
@@ -227,6 +229,9 @@ def run_agent_turn(
             "get_case_leads",
         }
         available = [t for t in AGENT_TOOLS if t["name"] not in windows_only]
+    available_names = {tool["name"] for tool in available}
+    if "create_finding" not in available_names:
+        prompt += "\nSaving findings is unavailable. Report conclusions and citations in your answer only."
     reasoning_trace = []
     if stream:
         yield dict(
@@ -238,7 +243,7 @@ def run_agent_turn(
                 content = state["final"]
                 break
             if state["pending"]:
-                yield from _tool(state, toolkit, journal, control)
+                yield from _tool(state, toolkit, journal, control, available_names)
                 continue
             step = min(state["step"], max_steps)
             summary = state["step"] > max_steps or state.get("repeated_failures",False)

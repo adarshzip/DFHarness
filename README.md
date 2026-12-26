@@ -43,4 +43,4 @@ The worker mounts evidence read-only and runs without network access. It indexes
 - [Optional chat](docs/chat.md) · keys, prompts, rate limits and privacy
 - [Development and testing](docs/development.md) · architecture, CLI, API and practice lab
 
-[Roadmap](ROADMAP.md) · [Performance measurements](RESOURCE_BASELINE.md) · [Competition study](COMPETITION_SCOPE.md)
+[Roadmap](ROADMAP.md) · [Performance measurements](docs/performance.md) · [Competition study](docs/competition.md)

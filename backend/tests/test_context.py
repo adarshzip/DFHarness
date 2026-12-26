@@ -386,3 +386,45 @@ def test_export_reproduces_ordered_page(case):
     assert command[-2] == "-c"
     with duckdb.connect() as db:
         assert db.execute(command[-1]).fetchall() == [(6,), (5,)]
+
+
+def test_provider_cannot_dispatch_unavailable_tools(case, monkeypatch):
+    from app.agent import loop
+
+    monkeypatch.setattr(loop, "AGENT_TOOLS", [
+        t for t in loop.AGENT_TOOLS if t["name"] != "create_finding"
+    ])
+    original = AgentToolkit.execute
+    executed = []
+
+    def track(self, name, arguments):
+        executed.append(name)
+        return original(self, name, arguments)
+
+    monkeypatch.setattr(AgentToolkit, "execute", track)
+    provider = MockProvider([
+        LLMResponse("", tool_calls=[
+            ToolCall("a", "create_finding", {}),
+            ToolCall("b", "review_finding", {"finding_id": 2}),
+            ToolCall("c", "query_artifacts", {"sql": "SELECT 1"}),
+        ]),
+        LLMResponse("done"),
+    ])
+    events = turn(case, provider)
+    results = [e["result"] for e in events if e["type"] == "tool_result"]
+    assert executed == ["query_artifacts"]
+    assert all("unavailable" in r["error"] for r in results[:2])
+    assert results[2]["rows"] == [[1]]
+    assert "Saving findings is unavailable" in provider.recorded_calls[0]["system_prompt"]
+
+
+def test_analyst_verify_can_use_internal_review_tool(case):
+    audit = case.query_artifacts("check", "SELECT 1")["audit_id"]
+    finding = case.create_finding("check", "Lead", "Observed", "Check", {}, [audit])
+    events = turn(case, MockProvider([LLMResponse("done")]), f"/verify {finding['id']}")
+    (result,) = [
+        e["result"] for e in events
+        if e["type"] == "tool_result" and e["name"] == "review_finding"
+    ]
+    assert result["finding"]["id"] == finding["id"]
+    assert [c["audit_id"] for c in result["citations"]] == [audit]
