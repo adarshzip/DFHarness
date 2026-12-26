@@ -13,9 +13,10 @@ We tried two ways to reduce repeated directory reads.
 
 ### Before changing the worker
 
-1. Exercise the shared session on independently sourced images, including corrupt directories and nonstandard layouts.
-2. Check cancellation during a read, worker crashes and disk exhaustion. Preserve a separate audit and outcome for each directory.
-3. Compare full imports on the same hardware. Check selected files, hashes, record counts, coverage warnings, memory and elapsed time. Keep individual reads available as a fallback.
+A [paired Windows import](RESOURCE_BASELINE.md#paired-windows-import) took 212 seconds with individual reads and 150 seconds with the shared reader. All listings and extractions matched. Four tables differed in timestamps associated with the import. Production still uses individual reads.
+
+1. Kill the experimental worker during a full import and exhaust storage during a case audit write. Check that recovery exposes unfinished work. The [isolated journal](docs/validation.md#can-a-batch-survive-a-crash) passed both tests.
+2. Repeat the comparison on another source with the run order reversed. Review every raw difference and compare coverage warnings. Keep individual reads available as a fallback.
 
 ## What works today
 

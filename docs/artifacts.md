@@ -15,6 +15,8 @@ The worker lists FAT12, FAT16, FAT32, exFAT and NTFS volumes in `filesystem_entr
 | Was a removable volume referenced? | `lnk_entries`, `jumplist_entries`, Registry and SetupAPI | SetupAPI section times are local. Installation completion cannot establish removal. |
 | Did a scheduled task succeed? | `task_definitions`, `evtx_records` | Compare configuration, registration, action start and completion result. |
 
+**Check which file a timestamp describes.** In shortcut, Jump List and Prefetch output, `SourceCreated`, `SourceModified` and `SourceAccessed` can date the extracted copy. For the original file, look up its record in `filesystem_entries` or `mft_entries` on the same evidence and partition. Registry `PluginDetailFile` paths can also contain the parser run time.
+
 Task intake checks up to 512 live definitions per partition under `Windows/System32/Tasks`, starting outside the Microsoft subtree. Files over 256 KiB and unreadable XML count as rejected. Inspect the original XML for arguments and conditions. Unzoned trigger boundaries retain local values and stay out of the timeline.
 
 In Task Scheduler Operational, check 106 and 140 for registration and updates, 200 for action start and 201 for completion. Security events 4698 and 4702 document creation and updates.
