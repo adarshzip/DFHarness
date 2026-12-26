@@ -39,9 +39,26 @@ Each session time includes opening and closing the image and filesystem, reading
 
 A separate check ran both methods back to back on 32 more directories from the same two volumes, including deleted entries and streams. Individual commands took 40.45 seconds combined. Shared sessions took 2.74 seconds. All outputs matched, as did two listings on a new synthetic FAT12 image.
 
-A failed inode lookup left the next valid listing intact. [Follow-up tests](docs/validation.md) cover independent images, damaged directories, interrupted native calls and full temporary storage. **Production intake still uses individual commands.** The paired trial below measures a full Windows import.
+A failed inode lookup left the next valid listing intact. [Follow-up tests](docs/validation.md) cover independent images, damaged directories, interrupted native calls and full temporary storage. **Production intake still uses individual commands.** The paired trials below measure full Windows imports.
 
 The experiment used the Linux library interface for [Sleuth Kit 4.11.1](https://github.com/sleuthkit/sleuthkit/blob/sleuthkit-4.11.1/tsk/fs/tsk_fs.h) and the flags used by [fls](https://github.com/sleuthkit/sleuthkit/blob/sleuthkit-4.11.1/tools/fstools/fls.cpp). Local scripts and private results stay under `lab/resources_v1/`, `lab/lookup_v1/` and `lab/session_v1/`.
+
+## Paired Windows imports
+
+We imported each image twice into fresh cases with the same Docker image and limits. The [experimental reader](scripts/reader_lab/intake_trial.py) kept one filesystem open per NTFS partition for individual directory listings. The control used individual commands.
+
+| Source | First run | Control | Shared reader | Time saved | Peak memory, control / shared |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Windows A | Control | 212.2 s | 149.9 s | 29% | 4.12 / 4.04 GiB |
+| Windows B | Shared reader | 297.0 s | 215.8 s | 27% | 4.04 / 4.04 GiB |
+
+The 61 individual listings on A took 61.5 s and 1.9 s respectively. The 54 on B took 82.7 s and 2.6 s. Cache state was uncontrolled. One pair per image gives no estimate of typical speedup.
+
+All 11 EWF segments matched their SHA-256 checks before and after both runs. These checks were timed separately and establish consistency during testing. Across both pairs, every listing hash, all 2,544 extraction command hashes and all 1,959 saved files matched. Both paths reported partial coverage on each image.
+
+**The raw results differed.** We compared 994,883 rows on A and 1,386,059 on B, including duplicates. Four tables differed on each image. Jump List, shortcut and Prefetch source timestamps fell within the respective import windows. Registry output paths included parser run times. All remaining fields matched. See the [timestamp guidance](docs/artifacts.md#filesystems-and-windows).
+
+On B, one failed SQLite parser command used a different temporary path. Its input traced to the same inode and SHA-256. The other four failed commands matched. The [comparison script](scripts/reader_lab/compare.py) exits nonzero for raw differences so they remain visible for review.
 
 ## Queries after intake
 
@@ -55,26 +72,8 @@ The experiment used the Linux library interface for [Sleuth Kit 4.11.1](https://
 
 Each task used a fresh backend process on disposable database copies. The count and timeline citations replayed successfully. Times exclude the browser and model calls.
 
-### Paired Windows import
-
-We imported Windows A twice into separate, empty cases. The control ran first. The [experimental worker](scripts/reader_lab/intake_trial.py) shared one open filesystem per NTFS partition for individual listings. Both used the same Docker image and resource limits.
-
-| Measurement | Control | Shared reader |
-| --- | ---: | ---: |
-| Full import | 212.2 s | 149.9 s |
-| 61 individual listings | 61.5 s | 1.9 s |
-| Peak container memory | 4.12 GiB | 4.04 GiB |
-
-The difference was 29% in this pair. Run order and filesystem caching could affect the result. The times exclude separate SHA-256 checks of all five EWF segments before and after each import. Every segment matched across checks. These checks establish consistency during the trial, not acquisition authenticity.
-
-Both imports reported partial coverage and the same failed filesystem probe. All listing hashes and 759 extracted files matched. We rehashed the saved copies and compared 994,883 rows across 26 tables, including duplicate rows.
-
-**Four tables differed.** The 98 Jump List, 42 shortcut and 266 Prefetch rows had source timestamps from their respective import windows. In 3,239 Registry rows the parser generated timestamped output paths. All remaining values matched. The [comparison script](scripts/reader_lab/compare.py) reports these differences and exits nonzero even when the other fields agree. See the [timestamp guidance](docs/artifacts.md#filesystems-and-windows).
-
-A separate NIST NTFS trial raised an interruption before committing a listing. The audit recorded the error and both evidence and case stayed partial. An abrupt worker death during full intake still needs a separate recovery test.
-
 ## Test conditions
 
 Apple M2 Pro, 12 CPU cores, 16 GiB RAM. Docker 29.10.1, worker image `469b16eabd44`, five CPUs and 5 GiB per container. Worker peak memory includes file cache. Host queries used Python 3.14.6 and DuckDB 2.0.1.
 
-The intake clock ran from container launch through exit for each of three sequential imports. The 19 segments totalled 70.37 GiB on disk. Only one case was measured. These figures cannot predict concurrent performance or examiner time saved.
+We timed each import from container launch through exit. The original three-image case contained 19 segments totalling 70.37 GiB. The paired trials reused two of those images. These figures cannot predict concurrent performance or examiner time saved.

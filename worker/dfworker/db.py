@@ -69,6 +69,14 @@ CREATE TABLE IF NOT EXISTS audit_log (
     duration_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS directory_attempts (
+    id INTEGER PRIMARY KEY,
+    partition_id INTEGER NOT NULL REFERENCES partitions(id),
+    started TEXT NOT NULL,
+    command_json TEXT NOT NULL,
+    audit_id INTEGER UNIQUE REFERENCES audit_log(id)
+);
+
 CREATE TABLE IF NOT EXISTS extracted_files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id TEXT NOT NULL REFERENCES cases(id),
@@ -156,7 +164,7 @@ def ingest_csv_to_duckdb(
     types_override: dict[str, str] | None = None,
     import_info: dict | None = None,
 ) -> int:
-    """Load one or more CSV files into a DuckDB table and return total rows loaded."""
+    """Load CSVs together. Intake supplies one batch per evidence, partition and table."""
     safe_table = _validate_table_name(table_name)
     # Event payloads can exceed Python's default 128 KiB field limit.
     csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
@@ -196,6 +204,7 @@ def ingest_csv_to_duckdb(
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     conn = duckdb.connect(str(duckdb_path))
     try:
+        conn.execute("BEGIN")
         table_exists = (
             conn.execute(
                 "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
@@ -213,7 +222,14 @@ def ingest_csv_to_duckdb(
             if safe_table != "filesystem_entries":
                 projection += f"{int(partition_id)} AS partition_id, "
             projection += "*"
-        conn.execute("BEGIN")
+        # A crash can leave DuckDB committed before SQLite records index_csv.
+        # Never append that batch again. Identical rows within it are evidence.
+        scoped = append and evidence_id is not None and partition_id is not None
+        if scoped and table_exists and conn.execute(
+            f"SELECT 1 FROM {safe_table} WHERE evidence_id=? AND partition_id=? LIMIT 1",
+            [evidence_id, partition_id],
+        ).fetchone():
+            raise csv.Error(f"{safe_table} already indexed for {evidence_id} p{partition_id}")
         if append and table_exists:
             # Infer each device separately. A later device can introduce columns
             # or text in a previously numeric field. Keep both sources readable.
@@ -245,6 +261,14 @@ def ingest_csv_to_duckdb(
             count = conn.execute(f"SELECT COUNT(*) FROM {safe_table}").fetchone()[0]
         if count != expected:
             raise csv.Error(f"Expected {expected} records, imported {count}")
+        if scoped and safe_table == "filesystem_entries":
+            # This CSV carries its own partition IDs instead of a constant projection.
+            matching = conn.execute(
+                "SELECT count(*) FROM filesystem_entries WHERE evidence_id=? AND partition_id=?",
+                [evidence_id, partition_id],
+            ).fetchone()[0]
+            if matching != count:
+                raise csv.Error("Filesystem rows do not match the requested partition")
         conn.execute("COMMIT")
         return count
     finally:

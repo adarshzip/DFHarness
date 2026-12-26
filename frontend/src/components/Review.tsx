@@ -23,7 +23,7 @@ const outcome = {
 function Imports({ part, open }: { part: PartitionCoverage; open: (id: number) => void }) {
   return (
     <>
-      {part.profile !== "windows" && (
+      {part.profile !== "windows" && !(part.profile === "unsupported" && (part.unfinished_reads?.length || part.unconfirmed_indexes?.length)) && (
         <p className="muted">
           {part.profile === "storage"
             ? "Windows parsers skipped on this storage volume."
@@ -94,6 +94,40 @@ function Imports({ part, open }: { part: PartitionCoverage; open: (id: number) =
   );
 }
 
+function IntakeGaps({ parts, open }: { parts: PartitionCoverage[]; open: (id: number) => void }) {
+  const gaps = parts.flatMap((part) => {
+    const source = `${part.evidence_id} · p${part.partition_id}`;
+    return [
+      ...(part.unfinished_reads ?? []).map((read) => ({
+        ...read, source, audit_id: null, target: `${read.target} · No recorded result`,
+      })),
+      ...(part.unconfirmed_indexes ?? []).map((scan) => ({
+        ...scan, source, target: "Filesystem scan complete · Import unconfirmed",
+      })),
+    ];
+  });
+  if (!gaps.length) return null;
+  return (
+    <section className="read-gaps" aria-label="Intake coverage gaps">
+      <strong>Missing intake results</strong>
+      <ul>
+        {gaps.map((gap, i) => (
+          <li key={i}>
+            <span className="mono">{gap.source}</span> · {gap.target}
+            <span className="muted"> · Started {timestamp(gap.started)}</span>{" "}
+            {gap.audit_id !== null && (
+              <button className="audit-chip" onClick={() => open(gap.audit_id!)}>
+                Scan #{gap.audit_id}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      <span>Check the original volume before concluding a file was absent.</span>
+    </section>
+  );
+}
+
 export function Coverage({
   report,
   open,
@@ -134,6 +168,7 @@ export function Coverage({
           ))}
         </select>
       </div>
+      <IntakeGaps parts={part ? [part] : partitions} open={open} />
       {part ? (
         <Imports part={part} open={open} />
       ) : (

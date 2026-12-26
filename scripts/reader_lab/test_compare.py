@@ -69,6 +69,33 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "registry_entries"):
             compare(self.control, self.shared)
 
+    def test_same_error_count_different_source(self):
+        for folder, inode in ((self.control, "2"), (self.shared, "3")):
+            with closing(sqlite3.connect(folder / "case.sqlite")) as db:
+                db.execute("INSERT INTO audit_log VALUES(2,'application_source',?,1,'hash',1,'E001')",
+                           (json.dumps({"inode": inode}),))
+                db.commit()
+        with self.assertRaisesRegex(SystemExit, "failures"):
+            compare(self.control, self.shared)
+
+    def test_changed_temporary_input(self):
+        for folder, digest in ((self.control, "original"), (self.shared, "changed")):
+            with closing(sqlite3.connect(folder / "case.sqlite")) as db:
+                db.execute("INSERT INTO audit_log VALUES(2,'icat',?,0,?,1,'E001')",
+                           (json.dumps(["icat", "image", "8"]), digest))
+                db.commit()
+        with self.assertRaisesRegex(SystemExit, "extractions"):
+            compare(self.control, self.shared)
+
+    def test_changed_segment(self):
+        for folder, size in ((self.control, 10), (self.shared, 15)):
+            with closing(sqlite3.connect(folder / "case.sqlite")) as db:
+                db.execute("CREATE TABLE evidence_segments(evidence_id,position,name,mounted,size,mtime_ns)")
+                db.execute("INSERT INTO evidence_segments VALUES('E001',2,'x.E02','x.E02',?,0)", (size,))
+                db.commit()
+        with self.assertRaisesRegex(SystemExit, "segments"):
+            compare(self.control, self.shared)
+
     def test_changed_warning(self):
         with closing(sqlite3.connect(self.shared / "case.sqlite")) as db:
             db.execute("UPDATE evidence SET diagnostic=''")

@@ -1180,6 +1180,20 @@ details[open] > summary:not(.disclosure > summary)::before {
 .intake-exits {
   color: var(--amber);
 }
+.read-gaps {
+  border-left: 3px solid var(--amber);
+  padding: 4px 12px;
+  margin-bottom: 16px;
+  overflow-wrap: anywhere;
+}
+.read-gaps strong {
+  color: var(--amber);
+}
+.read-gaps ul {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0;
+}
 .coverage-list {
   width: 100%;
   border-collapse: collapse;

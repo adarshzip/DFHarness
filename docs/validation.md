@@ -40,7 +40,7 @@ The [lab journal](../scripts/reader_lab/journal.py) records each attempt before 
 
 We read three directories on the read-only NIST exFAT image. During the second result write we killed the process with uncommitted pages on disk. In a separate run we filled the audit filesystem. Both times the first result survived, the second had no committed outcome and the third was pending. Recovery preserved the interrupted attempt, retried the second directory and read the third. All three listings matched individual `fls` calls.
 
-The image hash is the SHA-256 recorded at local intake. The trial checks it before reading and after normal completion. The journal can detect a changed listing against its stored hash. Anyone who can rewrite both can defeat that check. This experiment covers process failure on temporary storage. Host power loss, case database recovery and full imports remain untested here.
+The image hash is the SHA-256 recorded at local intake. The trial checks it before reading and after normal completion. The journal can detect a changed listing against its stored hash. Anyone who can rewrite both can defeat that check. This experiment covers process failure on temporary storage. Host power loss remains untested.
 
 ### Repeat the recovery tests
 
@@ -54,3 +54,32 @@ docker run --rm --network none --read-only --memory=512m --cpus=2 \
   --mount "type=bind,src=$PWD/scripts/reader_lab,dst=/trial,readonly" \
   dfharness-worker:latest python3 -B /trial/trial.py
 ```
+
+## Interrupted case imports
+
+We tested the second directory read during Windows intake twice. In one trial the worker died inside an audit insert. In the other, the private case volume filled before the insert. We preserved the SQLite files and opened copies through the backend twice.
+
+Both cases reopened as partial. All 15 committed audit rows survived in each case. The first listing matched its hash. The second attempt had no result. Coverage now identifies the unfinished directory on the affected partition. The first version lost the storage diagnosis on reopening. With the job-specific recovery file, the full-disk case reported insufficient storage and the killed worker reported “Worker interrupted.” Both results survived a second reopen.
+
+The file records a worker diagnosis. It cannot authenticate the case or establish why a worker disappeared without recording an error. These tests cover process termination and a full memory disk. They do not simulate a host losing power.
+
+The [recovery check](../scripts/reader_lab/check_recovery.py) mounts the checkout’s worker code read-only over the Docker image. It needs an image with at least two individual NTFS directory reads early in intake. It uses a private 320 MiB memory disk and stores sensitive database snapshots and logs in a new folder. Keep that folder outside the active case library.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python scripts/reader_lab/check_recovery.py \
+  /path/to/windows.E01 lab/recovery-run
+```
+
+### Repeating a directory read
+
+On NIST’s fragmented NTFS image, we forced an audit write to fail after the filesystem index was saved. Two live reads matched the earlier root listing. All 68 filesystem rows and the original attempts stayed unchanged. Intake rejected a second import of the same path. This checks live reads and duplicate import protection.
+
+### Shared reader and fallback
+
+The [offline comparison](../scripts/reader_lab/check_reads.py) imported the same NIST image through both readers. All 68 rows matched. Both paths now use the worker’s directory attempts and audit log. An injected native read error left a failed audit and a separate successful command audit. The case stayed partial. Cancellation at the read boundary stopped intake without retrying.
+
+### Interrupted indexing
+
+We [stopped the worker](../worker/tests/test_index_interrupt.py) on either side of a DuckDB commit. Before commit, the previous schema and rows survived and a retry succeeded. After commit, a retry was rejected. Both tests preserved identical input rows and allowed a different partition to import the same data.
+
+A [separate case test](../backend/tests/test_intake_recovery.py) stopped intake after DuckDB saved the rows but before SQLite recorded the import. Coverage flagged the missing record and linked to the original scan. Neither reopening nor a repeated import request changed the rows. These checks do not establish that an entire interrupted pipeline can resume safely.

@@ -86,12 +86,36 @@ class AuditedRunner:
         self.evidence_id = evidence_id
         self.extracted_count = 0
         self.intake_dir: Path | None = None
+        self.intake_partition_id: int | None = None
         self.cancel_file: Path | None = None
         self.directory_cache: dict[tuple[str, ...], CommandResult] = {}
 
     def check_cancelled(self) -> None:
         if self.cancel_file and self.cancel_file.exists():
             raise InterruptedError("Intake stopped by user")
+
+    def begin_directory(self, request: list | dict, started: str) -> int:
+        """Commit the request before the read. A missing result is a coverage gap."""
+        if self.initiator != "intake" or self.intake_partition_id is None:
+            raise RuntimeError("Directory tracking requires an intake partition")
+        with self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO directory_attempts(partition_id, started, command_json)
+                   VALUES (?, ?, ?)""",
+                (self.intake_partition_id, started, json.dumps(request)),
+            )
+            return int(cursor.lastrowid)
+
+    def _commit_audit(self, audit_id: int, attempt: int | None) -> None:
+        # Publish the audit and its link together, including nonzero exits.
+        with self.conn:
+            if attempt is not None:
+                updated = self.conn.execute(
+                    "UPDATE directory_attempts SET audit_id=? WHERE id=? AND audit_id IS NULL",
+                    (audit_id, attempt),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("Directory attempt missing or already recorded")
 
     def record_custom(
         self,
@@ -102,6 +126,8 @@ class AuditedRunner:
         output_bytes: bytes,
         duration_ms: int,
         output_path: str | None = None,
+        *,
+        directory_attempt: int | None = None,
     ) -> int:
         """Append a pre-executed or composite forensic action to audit_log."""
         cur = self.conn.execute(
@@ -125,7 +151,7 @@ class AuditedRunner:
                 duration_ms,
             ),
         )
-        self.conn.commit()
+        self._commit_audit(int(cur.lastrowid), directory_attempt)
         return int(cur.lastrowid)
 
     def _stream(
@@ -173,6 +199,9 @@ class AuditedRunner:
 
         if self.intake_dir:
             check_space(self.intake_dir)
+        attempt = None
+        if tool_name == "fls" and self.initiator == "intake" and self.intake_partition_id is not None:
+            attempt = self.begin_directory(cmd, timestamp_utc)
         if stdout_to_file is not None:
             stdout_to_file.parent.mkdir(parents=True, exist_ok=True)
             # Own the writes so even a tool ignoring a short write cannot
@@ -187,6 +216,7 @@ class AuditedRunner:
                     1,
                     str(exc).encode(),
                     int((time.monotonic() - started) * 1000),
+                    directory_attempt=attempt,
                 )
                 raise
             stdout_bytes = b""
@@ -226,8 +256,8 @@ class AuditedRunner:
                 duration_ms,
             ),
         )
-        self.conn.commit()
         audit_id = int(cur.lastrowid)
+        self._commit_audit(audit_id, attempt)
 
         if self.intake_dir:
             if proc.returncode and full_message(stderr_bytes.decode(errors="replace")):

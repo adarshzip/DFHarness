@@ -72,6 +72,8 @@ export interface CaseSummary {
       evidence_id: string;
       partition_id: number;
       profile: string;
+      unconfirmed_indexes?: { audit_id: number; started: string }[];
+      unfinished_reads?: { target: string; started: string }[];
       unrecorded_triage_inputs?: string[];
       application_issues: Record<string, { count: number; audit_id: number }>;
       imports: {

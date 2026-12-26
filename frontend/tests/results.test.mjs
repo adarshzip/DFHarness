@@ -111,3 +111,23 @@ test("nearby events use all devices and cross midnight in UTC", () => {
   assert.equal(view.evidence_id + view.partition + view.source + view.search, "");
   assert.equal(view.newest, false);
 });
+
+test("Coverage identifies unfinished intake reads without inventing an audit ID", async () => {
+  const { Coverage } = await vite.ssrLoadModule("/src/components/Review.tsx");
+  const report = { sources: [], intake_errors: [], partitions: [
+    { evidence_id: "E002", partition_id: 7, profile: "windows" },
+  ] };
+  const view = () => renderToStaticMarkup(createElement(Coverage, { report, open() {} }));
+  assert.doesNotMatch(view(), /Intake coverage gaps/);
+  report.partitions[0].unfinished_reads = [
+    { target: "Directory inode 42-144-1", started: "2026-02-03T01:02:03Z" },
+  ];
+  const html = view();
+  assert.match(html, /Intake coverage gaps/);
+  assert.match(html, /E002 · p7.*Directory inode 42-144-1.*01:02:03 UTC/);
+  assert.doesNotMatch(html, /audit-chip/);
+  report.partitions[0].unconfirmed_indexes = [
+    { audit_id: 24, started: "2026-02-03T01:04:03Z" },
+  ];
+  assert.match(view(), /Import unconfirmed.*Scan #24/);
+});

@@ -1,6 +1,5 @@
 """Disposable single-source intake. Only run in an isolated lab worker."""
 
-import json
 import os
 import re
 import subprocess
@@ -17,6 +16,7 @@ from trial import reader
 def install(stack, fault):
     original = AuditedRunner.run
     readers = {}
+    disabled = set()
 
     def execute(self, tool_name, cmd, *args, **kwargs):
         if (self.initiator != "intake" or tool_name != "fls" or args or kwargs
@@ -35,25 +35,21 @@ def install(stack, fault):
                 or not re.fullmatch(r"[0-9]+(?:-[0-9]+){0,2}", inode)):
             return original(self, tool_name, cmd, *args, **kwargs)
         pid, offset, digest = part[0]
+        if pid != self.intake_partition_id or pid in disabled:
+            return original(self, tool_name, cmd)
         path = Path(cmd[3])
         if not os.statvfs(path).f_flag & os.ST_RDONLY:
             raise RuntimeError("Evidence must be read-only")
         self.check_cancelled()
         check_space(self.intake_dir)
         started = utc_now_iso()
-        spec = json.dumps(dict(reference_command=cmd, partition=pid, offset=offset,
-                               inode=inode, first_segment_sha256=digest,
-                               version="4.11.1", flags=12, walk=3, skew=0, prefix=None))
-        with db:
-            db.execute("""CREATE TABLE IF NOT EXISTS lab_attempt (
-                id INTEGER PRIMARY KEY, partition_id INTEGER REFERENCES partitions(id),
-                started TEXT NOT NULL, request TEXT NOT NULL)""")
-            db.execute("""CREATE TABLE IF NOT EXISTS lab_result (
-                attempt INTEGER PRIMARY KEY REFERENCES lab_attempt(id),
-                audit INTEGER UNIQUE REFERENCES audit_log(id), recorded TEXT NOT NULL,
-                output BLOB, error TEXT)""")
-            aid = db.execute("INSERT INTO lab_attempt VALUES(NULL,?,?,?)",
-                             (pid, started, spec)).lastrowid
+        spec = dict(reference_command=cmd, partition=pid, offset=offset,
+                    inode=inode, first_segment_sha256=digest, version="4.11.1",
+                    flags=12, walk=3, skew=0, prefix=None)
+        db.execute("""CREATE TABLE IF NOT EXISTS lab_output (
+            attempt INTEGER PRIMARY KEY REFERENCES directory_attempts(id),
+            output BLOB, error TEXT)""")
+        attempt = self.begin_directory(spec, started)
         start = time.monotonic_ns()
         error = None
         try:
@@ -67,24 +63,25 @@ def install(stack, fault):
             rc, data, error = 1, None, exc
         elapsed = (time.monotonic_ns() - start) // 1_000_000
         if error is not None:
-            details = json.loads(spec)
-            details["hash_basis"] = "exception text, no listing committed"
-            spec = json.dumps(details)
-        sha = sha256_bytes(data if data is not None else repr(error).encode())
+            spec["hash_basis"] = "exception text, no listing committed"
+        payload = data if data is not None else repr(error).encode()
+        # The raw lab snapshot, audit and attempt link must commit together.
         with db:
-            audit = db.execute("""INSERT INTO audit_log (
-                case_id,evidence_id,timestamp_utc,initiator,tool_name,command_line,
-                args_json,exit_code,output_sha256,duration_ms)
-                VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (self.case_id, self.evidence_id, started, self.initiator, "tsk_fs_fls",
-                 f"tsk_fs_fls partition={pid} inode={inode}", spec, rc, sha, elapsed)
-            ).lastrowid
-            db.execute("INSERT INTO lab_result VALUES (?,?,?,?,?)",
-                       (aid, audit, utc_now_iso(), data, repr(error) if error else None))
-        if error:
+            db.execute("INSERT INTO lab_output VALUES (?,?,?)",
+                       (attempt, data, repr(error) if error else None))
+            audit = self.record_custom(
+                "tsk_fs_fls", f"tsk_fs_fls partition={pid} inode={inode}", spec,
+                rc, payload, elapsed, directory_attempt=attempt,
+            )
+        if error is not None:
             raise error
         check_space(self.intake_dir)
-        return CommandResult(audit, rc, data, b"", sha, elapsed)
+        if rc:
+            # Only a library return code permits a retry. Preserve the failed
+            # audit and stop using this session, even if the CLI succeeds.
+            disabled.add(pid)
+            return original(self, tool_name, cmd)
+        return CommandResult(audit, rc, data, b"", sha256_bytes(data), elapsed)
 
     AuditedRunner.run = execute
     stack.callback(setattr, AuditedRunner, "run", original)

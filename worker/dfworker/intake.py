@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import duckdb
@@ -21,7 +21,7 @@ from dfworker.applications import parse_browser_history_db as parse_browser_hist
 from dfworker.audit import AuditedRunner, sha256_file, utc_now_iso
 from dfworker.db import ingest_csv_to_duckdb, init_case_db, list_duckdb_tables
 from dfworker.volume import record_volume
-from dfworker.storage import FULL_MESSAGE, check_space, storage_failure
+from dfworker.storage import FULL_MESSAGE, StorageSignal, check_space, storage_failure
 from dfworker.tasks import index_tasks
 from dfworker.tools import (
     FlsEntry,
@@ -660,6 +660,7 @@ def _index_partition(conn, runner, case_id, part, image_path, case_dir):
     )
     pid = cursor.lastrowid
     conn.commit()
+    runner.intake_partition_id = pid
     profile, detail = _profile(runner, image_path, part)
     if part.slot == "unlisted":
         detail = f"{part.description}. {detail}"
@@ -787,7 +788,7 @@ def run_intake(
         raise ValueError("Case does not exist")
     case_dir.mkdir(parents=True, exist_ok=True)
     check_space(case_dir)
-    with closing(init_case_db(sqlite_path)) as conn:
+    with closing(init_case_db(sqlite_path)) as conn, ExitStack() as recovery:
         conn.execute("BEGIN IMMEDIATE")
         case = conn.execute("SELECT * FROM cases").fetchone()
         if bool(case) != add:
@@ -882,6 +883,7 @@ def run_intake(
                         for i, s in enumerate(json.loads(manifest.read_text()), 1)
                     ],
                 )
+        signal = recovery.enter_context(StorageSignal(case_dir, job, eid)) if job else None
         conn.commit()
         runner = AuditedRunner(conn, case_id, evidence_id=eid)
         runner.intake_dir = case_dir
@@ -923,6 +925,8 @@ def run_intake(
             elif not all(indexed):
                 diagnostic = "One or more volumes were not fully indexed"
         except Exception as exc:
+            if signal and storage_failure(exc):
+                signal.record()
             conn.rollback()
             diagnostic = str(exc) or type(exc).__name__
             if storage_failure(exc) and FULL_MESSAGE not in diagnostic:
@@ -948,6 +952,8 @@ def run_intake(
                 )
                 conn.execute("""UPDATE cases SET status=CASE WHEN EXISTS
                     (SELECT 1 FROM evidence WHERE status!='ready') THEN 'partial' ELSE 'ready' END""")
+            if signal:
+                signal.committed()
         _log_progress(f"{eid} {status}. {diagnostic}")
         return dict(
             case_name=case_name,

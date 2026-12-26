@@ -23,6 +23,10 @@ Select **Deep scan** before intake if you suspect an unlisted volume. Both modes
 
 A disk without a partition table can still open at sector zero after `mmls` fails. If intake is **Partial**, check the individual volume and its failed commands in **Audit**. A reserved partition and an unreadable application database affect different questions.
 
+In **Coverage**, **Missing intake results** identifies a directory read or filesystem scan that started without a recorded outcome. Check the evidence ID, partition and UTC start time. A later live read gets a separate audit entry and leaves the original gap visible. Older imports without start records cannot show these gaps.
+
+**Import unconfirmed** means the filesystem scan finished, but DFHarness has no matching record that indexing finished. Some rows may already be searchable. Open the scan audit and verify important results against the image.
+
 ## Recover a case
 
 | What happened | What to do |
@@ -31,8 +35,10 @@ A disk without a partition table can still open at sector zero after `mmls` fail
 | You stopped intake or the worker exited | A running hash or parser may finish first. Reopening checks the job status. It does not restart parsing. |
 | The source failed before a partition was recorded | Retry the image. If the failed source was registered, the retry gets a new evidence ID. |
 | A partition was already recorded | Keep the partial results for review. A duplicate import of that path is blocked. Use a fresh case for a clean rerun. |
-| The disk filled up | Free space outside the case on the affected host or worker volume. Reopen the case. If SQLite could not write the error, you may see **Worker interrupted**. |
+| The disk filled up | Free space outside the case on the affected host or worker volume, then reopen the case. Keep hidden files in the case folder until recovery finishes. |
 | The source shows **Saved only** | Restore the original files to the recorded paths and choose **Check availability** or **Verify file** as prompted. |
+
+During a workbench import the worker reserves a small file named `.storage-<job ID>`. If SQLite cannot save a storage error, the backend checks that file after the worker stops. Without a complete signal or saved error, **Worker interrupted** means the cause is unknown. Recovery preserves committed results. It does not resume the import.
 
 The worker checks for 256 MiB free at startup and during intake, including every 32 MiB of streamed output. Large cases need more. See [measured disk usage](../RESOURCE_BASELINE.md).
 

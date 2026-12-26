@@ -24,6 +24,12 @@ def manifest(folder, shared):
             SELECT id,evidence_id,profile,diagnostic,slot,start_sector,byte_offset,
                    length_sectors,fs_type,description FROM partitions ORDER BY id
         """).fetchall()
+        segments = []
+        if db.execute("PRAGMA table_info(evidence_segments)").fetchone():
+            segments = db.execute("""
+                SELECT evidence_id,position,name,mounted,size,mtime_ns
+                FROM evidence_segments ORDER BY evidence_id,position
+            """).fetchall()
         files = Counter()
         for pid, inode, name, local, sha, size in db.execute("""
             SELECT partition_id,inode,original_path,local_path,sha256,size_bytes
@@ -35,7 +41,8 @@ def manifest(folder, shared):
                 assert hashlib.file_digest(source, "sha256").hexdigest() == sha
             files[pid, inode, name, sha, size] += 1
 
-        listings, calls = Counter(), Counter()
+        listings, calls, failures = Counter(), Counter(), Counter()
+        extractions = Counter()
         elapsed = native = 0
         for tool, args, rc, sha, ms in db.execute("""
             SELECT tool_name,args_json,exit_code,output_sha256,duration_ms FROM audit_log
@@ -45,6 +52,12 @@ def manifest(folder, shared):
                 tool = "fls"
                 args = json.dumps(json.loads(args)["reference_command"])
             calls[tool, rc] += 1
+            if rc:
+                # Counts alone cannot identify which source lost coverage.
+                failures[tool, json.dumps(json.loads(args), sort_keys=True), rc, sha] += 1
+            if tool == "icat":
+                # Temporary parser inputs may be gone by the time intake ends.
+                extractions[tuple(json.loads(args)), rc, sha] += 1
             if tool == "fls":
                 cmd = tuple(json.loads(args))
                 listings[cmd, rc, sha] += 1
@@ -52,13 +65,25 @@ def manifest(folder, shared):
                     elapsed += ms
         if shared:
             assert native > 0
-            assert db.execute("SELECT count(*) FROM lab_attempt").fetchone()[0] == native
-            results = db.execute("""
-                SELECT r.output,l.output_sha256,a.request,l.args_json,a.partition_id,
-                       l.evidence_id,l.exit_code,r.error
-                FROM lab_attempt a JOIN lab_result r ON a.id=r.attempt
-                JOIN audit_log l ON r.audit=l.id WHERE l.tool_name='tsk_fs_fls'
-            """).fetchall()
+            if db.execute("PRAGMA table_info(lab_output)").fetchone():
+                assert not db.execute(
+                    "SELECT 1 FROM directory_attempts WHERE audit_id IS NULL"
+                ).fetchone()
+                results = db.execute("""
+                    SELECT r.output,l.output_sha256,a.command_json,l.args_json,a.partition_id,
+                           l.evidence_id,l.exit_code,r.error
+                    FROM directory_attempts a JOIN lab_output r ON a.id=r.attempt
+                    JOIN audit_log l ON a.audit_id=l.id WHERE l.tool_name='tsk_fs_fls'
+                """).fetchall()
+            else:
+                # Trials before the worker recorded directory starts.
+                assert db.execute("SELECT count(*) FROM lab_attempt").fetchone()[0] == native
+                results = db.execute("""
+                    SELECT r.output,l.output_sha256,a.request,l.args_json,a.partition_id,
+                           l.evidence_id,l.exit_code,r.error
+                    FROM lab_attempt a JOIN lab_result r ON a.id=r.attempt
+                    JOIN audit_log l ON r.audit=l.id WHERE l.tool_name='tsk_fs_fls'
+                """).fetchall()
             assert len(results) == native
             for data, sha, request, args, pid, eid, rc, error in results:
                 assert rc == 0 and error is None
@@ -69,8 +94,10 @@ def manifest(folder, shared):
         else:
             assert native == 0
         print(folder.name, evidence[0][2], sum(files.values()), "files,", native,
-              "native calls,", elapsed, "ms in individual listings")
-        return dict(evidence=evidence, partitions=parts, files=files, listings=listings, calls=calls)
+              "native calls,", elapsed, "ms in individual listings,",
+              sum(extractions.values()), "icat calls")
+        return dict(evidence=evidence, segments=segments, partitions=parts, files=files,
+                    listings=listings, calls=calls, failures=failures, extractions=extractions)
 
 
 def explain(db, name, lhs, rhs):

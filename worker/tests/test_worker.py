@@ -537,3 +537,49 @@ def test_numeric_volume_serial_is_preserved(tmp_path):
     assert query_duckdb_readonly(db, "SELECT VolumeSerialNumber FROM lnk_entries")[
         "rows"
     ] == [["00123456"]]
+
+
+def test_directory_attempts_follow_commits_not_cache_hits(tmp_path, monkeypatch):
+    import subprocess
+    from dfworker.tools import list_directory, list_bodyfile
+
+    db = init_case_db(tmp_path / "case.sqlite")
+    db.executescript("""
+        INSERT INTO cases VALUES ('c','Test','2026','ingesting');
+        INSERT INTO evidence (case_id,evidence_id,label,host_path,format,image_path,
+            image_sha256,image_size_bytes,created_at_utc,status)
+            VALUES ('c','E001','Test','x','raw','x','digest',1,'2026','ingesting');
+        INSERT INTO partitions (case_id,evidence_id,slot,start_sector,byte_offset,
+            length_sectors,fs_type,description)
+            VALUES ('c','E001','1',0,0,1,'NTFS','Test');
+    """)
+    runner = AuditedRunner(db, "c", evidence_id="E001")
+    runner.intake_partition_id = 1
+    image = tmp_path / "test.img"
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 1 if cmd[-1] == "3" else 0, stdout=b"", stderr=b""
+    ))
+    success, _ = list_directory(runner, image, 0)
+    cached, _ = list_directory(runner, image, 0)
+    assert success.audit_id == cached.audit_id
+    failed, _ = list_directory(runner, image, 0, "3")
+    assert failed.exit_code == 1
+    db.execute("""CREATE TEMP TRIGGER refuse_link BEFORE UPDATE ON directory_attempts
+        BEGIN SELECT RAISE(ABORT, 'link failed'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="link failed"):
+        list_directory(runner, image, 0, "4")
+    db.execute("DROP TRIGGER refuse_link")
+    retry, _ = list_directory(runner, image, 0, "4")
+    assert [r[0] for r in db.execute("SELECT audit_id FROM directory_attempts ORDER BY id")] == [
+        success.audit_id, failed.audit_id, None, retry.audit_id
+    ]
+    assert db.execute("SELECT count(*) FROM audit_log").fetchone()[0] == 3
+
+    def full(*args):
+        raise OSError("out of space")
+    monkeypatch.setattr(runner, "_stream", full)
+    with pytest.raises(OSError):
+        list_bodyfile(runner, image, 0, tmp_path / "body.txt")
+    assert db.execute("""SELECT l.exit_code FROM directory_attempts d JOIN audit_log l
+        ON l.id=d.audit_id WHERE d.id=5""").fetchone()[0] == 1
+    db.close()

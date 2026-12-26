@@ -36,6 +36,16 @@ def _warnings(store, case, aid, scope):
             or (scope.partition_id and scope.partition_id != pid)
         ):
             continue
+        if reads := part.get("unfinished_reads"):
+            warnings.append(
+                f"{eid} p{pid} · {len(reads)} intake {'read' if len(reads) == 1 else 'reads'} without a recorded outcome. "
+                "Missing results cannot establish absence."
+            )
+        if part.get("unconfirmed_indexes"):
+            warnings.append(
+                f"{eid} p{pid} · Filesystem scan completed without a recorded import outcome. "
+                "Indexed rows may be incomplete."
+            )
         for item in part["imports"]:
             table = item["table"].lower()
             if table not in tables:

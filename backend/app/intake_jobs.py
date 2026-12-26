@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import subprocess
-from contextlib import closing
+from contextlib import closing, suppress
 import threading
 import uuid
 from pathlib import Path
@@ -23,6 +25,31 @@ from app.config import (
     suggest_case_name,
     validate_case_name,
 )
+
+
+RECOVERED_FULL = (
+    "Intake stopped for insufficient storage. Free space on the case or worker "
+    "volume, then reopen the case to check coverage."
+)
+
+
+def _storage_signal(folder: Path, job: str, eid: str) -> bool:
+    """Accept only a complete worker signal for this registration."""
+    path = folder / f".storage-{job}"
+    expected = f"storage-full-v1 {job} {eid}\n".encode()
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            return (
+                stat.S_ISREG(os.fstat(fd).st_mode)
+                and os.read(fd, len(expected) + 1) == expected
+            )
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return False
 
 
 class IntakeJobManager:
@@ -338,16 +365,26 @@ class IntakeJobManager:
                         timeout=10,
                     ).splitlines()
                     if name not in names:
+                        full = _storage_signal(path.parent, job_id, row["evidence_id"])
+                        reason = RECOVERED_FULL if full else "Worker interrupted"
                         with db:
-                            db.execute(
-                                """UPDATE evidence SET diagnostic='Worker interrupted',
+                            updated = db.execute(
+                                """UPDATE evidence SET diagnostic=?,
                                 status=CASE WHEN EXISTS(SELECT 1 FROM partitions WHERE evidence_id=?)
                                 THEN 'partial' ELSE 'failed' END
                                 WHERE evidence_id=? AND status='ingesting'""",
-                                (row["evidence_id"], row["evidence_id"]),
-                            )
+                                (reason, row["evidence_id"], row["evidence_id"]),
+                            ).rowcount
+                            if updated and full and "failure" in columns:
+                                db.execute(
+                                    "UPDATE intake_jobs SET failure=? WHERE job_id=? AND failure IS NULL",
+                                    (reason, job_id),
+                                )
                             db.execute("""UPDATE cases SET status='partial' WHERE status='ingesting'
                                 AND NOT EXISTS(SELECT 1 FROM evidence WHERE status='ingesting')""")
+                        if updated:
+                            with suppress(OSError):
+                                (path.parent / f".storage-{job_id}").unlink()
                     # The worker can finish while Docker is being queried.
                     row = db.execute(
                         "SELECT * FROM evidence WHERE evidence_id=?",
@@ -365,6 +402,7 @@ class IntakeJobManager:
                     or row["diagnostic"]
                     in (
                         "Worker interrupted",
+                        RECOVERED_FULL,
                         "Intake stopped by user",
                     )
                 )

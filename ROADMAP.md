@@ -11,12 +11,18 @@ We tried two ways to reduce repeated directory reads.
 - **Reuse the index.** We ruled this out. A missing child could go undetected.
 - **Keep a live filesystem open.** The lab reproduced every tested listing. Production still runs individual commands. [See the measurements and limits](RESOURCE_BASELINE.md#shared-live-session).
 
-### Before changing the worker
+### Before enabling the shared reader
 
-A [paired Windows import](RESOURCE_BASELINE.md#paired-windows-import) took 212 seconds with individual reads and 150 seconds with the shared reader. All listings and extractions matched. Four tables differed in timestamps associated with the import. Production still uses individual reads.
+The [paired imports](RESOURCE_BASELINE.md#paired-windows-imports) took 27–29% less time with the shared reader. Listing hashes and extracted files matched on both images. Production still uses individual commands.
 
-1. Kill the experimental worker during a full import and exhaust storage during a case audit write. Check that recovery exposes unfinished work. The [isolated journal](docs/validation.md#can-a-batch-survive-a-crash) passed both tests.
-2. Repeat the comparison on another source with the run order reversed. Review every raw difference and compare coverage warnings. Keep individual reads available as a fallback.
+The [recovery tests](docs/validation.md#interrupted-case-imports) now distinguish a worker that reported insufficient storage from one that disappeared without recording a cause.
+
+Coverage now shows intake reads without a recorded outcome. [Repeated live reads](docs/validation.md#repeating-a-directory-read) preserved the original attempts and indexed rows.
+
+The shared reader now uses the worker’s directory audit path in the lab. [Fallback and interruption tests](docs/validation.md#shared-reader-and-fallback) preserved failed attempts and prevented repeated index batches.
+
+1. Isolate native reads in a supervised process. Test a stalled or crashed read, cancellation while blocked and worker cleanup before enabling the faster reader.
+2. Reconcile committed artifact rows with missing import audits across parser types. Continue to block automatic resume until the worker can identify which inputs were already indexed.
 
 ## What works today
 

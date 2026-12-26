@@ -139,6 +139,68 @@ def review_links(db, case_id, citations, replay_ids):
     return links
 
 
+def _directory_gaps(db, case_id, groups):
+    """Distinguish missing read outcomes from missing filesystem import records."""
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+        "('directory_attempts','lab_attempt','lab_result')"
+    )}
+    sources = []
+    if "directory_attempts" in tables:
+        sources.append(
+            "SELECT partition_id, started, command_json AS request, audit_id FROM directory_attempts"
+        )
+    if {"lab_attempt", "lab_result"} <= tables:
+        # Older shared-reader trials used a separate result table.
+        sources.append("""SELECT a.partition_id, a.started, a.request, r.audit AS audit_id
+                          FROM lab_attempt a LEFT JOIN lab_result r ON r.attempt=a.id""")
+    for source in sources:
+        for row in db.execute(f"""
+            SELECT p.evidence_id, p.id, d.started, d.request, l.id AS audit_id
+            FROM ({source}) d JOIN partitions p ON p.id=d.partition_id
+            JOIN evidence e ON e.evidence_id=p.evidence_id AND e.case_id=p.case_id
+            LEFT JOIN audit_log l ON l.id=d.audit_id AND l.case_id=p.case_id
+                AND l.evidence_id=p.evidence_id AND l.initiator='intake'
+                AND l.tool_name IN ('fls','tsk_fs_fls')
+            WHERE p.case_id=? AND e.status!='ingesting'
+              AND (l.id IS NULL OR (l.tool_name='fls' AND l.exit_code=0))
+            ORDER BY d.started
+        """, (case_id,)):
+            group = groups.get((row["evidence_id"], row["id"]))
+            if group is None:
+                continue
+            target = "Directory"
+            scan = False
+            try:
+                cmd = json.loads(row["request"])
+            except (TypeError, ValueError):
+                cmd = None
+            if isinstance(cmd, dict):
+                cmd = cmd.get("reference_command")
+            if isinstance(cmd, list) and cmd[:1] == ["fls"]:
+                if cmd[1:5] == ["-r", "-p", "-m", "/"]:
+                    scan = True
+                    target = "Filesystem scan"
+                elif cmd[1:2] == ["-o"]:
+                    if len(cmd) == 4:
+                        target = "Root directory"
+                    elif len(cmd) == 5 and re.fullmatch(r"[0-9]+(?:-[0-9]+){0,2}", str(cmd[4])):
+                        target = f"Directory inode {cmd[4]}"
+            if row["audit_id"] is not None:
+                if scan and not any(
+                    item["table"] == "filesystem_entries"
+                    and item.get("parser_audit_id") == row["audit_id"]
+                    for item in group["imports"]
+                ):
+                    group.setdefault("unconfirmed_indexes", []).append(
+                        dict(audit_id=row["audit_id"], started=row["started"])
+                    )
+                continue
+            group.setdefault("unfinished_reads", []).append(
+                dict(target=target, started=row["started"])
+            )
+
+
 def partition_coverage(db, case_id, partitions):
     from app.triage import RULE_INPUTS
 
@@ -221,6 +283,7 @@ def partition_coverage(db, case_id, partitions):
             item["missing_fields"] = missing
             if item["status"] in {"indexed", "empty"}:
                 item["status"] = "partial"
+    _directory_gaps(db, case_id, by_partition)
     for group in by_partition.values():
         if group["profile"] == "windows":
             recorded = {i["table"] for i in group["imports"]}
