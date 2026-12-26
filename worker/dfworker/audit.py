@@ -128,6 +128,7 @@ class AuditedRunner:
         output_path: str | None = None,
         *,
         directory_attempt: int | None = None,
+        save_snapshot: bool = False,
     ) -> int:
         """Append a pre-executed or composite forensic action to audit_log."""
         cur = self.conn.execute(
@@ -151,6 +152,10 @@ class AuditedRunner:
                 duration_ms,
             ),
         )
+        if save_snapshot:
+            self.conn.execute(
+                "INSERT INTO audit_results VALUES (?,?)", (cur.lastrowid, output_bytes.decode("utf-8"))
+            )
         self._commit_audit(int(cur.lastrowid), directory_attempt)
         return int(cur.lastrowid)
 

@@ -468,3 +468,45 @@ def test_committed_index_without_sqlite_audit(case, monkeypatch):
         )["rows"] == [["E001", "/first.txt"], ["E002", "/second.txt"]]
         with pytest.raises(ValueError, match="already registered"):
             IntakeJobManager().start_job(str(case / "second.img"), "Recovery", add=True)
+
+
+def test_disk_search_scope_and_media_checks(case, monkeypatch):
+    import json
+
+    from app.agent.tools import AgentToolkit
+    from app.worker_bridge import WorkerBridge
+
+    child(case, "second")
+    calls = []
+
+    def run(self, case_dir, cli_args, evidence_mounts):
+        assert cli_args[0] == "search-disk"
+        request = json.loads(cli_args[-1])
+        calls.append((cli_args[-3], request, evidence_mounts))
+        return dict(**request, hits=[], audit_id=11)
+
+    monkeypatch.setattr(WorkerBridge, "_run_docker", run)
+    args = dict(evidence_id="E002", term="résumé", encoding="utf-16be", start=7, length=100)
+    url = "/api/cases/Recovery/files/search-disk"
+    client = TestClient(app)
+    assert client.post(url, json=args).status_code == 200
+    kit = AgentToolkit("Recovery", CaseStore(), WorkerBridge())
+    assert kit.execute("search_disk", args)["audit_id"] == 11
+    assert [c[0] for c in calls] == ["human", "agent"]
+    for _, request, mounts in calls:
+        assert request == args
+        assert "second.img" in str(mounts) and "first.img" not in str(mounts)
+        assert "readonly" in str(mounts)
+    for change in (dict(start=-1), dict(start=True), dict(length=0), dict(length=2**31 + 1),
+                   dict(term=""), dict(encoding="ascii"), dict(image_path="/tmp/other")):
+        assert client.post(url, json={**args, **change}).status_code == 422
+        with pytest.raises(ValueError):
+            kit.execute("search_disk", {**args, **change})
+    auto = kit.execute("search_disk", {k: v for k, v in args.items() if k != "encoding"})
+    assert auto["encoding"] == "common"
+    assert calls[-1][1] == {**args, "encoding": "common"}
+    (case / "second.img").write_bytes(b"changed")
+    assert client.post(url, json=args).status_code == 400
+    with pytest.raises(ValueError, match="original media"):
+        kit.execute("search_disk", args)
+    assert len(calls) == 3

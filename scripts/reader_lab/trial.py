@@ -25,10 +25,10 @@ PLAN = {
 
 
 @contextmanager
-def reader(path=IMAGE, offset=PLAN["offset_bytes"]):
+def reader(path=IMAGE, offset=PLAN["offset_bytes"], *, limit=None):
     # This ABI and stdout redirection are only for this single-threaded test process.
-    lib = c.CDLL("libtsk.so.19")
-    libc = c.CDLL(None)
+    lib = c.CDLL("libtsk.so.19", use_errno=True)
+    libc = c.CDLL(None, use_errno=True)
     ptr = c.c_void_p
     stdout = ptr.in_dll(libc, "stdout")
 
@@ -62,12 +62,17 @@ def reader(path=IMAGE, offset=PLAN["offset_bytes"]):
                     try:
                         os.dup2(output.fileno(), 1)
                         libc.clearerr(stdout)
+                        c.set_errno(0)
                         rc = listing(fs, 12, number, 3, None, 0)
                         if libc.fflush(stdout) or libc.ferror(stdout):
+                            if c.get_errno() in (errno.ENOSPC, errno.EDQUOT):
+                                raise OSError(c.get_errno(), "Directory output write failed")
                             raise OSError("Directory output write failed")
                     finally:
                         os.dup2(saved, 1)
                         os.close(saved)
+                    if limit is not None and os.fstat(output.fileno()).st_size > limit:
+                        raise ValueError("Directory listing exceeds lab limit")
                     output.seek(0)
                     return rc, output.read()
 

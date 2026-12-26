@@ -76,7 +76,20 @@ On NIST’s fragmented NTFS image, we forced an audit write to fail after the fi
 
 ### Shared reader and fallback
 
-The [offline comparison](../scripts/reader_lab/check_reads.py) imported the same NIST image through both readers. All 68 rows matched. Both paths now use the worker’s directory attempts and audit log. An injected native read error left a failed audit and a separate successful command audit. The case stayed partial. Cancellation at the read boundary stopped intake without retrying.
+The [offline comparison](../scripts/reader_lab/check_reads.py) imported NIST’s fragmented NTFS image through both readers. All 68 rows matched. The image exercised one native listing. An injected nonzero return preserved the failed listing and recorded the command retry separately. The case stayed partial.
+
+The [lab supervisor](../scripts/reader_lab/supervisor.py) allows 120 seconds and 64 MiB per listing. These are experimental limits. The stall test uses one second. After sending part of a listing, a test child exited abruptly, timed out or received a cancellation through the supervisor. Each case retained one failed attempt, no listing and no retry. Killing the supervisor also stopped a blocked child in Linux.
+
+Repeat with the pinned worker and an unpacked NIST image. The container runs offline and discards its cases on exit.
+
+```bash
+docker run --rm --network none --read-only --memory=2g \
+  --tmpfs /case:rw,noexec,size=1g --tmpfs /tmp:rw,size=256m \
+  --mount "type=bind,src=$PWD/lab/independent_v1/images/dfr-02-ntfs.dd,dst=/evidence/dfr-02-ntfs.dd,readonly" \
+  --mount "type=bind,src=$PWD/scripts/reader_lab,dst=/trial,readonly" \
+  --mount "type=bind,src=$PWD/worker/dfworker,dst=/opt/dfworker/dfworker,readonly" \
+  dfharness-worker:latest python3 -B /trial/check_reads.py
+```
 
 ### Interrupted indexing
 

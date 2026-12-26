@@ -10,10 +10,10 @@ from pathlib import Path
 from dfworker import cli
 from dfworker.audit import AuditedRunner, CommandResult, sha256_bytes, utc_now_iso
 from dfworker.storage import check_space
-from trial import reader
+from supervisor import DEADLINE, MAX_BYTES, reader
 
 
-def install(stack, fault):
+def install(stack, fault, *, timeout=DEADLINE):
     original = AuditedRunner.run
     readers = {}
     disabled = set()
@@ -45,6 +45,7 @@ def install(stack, fault):
         started = utc_now_iso()
         spec = dict(reference_command=cmd, partition=pid, offset=offset,
                     inode=inode, first_segment_sha256=digest, version="4.11.1",
+                    timeout_seconds=timeout, max_bytes=MAX_BYTES,
                     flags=12, walk=3, skew=0, prefix=None)
         db.execute("""CREATE TABLE IF NOT EXISTS lab_output (
             attempt INTEGER PRIMARY KEY REFERENCES directory_attempts(id),
@@ -54,7 +55,9 @@ def install(stack, fault):
         error = None
         try:
             if pid not in readers:
-                readers[pid] = stack.enter_context(reader(path, offset))
+                readers[pid] = stack.enter_context(
+                    reader(path, offset, self.check_cancelled, timeout=timeout)
+                )
             rc, data = readers[pid](inode)
             if fault:
                 raise InterruptedError("Lab interruption before directory commit")

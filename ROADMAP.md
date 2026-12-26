@@ -2,27 +2,21 @@
 
 The goal is to shorten the time between an examiner's question and an answer another examiner can check.
 
-## Current work · Faster intake
+## Current work · Can an examiner trust the answer?
 
-A [three-image run](RESOURCE_BASELINE.md) took 8 minutes 50 seconds. Once the index was ready, the first page of the combined timeline usually took under a third of a second. The largest opportunity we measured was in reading the images.
+In a [public deleted-file trial](docs/recovery-trial.md), the agent said three documents could not be recovered. Direct examination found data from two of them. The first priority is to make the extent of an investigation clear and give examiners a way to check beyond directory listings.
 
-We tried two ways to reduce repeated directory reads.
+[Disk search](docs/investigation.md#when-a-name-is-missing) now covers exact text outside the filesystem index. Chat shows unsuccessful text searches and links to the audit. [Direct checks](docs/recovery-trial.md#follow-up--searching-the-logical-disk) verified the offsets and surrounding bytes on the original test image. The model has yet to repeat the task with the new tools.
 
-- **Reuse the index.** We ruled this out. A missing child could go undetected.
-- **Keep a live filesystem open.** The lab reproduced every tested listing. Production still runs individual commands. [See the measurements and limits](RESOURCE_BASELINE.md#shared-live-session).
+In a [fresh USB exercise](docs/receipt-trial.md) the agent used disk search but missed a quantity and a filename trace. The search tool now decodes nearby text and checks three encodings together. Offline checks confirmed both clues are visible. Whether the agent interprets them correctly remains open.
 
-### Before enabling the shared reader
+In the [two-device transfer trial](docs/transfer-trial.md), the agent used all its tool rounds before reading any logs. None of six decisions met the evidence criteria. One offline file review now returns hashes and selected log text across both devices.
 
-The [paired imports](RESOURCE_BASELINE.md#paired-windows-imports) took 27–29% less time with the shared reader. Listing hashes and extracted files matched on both images. Production still uses individual commands.
+**Next · Check the investigation under the same budget.** Vary the source devices and transfer direction. Include an interrupted operation and a case with a recorded removal. Score whether the agent examines both devices, identifies the decisive events and cites records another examiner can reproduce. Track examiner effort separately from model runtime.
 
-The [recovery tests](docs/validation.md#interrupted-case-imports) now distinguish a worker that reported insufficient storage from one that disappeared without recording a cause.
+## Deferred work
 
-Coverage now shows intake reads without a recorded outcome. [Repeated live reads](docs/validation.md#repeating-a-directory-read) preserved the original attempts and indexed rows.
-
-The shared reader now uses the worker’s directory audit path in the lab. [Fallback and interruption tests](docs/validation.md#shared-reader-and-fallback) preserved failed attempts and prevented repeated index batches.
-
-1. Isolate native reads in a supervised process. Test a stalled or crashed read, cancellation while blocked and worker cleanup before enabling the faster reader.
-2. Reconcile committed artifact rows with missing import audits across parser types. Continue to block automatic resume until the worker can identify which inputs were already indexed.
+[Earlier Windows imports](RESOURCE_BASELINE.md#paired-windows-imports) ran 27–29% faster in the lab before we added [process supervision](docs/validation.md#shared-reader-and-fallback). Recheck speed and output equivalence before changing production. Keep automatic resume disabled until committed rows can be reconciled with missing import audits across parsers.
 
 ## What works today
 

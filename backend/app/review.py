@@ -342,6 +342,8 @@ def audit_detail(store, case, aid):
                     "hash_and_identify_directory",
                     "file_search",
                     "volume_scan",
+                    "search_disk",
+                    "review_files",
                     "verify_image",
                     "export_files",
                 }:

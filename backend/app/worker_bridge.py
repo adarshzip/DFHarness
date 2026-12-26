@@ -7,9 +7,22 @@ import subprocess
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from app import media, segments
 from app.config import WORKER_IMAGE, get_case_dir
+
+
+class DiskSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    evidence_id: str = Field(pattern=r"^E[0-9]+$")
+    term: str = Field(min_length=1, max_length=128)
+    encoding: Literal["common", "utf-8", "utf-16le", "utf-16be"]
+    start: int = Field(ge=0, le=2**53 - 1)
+    length: int = Field(ge=1, le=2**31)
 
 
 class WorkerError(RuntimeError):
@@ -57,18 +70,26 @@ class WorkerBridge:
             raise WorkerError(f"Invalid JSON from worker: {proc.stdout[:500]}") from exc
 
     def _load_evidence_mounts(self, case_dir: Path, partition_id: int) -> list[str]:
+        return self._mounts(case_dir, partition_id=partition_id)
+
+    def _mounts(self, case_dir, *, partition_id=None, evidence_id=None):
         db = case_dir / "case.sqlite"
         if not db.is_file():
             raise FileNotFoundError("Case not found")
         with closing(sqlite3.connect(db)) as conn:
             conn.row_factory = sqlite3.Row
-            source = conn.execute(
-                """SELECT evidence.* FROM evidence JOIN partitions USING(evidence_id)
-                WHERE partitions.id=?""",
-                (partition_id,),
-            ).fetchone()
+            if evidence_id is not None:
+                source = conn.execute(
+                    "SELECT * FROM evidence WHERE evidence_id=?", (evidence_id,)
+                ).fetchone()
+            else:
+                source = conn.execute(
+                    """SELECT evidence.* FROM evidence JOIN partitions USING(evidence_id)
+                    WHERE partitions.id=?""",
+                    (partition_id,),
+                ).fetchone()
             if source is None:
-                raise ValueError("Unknown partition")
+                raise ValueError("Unknown evidence" if evidence_id else "Unknown partition")
             eid = source["evidence_id"]
             status, mounts = media.inspect(
                 conn, source, segments.load_manifest(conn, eid), media.last_check(conn, eid)
@@ -77,6 +98,14 @@ class WorkerBridge:
                 raise ValueError(f"{eid} requires the original media and a successful file check. "
                                  "Saved results remain available.")
             return mounts
+
+    def search_disk(self, case_name: str, request: DiskSearch, initiator="human") -> dict:
+        folder = get_case_dir(case_name)
+        mounts = self._mounts(folder, evidence_id=request.evidence_id)
+        return self._run_docker(folder, [
+            "search-disk", "--case-dir", "/case", "--initiator", initiator,
+            "--request", request.model_dump_json(),
+        ], mounts)
 
     def run_list_dir(
         self,

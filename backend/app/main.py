@@ -35,7 +35,7 @@ from app.export.exporter import (
     render_reproduce_script,
 )
 from app.intake_jobs import IntakeJobManager
-from app.worker_bridge import WorkerBridge, WorkerError
+from app.worker_bridge import DiskSearch, WorkerBridge, WorkerError
 
 app = FastAPI(title="DFHarness API", version="0.1.0")
 
@@ -404,6 +404,14 @@ def query_case_artifacts(
 ) -> dict[str, Any]:
     try:
         return store.query_artifacts(case_name, sql=req.sql, limit=req.limit, initiator="human", offset=req.offset)
+    except Exception as exc:
+        raise _handle_error(exc) from exc
+
+
+@app.post("/api/cases/{case_name}/files/search-disk")
+def search_disk(case_name: str, req: DiskSearch, bridge: WorkerBridge = Depends(get_bridge)):
+    try:
+        return bridge.search_disk(case_name, req)
     except Exception as exc:
         raise _handle_error(exc) from exc
 

@@ -217,6 +217,7 @@ def run_agent_turn(
     journal.save(state)
     max_steps = state["max_steps"]
     toolkit = AgentToolkit(case_name=case_name, store=store, bridge=bridge)
+    toolkit.interrupted = control.interrupted
     prompt = FORENSIC_SYSTEM_PROMPT
     available = AGENT_TOOLS
     if not any(p[3] == "windows" for p in state["volumes"]):

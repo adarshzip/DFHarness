@@ -51,6 +51,9 @@ function summarizeToolCall(tc: ToolTraceEntry): string {
   const res = tc.result || {};
   let argText = "";
 
+  if (tc.name === "review_files" && Array.isArray(res.files)) {
+    return `${res.files.length} selected · ${Number(res.failed)} incomplete`;
+  }
   if (tc.name === "query_artifacts" && typeof args.sql === "string") {
     argText = args.sql.replace(/\s+/g, " ").trim();
   } else if (tc.name === "query_extracted_sqlite" && typeof args.sql === "string") {
@@ -190,7 +193,34 @@ function Answer({ text, select }: { text: string; select: (id: number) => void }
   );
 }
 
-function Activity({
+function FileReview({ files, select }: { files: Record<string, unknown>[]; select: (id: number) => void }) {
+  return (
+    <ul className="file-review">
+      {files.map((file, i) => (
+        <li key={i}>
+          <span>{String(file.evidence_id)} · p{String(file.partition_id)} <bdi>{String(file.name)}</bdi></span>
+          {typeof file.extraction_audit_id === "number" && (
+            <button className="audit-chip" onClick={() => select(Number(file.extraction_audit_id))}>
+              Extraction #{file.extraction_audit_id}
+            </button>
+          )}
+          {typeof file.text_audit_id === "number" && (
+            <button className="audit-chip" onClick={() => select(Number(file.text_audit_id))}>
+              Text #{file.text_audit_id}
+            </button>
+          )}
+          {typeof file.error === "string" ? (
+            <span role="alert">{file.error}</span>
+          ) : (
+            <span className="muted">{file.read_text ? (file.truncated ? "Preview only" : "Full text") : "Hash only"}</span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function Activity({
   trace,
   notes,
   verbose,
@@ -204,12 +234,35 @@ function Activity({
   const [expanded, setExpanded] = useState(verbose);
   useEffect(() => setExpanded(verbose), [verbose]);
   const failures = trace.filter((t) => t.result?.error || t.result?.exit_code);
+  const misses = trace.filter(
+    (t) => t.name === "search_extracted_file" && t.audit_id && t.result?.total_matches === 0,
+  );
   if (!trace.length && !notes.length) return null;
   return (
     <div className="activity">
+      {misses.length > 0 && (
+        <div className="muted search-misses">
+          No matching UTF-8 lines. Binary or differently encoded records may be missed.
+          {misses.map((t) => (
+            <button
+              className="audit-chip"
+              key={t.audit_id}
+              onClick={() => select(t.audit_id!)}
+              title={String(t.arguments.pattern)}
+            >
+              #{t.audit_id} · file {String(t.arguments.extracted_file_id)} ·{" "}
+              {t.arguments.regex ? "regex " : ""}
+              <bdi>{String(t.arguments.pattern).slice(0, 48)}</bdi>
+              {String(t.arguments.pattern).length > 48 && "…"}
+            </button>
+          ))}
+        </div>
+      )}
       {failures.map((t, i) => (
         <div className="error-banner" key={i}>
-          {t.name} · {String(t.result.error || "Tool failed")}
+          {t.name === "review_files" && typeof t.result.failed === "number"
+            ? `File review incomplete for ${t.result.failed} of ${Array.isArray(t.result.files) ? t.result.files.length : "the selected"} files. See tool details.`
+            : `${t.name} · ${String(t.result.error || "Tool failed")}`}
         </div>
       ))}
       <button
@@ -246,9 +299,13 @@ function Activity({
                   </button>
                 )}
               </summary>
-              <pre className="pre-box">
-                {JSON.stringify({ arguments: t.arguments, result: t.result }, null, 2)}
-              </pre>
+              {t.name === "review_files" && Array.isArray(t.result.files) ? (
+                <FileReview files={t.result.files} select={select} />
+              ) : (
+                <pre className="pre-box">
+                  {JSON.stringify({ arguments: t.arguments, result: t.result }, null, 2)}
+                </pre>
+              )}
             </details>
           ))}
           {notes.length > 0 && (

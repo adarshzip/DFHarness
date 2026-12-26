@@ -14,6 +14,7 @@ import { bytes, timestamp, CopyValue, IconButton } from "./Workspace";
 import { caseRequest, inspectExtractedFile } from "../api/client";
 import type { CaseSummary, ExtractedFile, InspectMode, InspectResult } from "../api/types";
 
+const DiskSearch = lazy(() => import("./DiskSearch").then(({ DiskSearch }) => ({ default: DiskSearch })));
 const CompareFiles = lazy(() => import("./CompareFiles").then(({ CompareFiles }) => ({ default: CompareFiles })));
 
 export type Target = { partition_id: number; inode: string; name: string };
@@ -115,6 +116,7 @@ export function Files({
   const listPosition = useRef(0);
   const origin = useRef<HTMLButtonElement | null>(null);
   const back = useRef<HTMLButtonElement>(null);
+  const [disk, setDisk] = useState(false);
   const [comparing, setComparing] = useState(false);
   const [extractions, setExtractions] = useState(false);
   const [panel, setPanel] = useState<"filters" | "scan" | "save" | null>(null);
@@ -209,6 +211,7 @@ export function Files({
     resetInspector();
     origin.current = null;
     setPanel(null);
+    setDisk(false);
     setComparing(false);
     setExtractions(typeof item === "number");
     scrollTop();
@@ -344,6 +347,7 @@ export function Files({
     </>
   );
   function switchList(next: boolean) {
+    setDisk(false);
     setComparing(false);
     setExtractions(next);
     setPanel(null);
@@ -358,16 +362,29 @@ export function Files({
         <div className="file-toolbar">
           <div className="segmented">
             <button
-              aria-pressed={!extractions && !comparing}
+              aria-pressed={!disk && !extractions && !comparing}
               disabled={busy}
               onClick={() => switchList(false)}
             >
               Indexed files
             </button>
             <button
+              aria-pressed={disk}
+              disabled={busy}
+              onClick={() => {
+                setDisk(true);
+                setComparing(false);
+                setExtractions(false);
+                setPanel(null);
+              }}
+            >
+              Disk search
+            </button>
+            <button
               aria-pressed={comparing}
               disabled={busy}
               onClick={() => {
+                setDisk(false);
                 setComparing(true);
                 setExtractions(false);
                 setPanel(null);
@@ -381,7 +398,7 @@ export function Files({
               Extractions · {files.length}
             </button>
           </div>
-          {comparing ? null : extractions ? (
+          {disk || comparing ? null : extractions ? (
             <button
               className="btn"
               disabled={busy || !ids.length}
@@ -410,7 +427,11 @@ export function Files({
             </button>
           )}
         </div>
-        {comparing ? (
+        {disk ? (
+          <Suspense fallback={<p role="status">Loading disk search…</p>}>
+            <DiskSearch key={caseName} caseName={caseName} sources={summary.evidence} open={open} refresh={refresh} />
+          </Suspense>
+        ) : comparing ? (
           <Suspense fallback={<p role="status">Loading comparison…</p>}>
             <CompareFiles
               key={

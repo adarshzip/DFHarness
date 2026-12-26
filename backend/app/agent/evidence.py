@@ -68,6 +68,11 @@ def _warnings(store, case, aid, scope):
             warnings.append(prefix + " · " + ". ".join(issues))
     for table in sorted(tables - recorded):
         warnings.append(f"{table} has no tracked import in scope. Coverage unknown.")
+    if "filesystem_entries" in tables:
+        warnings.append(
+            "Filesystem entries describe indexed metadata. Missing names cannot "
+            "rule out surviving content, including in unallocated space."
+        )
     return warnings
 
 

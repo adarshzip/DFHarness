@@ -8,6 +8,16 @@
 
 Use **Evidence** for a live directory listing. Use **Files** to search indexed regular files across devices, 100 rows at a time. Date filters apply to the indexed modification day. A deleted entry can survive after its contents have been overwritten.
 
+### When a name is missing
+
+Open **Files → Disk search**. Choose one device, a byte range and an exact, case-sensitive phrase. The default checks UTF-8, UTF-16LE and UTF-16BE together. Select a single encoding to narrow the search. Offsets start at zero on the logical disk, including for split EWF images.
+
+Expand a hit to inspect the surrounding bytes. The text preview can replace unreadable characters. Use the hex and audit record to verify the match. A hit can come from a directory, a log or leftover content. It does not identify a file or prove deletion.
+
+Each request searches up to 2 GiB and returns up to 32 hits. **More hits** continues within the selected range. **Search next range** overlaps by one byte less than the longest encoded term to catch matches across the boundary. Shorter matches can repeat there. Different encodings may also match overlapping bytes. Compare offsets before counting separate records. An incomplete read leaves a gap. The worker requires at least two 512-byte sectors and rejects a partial final sector.
+
+### Query the index
+
 In **SQL**, choose a table and run a read-only query with Ctrl+Enter or Cmd+Enter. For example, to find PDFs on the second device, run
 
 ```sql

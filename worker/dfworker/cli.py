@@ -59,6 +59,24 @@ def cmd_intake(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def cmd_search_disk(args):
+    from dfworker.content import search
+
+    conn, case, _ = _load_case_context(Path(args.case_dir))
+    try:
+        request = json.loads(args.request)
+        eid = request["evidence_id"]
+        row = conn.execute(
+            "SELECT image_path FROM evidence WHERE case_id=? AND evidence_id=?", (case["id"], eid)
+        ).fetchone()
+        if row is None:
+            raise ValueError("Unknown evidence")
+        runner = AuditedRunner(conn, case["id"], args.initiator, eid)
+        print(json.dumps(search(runner, Path(row["image_path"]), request)))
+    finally:
+        conn.close()
+
+
 def cmd_summary(args: argparse.Namespace) -> None:
     case_dir = Path(args.case_dir)
     conn, case_info, parts = _load_case_context(case_dir)
@@ -394,6 +412,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_intake.add_argument("--case-dir", required=True, help="Case output directory")
     p_intake.add_argument("--case-name", required=True, help="Human-readable case name")
     p_intake.set_defaults(func=cmd_intake)
+
+    disk = sub.add_parser("search-disk", help="Search a bounded logical image range")
+    disk.add_argument("--case-dir", required=True)
+    disk.add_argument("--initiator", choices=["human", "agent"], required=True)
+    disk.add_argument("--request", required=True)
+    disk.set_defaults(func=cmd_search_disk)
 
     p_summary = sub.add_parser(
         "summary", help="Print case metadata and artifact table counts"

@@ -2,7 +2,7 @@
 
 [Quick start](../README.md) · [Review a finding](investigation.md#review-a-finding)
 
-**Before connecting a provider**, confirm what you may share. A request can contain filenames, URLs, messages, tool results and images. The Docker worker is offline. The backend connects to the provider you select.
+**Before connecting a provider**, confirm what you may share. A request can contain filenames, URLs, messages, tool results and images. Disk search results include up to 24 bytes of nearby data on each side of a hit, as decoded text and hex. These bytes can include deleted material. The Docker worker is offline. The backend connects to the provider you select.
 
 ## Connect
 
@@ -15,6 +15,8 @@ To keep credentials across sessions, edit `.env` in the repository root. On macO
 > Compare the PDFs on E001 and E002. Which pairs have matching hashes? Cite both scan records and list any folders that still need scanning.
 
 Chat covers the case even when the browser shows one device. Open the audit numbers in the response to inspect the evidence.
+
+For a small group of files, ask the agent to review them together and specify which logs it should read. The `review_files` tool extracts up to ten live indexed files of 1–65,536 bytes each. It returns hashes and, when requested, up to 2,048 bytes of UTF-8 text per file. These previews can go to the configured provider. Expand tool details to see separate extraction and text audits, skipped files and shortened previews.
 
 | Control | Effect |
 | --- | --- |

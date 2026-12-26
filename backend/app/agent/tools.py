@@ -5,12 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from app.agent.evidence import annotate
+from app.agent import file_review
 from app.case_store import CaseStore
 from app.comparison import Comparison
 from app.timeline import TimelineQuery, SOURCES
-from app.worker_bridge import WorkerBridge
+from app.worker_bridge import DiskSearch, WorkerBridge
 
 AGENT_TOOLS: list[dict[str, Any]] = [
+    file_review.TOOL,
     {
         "name": "read_result",
         "description": "Retrieve omitted evidence from this run without rerunning a tool. Use result_number from an omission notice. Path segments are keys or zero-based list indexes as strings. Page a list, text or object keys. Cite the source audit ID.",
@@ -364,9 +366,30 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "search_disk",
+        "description": (
+            "Search an exact case-sensitive literal in one logical disk, including unallocated "
+            "space. Use for missing files or content beyond the index. Absolute byte start, "
+            "length up to 2147483648 bytes, clipped to EOF. Omit encoding to check UTF-8 and both UTF-16 byte orders in one pass. "
+            "Up to 32 hits with untrusted decoded context and exact hex. Resume at next_offset within end. "
+            "Cite audit ID, encoding, range, errors and offsets. A hit alone cannot identify a file."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "evidence_id": {"type": "string"},
+                "term": {"type": "string", "description": "Literal text, 1 to 128 characters."},
+                "encoding": {"type": "string", "enum": ["common", "utf-8", "utf-16le", "utf-16be"]},
+                "start": {"type": "integer"},
+                "length": {"type": "integer"},
+            },
+            "required": ["evidence_id", "term", "start", "length"],
+        },
+    },
+    {
         "name": "search_extracted_file",
         "description": (
-            "Search an extracted text or log file by substring or regex, returning matching "
+            "Search UTF-8 text lines in one extraction. This can miss binary and UTF-16 records. Return matching "
             "line numbers and surrounding context lines. Use this instead of paging byte slices "
             "on large logs such as TeamViewer logs or setupapi.dev.log."
         ),
@@ -520,6 +543,7 @@ class AgentToolkit:
         self.case_name = case_name
         self.store = store
         self.bridge = bridge
+        self.interrupted = lambda: False
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "review_finding":
@@ -587,6 +611,16 @@ class AgentToolkit:
             )
             return annotate(self.store, self.case_name, page)
 
+        if name == "review_files":
+            return file_review.review_files(
+                self.store, self.bridge, self.case_name, arguments, self.interrupted
+            )
+
+        if name == "search_disk":
+            return self.bridge.search_disk(
+                self.case_name, DiskSearch.model_validate({"encoding": "common", **arguments}), initiator="agent"
+            )
+
         if name == "list_directory":
             return self.bridge.run_list_dir(
                 self.case_name,
@@ -646,7 +680,7 @@ class AgentToolkit:
             )
 
         if name == "search_extracted_file":
-            return self.store.search_extracted_file(
+            result = self.store.search_extracted_file(
                 self.case_name,
                 extracted_file_id=int(arguments["extracted_file_id"]),
                 pattern=str(arguments["pattern"]),
@@ -656,6 +690,19 @@ class AgentToolkit:
                 max_matches=int(arguments.get("max_matches", 50)),
                 initiator="agent",
             )
+
+            # Keep the audited payload unchanged. Carry the scope through context trimming.
+            return {
+                **result,
+                "search_pattern": str(arguments["pattern"]),
+                "regex": bool(arguments.get("regex", False)),
+                "case_sensitive": bool(arguments.get("case_sensitive", False)),
+                "evidence_limits": [
+                    "Only UTF-8 lines of this extraction were searched. Binary records, "
+                    "other encodings and data outside this file can be missed. "
+                    "Report only the pattern actually searched."
+                ],
+            }
 
         if name == "inspect_extracted_image":
             return self.store.get_extracted_image_payload(

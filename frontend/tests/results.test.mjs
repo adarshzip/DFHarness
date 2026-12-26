@@ -131,3 +131,76 @@ test("Coverage identifies unfinished intake reads without inventing an audit ID"
   ];
   assert.match(view(), /Import unconfirmed.*Scan #24/);
 });
+
+test("collapsed activity names only completed UTF-8 searches with no matches", async () => {
+  const { Activity } = await vite.ssrLoadModule("/src/components/AgentPanel.tsx");
+  const trace = ["missing", "present", "pending"].map((pattern, i) => ({
+    name: "search_extracted_file",
+    arguments: { pattern, extracted_file_id: 3 },
+    result: { total_matches: i === 1 ? 1 : 0 },
+    audit_id: i === 2 ? null : 70 + i,
+  }));
+  const html = renderToStaticMarkup(
+    createElement(Activity, { trace, notes: [], verbose: false, select() {} }),
+  );
+  assert.match(html, /No matching UTF-8 lines/);
+  assert.match(html, /#70.*missing/);
+  assert.doesNotMatch(html, /present|pending/);
+});
+
+test("disk search separates incomplete coverage from zero hits and escapes evidence", async () => {
+  const { DiskResults } = await vite.ssrLoadModule("/src/components/DiskSearch.tsx");
+  const page = { evidence_id: "E002", start: 17, searched_end: 73, encoding: "utf-16le",
+    audit_id: 92, term: "<img>", needle_hex: "3c0069006d0067003e00", complete: false };
+  function display(data) {
+    return renderToStaticMarkup(createElement(DiskResults, { page: { ...page, ...data }, open() {} }));
+  }
+  const error = display({ hits: [], error: "Short read" });
+  assert.match(error, /Incomplete/);
+  assert.match(error, /Short read/);
+  assert.match(error, /17–72/);
+  assert.match(error, /#92/);
+  const hit = display({ hits: [{ offset: 31, before_hex: "ff4100", after_hex: "4200ab" }] });
+  assert.match(hit, /More hits/);
+  assert.match(hit, /A<mark>&lt;img&gt;<\/mark>B/);
+  assert.doesNotMatch(hit, /<img>/);
+});
+
+test("disk ranges overlap by encoded byte length minus one and stop at EOF", async () => {
+  const { continuation } = await vite.ssrLoadModule("/src/components/DiskSearch.tsx");
+  const page = { start: 0, end: 512, image_bytes: 1024, complete: true, needle_hex: "41004200" };
+  assert.equal(continuation(page, 512).start, 509);
+  const more = continuation({ ...page, complete: false, next_offset: 32 }, 512);
+  assert.equal(more.start, 32);
+  assert.equal(more.length, 480);
+  assert.equal(continuation({ ...page, end: 1024 }, 512), undefined);
+  assert.equal(continuation({ ...page, complete: false, error: "failed" }, 512), undefined);
+});
+
+test("mixed search shows each matching encoding with its own bytes", async () => {
+  const { DiskResults, continuation } = await vite.ssrLoadModule("/src/components/DiskSearch.tsx");
+  const page = { evidence_id: "E004", encoding: "common", term: "Q", start: 0, end: 90,
+    complete: true, searched_end: 90, image_bytes: 300, audit_id: 14,
+    patterns_hex: { "utf-8": "51", "utf-16le": "5100" },
+    hits: ["utf-8", "utf-16le"].map(encoding => ({ encoding, offset: 20, before_hex: "", after_hex: "" })) };
+  const html = renderToStaticMarkup(createElement(DiskResults, { page, open() {} }));
+  assert.match(html, /UTF-8.*<mark>51<\/mark>.*UTF-16LE.*<mark>5100<\/mark>/);
+  assert.match(html, /overlapping bytes/);
+  assert.equal(continuation(page, 90).start, 89);
+});
+
+test("file review keeps extraction and text citations distinct across devices", async () => {
+  const { Activity } = await vite.ssrLoadModule("/src/components/AgentPanel.tsx");
+  const files = [
+    { evidence_id: "E001", partition_id: 1, name: "/log.txt", read_text: true,
+      text_audit_id: 15, extraction_audit_id: 13, truncated: true },
+    { evidence_id: "E002", partition_id: 2, name: "/log.txt", read_text: false, extraction_audit_id: 16 },
+    { evidence_id: "E002", partition_id: 2, name: "/<img>", error: "Media unavailable" },
+  ];
+  const trace = [{ name: "review_files", audit_id: 19, result: { failed: 1, files, exit_code: 1 } }];
+  const render = verbose => renderToStaticMarkup(createElement(Activity, { trace, notes: [], verbose, select() {} }));
+  assert.match(render(false), /incomplete for 1 of 3/);
+  const html = render(true);
+  assert.match(html, /E001.*Extraction #13.*Text #15.*Preview only.*E002.*Extraction #16.*Hash only/);
+  assert.match(html, /&lt;img&gt;.*Media unavailable/);
+});

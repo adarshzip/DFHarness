@@ -912,6 +912,12 @@ details[open] > summary:not(.disclosure > summary)::before {
   font-size: 11px;
   padding: 1px 4px;
 }
+.search-misses .audit-chip {
+  margin-inline-start: 4px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .activity-toggle,
 .model-choice {
   display: inline-flex;
@@ -2036,4 +2042,63 @@ i.disk-fill {
 }
 .saved-comparison p.warn {
   color: var(--amber);
+}
+
+.file-toolbar .segmented {
+  flex-wrap: wrap;
+}
+.disk-search {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.disk-search label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.disk-search :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}
+.disk-results {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.disk-results details {
+  border-top: 1px solid var(--border);
+  padding: 9px 0;
+}
+.disk-results summary {
+  cursor: pointer;
+}
+.disk-results bdi {
+  white-space: pre-wrap;
+}
+.disk-results mark {
+  background: var(--selected);
+  color: var(--highlight);
+}
+
+.file-review {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.file-review li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.file-review li > span:first-child {
+  flex: 1 1 170px;
 }

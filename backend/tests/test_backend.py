@@ -920,6 +920,19 @@ def test_search_extracted_file(seeded_env: Path) -> None:
     assert regex_res["total_matches"] == 2
     assert regex_res["truncated"] is False
 
+    from app.agent.context import _reference
+    from app.review import audit_detail
+
+    args = dict(extracted_file_id=log_file_id, pattern="other document")
+    missed = toolkit.execute("search_extracted_file", args)
+    assert missed["total_matches"] == 0
+    ref = _reference([dict(name="search_extracted_file", result=missed)], 1)
+    assert ref["search_pattern"] == args["pattern"] and ref["total_matches"] == 0
+    assert ref["extracted_file_id"] == log_file_id and not ref["regex"]
+    assert "UTF-8" in ref["evidence_limits"][0]
+    detail = audit_detail(store, "demo_case", missed["audit_id"])
+    assert detail["hash_matches"] and "evidence_limits" not in detail["result"]
+
     with pytest.raises(ValueError):
         store.search_extracted_file("demo_case", extracted_file_id=log_file_id, pattern="[unclosed", regex=True)
 
@@ -2509,3 +2522,13 @@ def test_removable_volume_links_and_corroboration(comparison_case):
             "UPDATE audit_log SET args_json='{}' WHERE id=?", [match["volume_audit"]]
         )
     assert compare()["volume_links"]["rows"] == []
+
+def test_empty_index_search_scope(seeded_env):
+    from app.agent.tools import AgentToolkit
+
+    with duckdb.connect(str(seeded_env / "demo_case" / "artifacts.duckdb")) as db:
+        db.execute("CREATE TABLE filesystem_entries(name VARCHAR)")
+    kit = AgentToolkit("demo_case", CaseStore(), FakeBridge())
+    page = kit.execute("query_artifacts", {"sql": "SELECT * FROM filesystem_entries"})
+    assert page["rows"] == []
+    assert "unallocated space" in str(page["evidence_limits"])
